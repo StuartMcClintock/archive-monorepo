@@ -149,7 +149,7 @@ class HostTests(unittest.TestCase):
 
     def test_pure_modules_cannot_start_programs_or_connect(self):
         """What the other tests rely on when they import these modules."""
-        allowed = {"argparse", "base64", "hashlib", "json", "re", "sys", "pathlib"}
+        allowed = {"argparse", "base64", "hashlib", "json", "re", "sys", "pathlib", "math", "collections"}
         for path in (INFRASTRUCTURE / "scripts/infra_core.py", INFRASTRUCTURE / "host/host_core.py"):
             tree = ast.parse(path.read_text())
             names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}

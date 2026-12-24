@@ -4,7 +4,7 @@ One EC2 instance on which both archival applications can run, away from your Mac
 repository.
 
 > **Status:** written without contacting AWS or Docker. The scripts for your Mac have run only against a fake AWS CLI, whose answers were written by
-> hand. The template and everything that runs on the instance have never run. Expect to fix small things, and treat every security statement here as a claim until you
+> hand. The stack was created for the first time on 2026-12-24. The setup of the instance has not been completed yet. Expect to fix small things, and treat every security statement here as a claim until you
 > have worked through the checklist in [docs/deployment.md](docs/deployment.md#part-2-verify-the-instance).
 
 - [docs/deployment.md](docs/deployment.md): permissions, first setup, and the verification checklist
@@ -274,7 +274,7 @@ police application is 20 GB, about the whole volume, so the check here comes fir
 | `/srv/archival`: both archives, quarantine, curriculum state and registry, settings without secrets | yes | **yes** |
 | Keys, sign-ins, attestation, images, releases, malware definitions, police staging | yes | no |
 
-A volume is formatted only if this stack created it, it is the right volume, and it is blank. Every other case is an error. If the volume is missing, Docker does not start,
+A volume is formatted only if this stack created it, it is the right volume, this instance has never used it, and it holds nothing but zeros or the random filler of a new AWS volume. Every other case is an error. If the volume is missing, Docker does not start,
 so nothing can be written in the wrong place.
 
 **There is no backup.** One volume in one zone holds the only copy until the planned S3 pipeline exists. That pipeline should get its own IAM role, not this one.

@@ -18,7 +18,7 @@ import host_core  # noqa: E402
 MOUNT = Path("/srv/archival")
 MARKER = MOUNT / ".archival-volume.json"
 UNIT = Path("/etc/systemd/system/srv-archival.mount")
-MIB = 1024 * 1024
+USED = Path("/etc/archival/volume-in-use")   # the volume that this instance has mounted before. It is never formatted again.
 
 
 def run(*command, accept=(0,)):
@@ -33,11 +33,11 @@ def lsblk(device):
 
 
 def looks_blank(device, size):
-    """New EBS volumes read as zeros. Look at the start and the end, where file systems and partition tables keep their data."""
+    """New EBS volumes hold zeros or random filler. Reads only."""
     with open(device, "rb") as stream:
-        for offset in (0, max(0, size - 4 * MIB)):
+        for offset, length in host_core.volume_samples(size):
             stream.seek(offset)
-            if any(stream.read(4 * MIB)):
+            if not host_core.never_written(stream.read(length)):
                 return False
     return True
 
@@ -87,7 +87,7 @@ def main():
     parser.add_argument("--volume-id", required=True)
     parser.add_argument("--may-initialize", choices=("yes", "no"), required=True)
     args = parser.parse_args()
-    may_initialize = args.may_initialize == "yes"
+    may_initialize = args.may_initialize == "yes" and not (USED.exists() and USED.read_text().strip() == args.volume_id)
 
     # EBS reports the volume ID as the serial number. Names such as /dev/nvme1n1 can change at every boot.
     serial = args.volume_id.replace("-", "")
@@ -116,6 +116,7 @@ def main():
     if host_core.check_marker(marker, os.listdir(MOUNT), may_initialize) == "write":
         MARKER.write_text(json.dumps({"purpose": host_core.VOLUME_LABEL, "volume_id": args.volume_id,
                                       "initialized_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n")
+    USED.write_text(args.volume_id + "\n")
     # Uses the added space after ./infra provision --update made the volume larger. Does nothing otherwise.
     run("resize2fs", device)
     print(f"{args.volume_id} is ready at {MOUNT}")
