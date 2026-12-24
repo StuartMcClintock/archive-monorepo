@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements/dev.in
       - name: Lint
-        run: ruff check src tests
+        run: ruff check src tests registry
       - name: Test (offline, synthetic fixtures only)
         run: python -m pytest
       - name: Validate the Compose file without building or starting anything

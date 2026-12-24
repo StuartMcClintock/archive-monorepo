@@ -15,8 +15,10 @@ from unittest import mock
 import yaml
 
 from police_archive import cli
+from police_archive.config import ConfigError
 from police_archive.documents.scanner import ClamdScanner, ScannerError
 from police_archive.eventlog import EventLog, redact
+from police_archive.lookup.service import load_key
 from police_archive.processing.client import ProcessorError, SpoolExtractor
 from police_archive.security import preflight
 
@@ -148,6 +150,38 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("attestation is missing", text)
 
+    def test_the_scout_and_the_finder_need_every_opt_in(self) -> None:
+        agencies = Path(self.enterContext(tempfile.TemporaryDirectory())) / "agencies.json"
+        agencies.write_text(json.dumps({"schema_version": 1, "agencies": [
+            {"ori": "TX0000001", "name": "A", "type": "City", "place": "A", "state": "TX"}]}))
+        settings = cli.load_settings(Path("config/collection.yaml"))
+        settings.finder.folder = agencies.parent
+        self.enterContext(mock.patch.object(cli, "load_settings", return_value=settings))
+        refuse = mock.Mock(side_effect=AssertionError("must not connect"))
+        self.enterContext(mock.patch.object(cli.BrokerClient, "connect", refuse))
+        self.enterContext(mock.patch.object(cli.LookupClient, "connect", refuse))
+        for base in (("scout", "--config", "config/departments.example.yaml"),
+                     ("find-websites",)):
+            with self.subTest(base[0]):
+                code, text = self.run_cli(*base, live=True)
+                self.assertEqual((code, "--live" in text), (3, True))
+                code, text = self.run_cli(*base, "--live")
+                self.assertEqual((code, preflight.LIVE_VARIABLE in text), (3, True))
+                flags = ("--live", *LLM_FLAGS, "--attestation", "/nonexistent")
+                code, text = self.run_cli(*base, *flags, live=True)
+                self.assertEqual((code, "attestation is missing" in text), (3, True))
+
+    def test_the_search_key(self) -> None:
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "brave_api_key"
+        for text in (None, "", "short", "two words here", "k\u00e9y-that-is-long"):
+            if text is not None:
+                path.write_text(text)
+            with self.assertRaises(ConfigError) as caught:
+                load_key(path)
+            self.assertNotIn(text or "none", str(caught.exception))
+        path.write_text(f"{KEY}\n")
+        self.assertEqual(load_key(path), KEY)
+
     def test_offline_commands(self) -> None:
         code, text = self.run_cli("validate-config", "--config", "config/departments.example.yaml")
         self.assertEqual(code, 0)
@@ -158,12 +192,13 @@ class CommandLineTests(unittest.TestCase):
     def test_services_refuse_to_start_unhardened(self) -> None:
         from police_archive.gateway import app
         from police_archive.llm import broker
+        from police_archive.lookup import service as lookup
         from police_archive.network import egress_proxy
         from police_archive.processing import service
 
         chosen = ["--llm-provider", "openai"]
         for module, arguments in (
-            (app, []), (service, []), (egress_proxy, [chosen]),
+            (app, []), (service, []), (lookup, []), (egress_proxy, [chosen]),
             (broker, [[*chosen, "--llm-backend", "api"]]),
             (broker, [[*chosen, "--llm-backend", "cli"]]),
         ):

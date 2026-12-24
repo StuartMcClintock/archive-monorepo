@@ -7,22 +7,28 @@ from pydantic import ValidationError
 
 from police_archive.llm.base import Decision, ErrorCategory, LlmError
 from police_archive.llm.contract import LlmConfig
+from police_archive.llm.roles import AgentName
 
 
 class BrokerClient:
-    def __init__(self, client: httpx.AsyncClient, config: LlmConfig) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient, config: LlmConfig, agent: AgentName = "collector"
+    ) -> None:
+        self._agent = agent
         self._client = client
         self._config = config
         self._selection = config.model_dump(include={"model", "effort", "timeout_seconds"})
 
     @classmethod
-    def connect(cls, url_template: str, config: LlmConfig) -> BrokerClient:
+    def connect(
+        cls, url_template: str, config: LlmConfig, agent: AgentName = "collector"
+    ) -> BrokerClient:
         """Each provider and backend pair has its own broker, named in the template."""
         url = url_template.replace("{provider}", config.provider).replace(
             "{backend}", config.backend
         )
         client = httpx.AsyncClient(base_url=url, trust_env=False, follow_redirects=False)
-        return cls(client, config)
+        return cls(client, config, agent)
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -37,7 +43,7 @@ class BrokerClient:
         return str(data.get("authentication"))
 
     async def decide(self, observation: str) -> Decision:
-        body = self._selection | {"observation": observation}
+        body = self._selection | {"observation": observation, "agent": self._agent}
         data = await self._post("/v1/decide", body, self._config.timeout_seconds + 30)
         try:
             return Decision.model_validate(data)

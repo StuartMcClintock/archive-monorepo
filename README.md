@@ -11,7 +11,7 @@ ordinary code decides what may be fetched, checks each file, and stores the orig
 | Project | What it preserves | Starting point | Status |
 | --- | --- | --- | --- |
 | [`curriculum-archival/`](curriculum-archival/README.md) | What K–12 schools teach: course catalogs, curriculum guides, syllabi, graduation requirements | A school from the included registry of NCES schools and districts | The registry works. The archiver has **never been run**. |
-| [`police-archival/`](police-archival/README.md) | Published police calls-for-service logs, dispatch logs and historical CAD records | A list of departments and approved websites that you supply | MVP, **tested only against synthetic data** |
+| [`police-archival/`](police-archival/README.md) | Published police calls-for-service logs, dispatch logs and historical CAD records | Departments and websites that you approve, with an included registry of US agencies to choose from | MVP, **tested only against synthetic data** |
 
 Neither project has collected from a real website yet. The reasoning behind each is in the
 [curriculum objective](curriculum-archival/PROJECT_OBJECTIVE.md) and the

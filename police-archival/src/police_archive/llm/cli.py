@@ -176,7 +176,7 @@ class OpenAICLIBackend(_CliBackend):
             "web_search": "disabled",
             "approval_policy": "never",
             "project_doc_max_bytes": 0,
-            "developer_instructions": structured_prompt(),
+            "developer_instructions": structured_prompt(request.agent),
         }
         if request.effort:
             settings["model_reasoning_effort"] = request.effort
@@ -220,7 +220,7 @@ class OpenAICLIBackend(_CliBackend):
 
         with tempfile.TemporaryDirectory(prefix="llm-") as directory:
             scratch = _scratch(directory)
-            (scratch / "schema.json").write_text(json.dumps(decision_schema()))
+            (scratch / "schema.json").write_text(json.dumps(decision_schema(request.agent)))
             result = await run_process(
                 [self._find(), *self.arguments(request, scratch)],
                 env=self._environment(scratch),
@@ -286,8 +286,8 @@ class AnthropicCLIBackend(_CliBackend):
             "--setting-sources", "project",
             "--max-turns", "4",
             "--model", request.model,
-            "--system-prompt", structured_prompt(),
-            "--json-schema", json.dumps(decision_schema()),
+            "--system-prompt", structured_prompt(request.agent),
+            "--json-schema", json.dumps(decision_schema(request.agent)),
         ]
         if request.effort:
             arguments += ["--effort", request.effort]

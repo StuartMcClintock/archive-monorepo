@@ -23,7 +23,8 @@ from police_archive.llm.broker import Broker, build_backend, create_app, load_ap
 from police_archive.llm.cli import AnthropicCLIBackend, OpenAICLIBackend
 from police_archive.llm.client import BrokerClient
 from police_archive.llm.contract import LlmConfig, LlmFileSettings
-from police_archive.llm.structured import decision_schema, decode_calls
+from police_archive.llm.roles import ROLES
+from police_archive.llm.structured import decision_schema, decode_calls, structured_prompt
 from police_archive.network.egress_proxy import ALLOWED_HOSTS, EgressProxy
 from police_archive.security.preflight import SecurityConfigurationError
 from tests.support.clis import (
@@ -210,11 +211,34 @@ class ApiBackendTests(BackendCase):
             {"system": "x"}, {"tools": []}, {"url": "https://e.test/"}, {"executable": "/bin/sh"},
             {"arguments": ["-c"]}, {"provider": "openai"}, {"backend": "cli"}, {"model": "--x"},
             {"model": "../files"}, {"effort": "ultra"}, {"timeout_seconds": 0},
+            {"agent": "assistant"}, {"agent": {"prompt": "x"}},
         ):
             with self.subTest(extra):
                 response = await client._client.post("/v1/decide", json=valid | extra)
                 self.assertEqual(response.json()["code"], "bad_request")
         self.assertEqual(upstream.requests, [])
+
+    async def test_each_agent_gets_its_own_prompt_and_tools(self) -> None:
+        for name, role in ROLES.items():
+            for provider in ("anthropic", "openai"):
+                reply = getattr(self, f"{provider}_reply")()
+                upstream, client = self.api(provider, reply)
+                client._agent = name
+                await client.decide("{}")
+                body = json.loads(upstream.bodies[0] or b"")
+                self.assertEqual([tool["name"] for tool in body["tools"]], list(role.tools))
+                self.assertIn(role.prompt[:300], json.dumps(body, ensure_ascii=False).replace(
+                    "\\n", "\n").replace('\\"', '"'))
+            schema = decision_schema(name)["properties"]["calls"]["items"]["properties"]
+            self.assertEqual(schema["name"]["enum"], list(role.tools))
+            for field, kind in schema.items():  # What both CLIs accept: plain, nullable values.
+                self.assertIn(kind["type"], ("string", ["string", "null"], ["integer", "null"],
+                                             ["boolean", "null"]), field)
+            self.assertIn(role.prompt, structured_prompt(name))
+        self.assertNotIn("download_document", ROLES["scout"].tools)
+        for tools in (ROLES["scout"].tools, ROLES["finder"].tools):
+            fields = {field for tool in tools.values() for field in tool.model_fields}
+            self.assertFalse(fields & {"url", "host", "address", "path"})
 
     async def test_operator_limits_on_models_and_tokens(self) -> None:
         upstream, client = self.api("anthropic", self.anthropic_reply(), allowed_models=["other"])

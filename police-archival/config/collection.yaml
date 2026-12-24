@@ -64,6 +64,24 @@ hard_limits:
   max_retry_after_seconds: 600
   min_request_interval_seconds: 1.0
 
+# The scout maps where a department publishes records, before collection. Per department.
+# run.no_limits does not lift the budgets of the scout or the finder.
+scout:
+  max_pages: 20
+  max_turns: 25
+  token_budget: 150000
+  timeout_seconds: 900
+
+# The finder searches for the website of an agency that has none. Per agency.
+finder:
+  folder: /data/finder
+  max_searches: 4
+  max_pages: 6
+  max_turns: 10
+  token_budget: 60000
+  timeout_seconds: 600
+  search_ceiling: 1000         # All searches until the lookup service restarts. They can cost money.
+
 # Container paths. The Compose file mounts dedicated project locations here.
 storage:
   archive_dir: /data/archive
@@ -74,6 +92,7 @@ storage:
 services:
   gateway_url: http://gateway:8080
   llm_broker_url: "http://llm-{provider}-{backend}:8081"
+  lookup_url: http://lookup:8084
   clamd_socket: /run/clamd/clamd.sock
   max_definition_age_hours: 72
   processor_timeout_seconds: 300

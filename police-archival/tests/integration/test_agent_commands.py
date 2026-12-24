@@ -1,0 +1,103 @@
+"""The scout and find-websites commands from the command line to the files they leave."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+from police_archive import cli
+from police_archive.llm.base import ErrorCategory, LlmError
+from police_archive.security import preflight
+from tests.support.fakes import OfflineCase, ScriptedModel
+
+SCOUT = [
+    lambda seen: [("set_police_page", {"page_id": seen["current_page"]["id"]}),
+                  ("finish", {"summary": "done"})],
+]
+
+
+class Broker(ScriptedModel):
+    async def check(self) -> str:
+        return "api_key"
+
+    async def aclose(self) -> None:
+        return None
+
+
+class Lookup:
+    async def check(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def search(self, query: str) -> list[dict[str, str]]:
+        return [{"id": "R1", "url": "https://a.example/pd", "title": "A", "description": ""}]
+
+    async def open(self, result: str) -> tuple[str, str, bytes]:
+        return "https://a.example/pd", "text/html", b"<title>Aville, TX</title>"
+
+
+class CommandTests(OfflineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        live = {preflight.LIVE_VARIABLE: preflight.LIVE_VALUE}
+        for patch in (
+            mock.patch.dict("os.environ", live),
+            mock.patch.object(cli, "load_configuration", return_value=self.configuration),
+            mock.patch.object(cli, "load_settings", return_value=self.configuration.settings),
+            mock.patch.object(cli, "collector_problems", return_value=[]),
+            mock.patch.object(cli.GatewayClient, "connect", lambda url: self.gateway_client()),
+        ):
+            self.enterContext(patch)
+
+    async def run_command(self, broker: Broker, *arguments: str) -> tuple[int, str]:
+        args: argparse.Namespace = cli.build_parser().parse_args([
+            *arguments, "--live", "--llm-provider", "anthropic", "--llm-backend", "api",
+            "--llm-model", "fixture-model"])
+        connect = mock.Mock(return_value=broker)
+        action = cli._scout if args.command == "scout" else cli._find_websites
+        output = io.StringIO()
+        with (mock.patch.object(cli.BrokerClient, "connect", connect),
+              contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+            code = await action(args)
+        self.agent = connect.call_args.args[2] if connect.called else None
+        return code, output.getvalue()
+
+    async def test_scout(self) -> None:
+        # Neither the scanner nor the document processor is running, and neither is needed.
+        code, text = await self.run_command(Broker(SCOUT), "scout", "--department", "gammaton-pd")
+        self.assertEqual((code, self.agent), (0, "scout"), text)
+        self.assertIn("gammaton-pd: mapped (finished)", text)
+        found = json.loads((self.archive / "maps/gammaton-pd.json").read_text())
+        self.assertEqual(found["police_page"], "https://gammaton.example/pd/dispatch")
+
+    async def test_scout_reports_an_early_stop(self) -> None:
+        stopped = LlmError(ErrorCategory.API_QUOTA_EXHAUSTED)
+        code, text = await self.run_command(Broker([stopped]), "scout", "--workers", "1")
+        self.assertEqual((code, "api_quota_exhausted" in text), (4, True))
+
+    async def test_find_websites(self) -> None:
+        folder = self.tmp / "finder"
+        folder.mkdir()
+        self.configuration.settings.finder.folder = folder
+        agency: dict[str, Any] = {"ori": "TX0000001", "name": "Aville Police Department",
+                                  "type": "City", "place": "AVILLE", "state": "TX"}
+        (folder / "agencies.json").write_text(
+            json.dumps({"schema_version": 1, "agencies": [agency]}))
+        self.enterContext(mock.patch.object(cli, "LookupClient", SimpleNamespace(
+            connect=lambda url: Lookup())))
+        turns = [[("search_web", {"query": "aville police"})],
+                 [("open_result", {"result_id": "R1"})],
+                 [("propose_website", {"result_id": "R1", "basis": "City"})]]
+        code, text = await self.run_command(Broker(turns), "find-websites")
+        self.assertEqual((code, self.agent), (0, "finder"), text)
+        self.assertIn("1 proposed, 0 not found", text)
+        code, text = await self.run_command(Broker([]), "find-websites")
+        self.assertEqual((code, self.agent), (0, None))
+        self.assertIn("tried before", text)

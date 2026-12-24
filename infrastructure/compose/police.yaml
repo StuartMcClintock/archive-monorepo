@@ -28,6 +28,13 @@ services:
     mem_limit: ${PROCESSOR_MEMORY:-1536m}
     memswap_limit: ${PROCESSOR_MEMORY:-1536m}
 
+  finder:
+    mem_limit: 1g
+    memswap_limit: 1g
+    volumes:
+      - {type: bind, source: /etc/archival/police/deployment-attestation.yaml, target: /config/deployment-attestation.yaml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/finder, target: /data/finder, bind: {create_host_path: false}}
+
   llm-openai-api: {mem_limit: 512m, memswap_limit: 512m}
   llm-anthropic-api: {mem_limit: 512m, memswap_limit: 512m}
   llm-openai-cli: {mem_limit: 1g, memswap_limit: 1g}
@@ -67,3 +74,5 @@ secrets:
     file: /etc/archival/police/secrets/openai_api_key
   anthropic_api_key:
     file: /etc/archival/police/secrets/anthropic_api_key
+  brave_api_key:
+    file: /etc/archival/police/secrets/brave_api_key

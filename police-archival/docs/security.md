@@ -15,6 +15,8 @@ attack on one component gains little. Containers reduce risk; they do not remove
 | collector | gateway and broker only | none | archive, quarantine, jobs |
 | processor | none | none | results only |
 | clamd | none | none | its socket |
+| finder | broker and lookup only | none | its own results |
+| lookup | internet, finder | search key | nothing |
 | clamav-update | internet | none | definitions |
 
 Only one LLM broker needs to run: the one you selected. API brokers contact provider URLs fixed in code.
@@ -36,7 +38,9 @@ AWS credentials do not belong anywhere in this deployment.
 | Malware | Signature checks, clamd, quarantine. Any error means no release |
 | Parser exploits | Separate no-network container, one limited process per document, output re-verified |
 | Path tricks | Names built only from controlled values; relative paths validated; symlinks refused |
-| Key or login theft | Each credential exists only in its broker; callers cannot choose the prompt, tools, executable, arguments or URL |
+| A wrong or hostile website is found | The finder can only propose. The registry checks again, and approves only a registered .gov domain by itself |
+| Misled finder | No route to the collector, gateway or archive. The lookup service opens only what a search returned, or what that redirects to, at public addresses and without scripts |
+| Key or login theft | Each credential exists only in its broker or the lookup service; callers name one of three known agents, and cannot choose the prompt, tools, executable, arguments or URL |
 | A model CLI acting on its own | Tools switched off, event stream watched, process group killed at the first tool event, no route out except the proxy |
 | Billing by the wrong method | Separate brokers, login type verified before a run, conflicting variables refused, no fallback |
 | Sensitive data in prompts or logs | Table bodies removed, contact details masked, log fields from a closed list |
@@ -68,6 +72,8 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
   able to read. Codex has no switch that provably removes every tool. The restrictions are described in
   [llm-backends.md](llm-backends.md), and are untested against the real programs. API backends have a
   much smaller attack surface.
+- **The finder reads unknown websites.** It parses their HTML in its own container. What it leaves is text from
+  strangers: the registry strips control characters, but a convincing false website can still convince a reviewer.
 - **Subscription charges.** The application cannot see or cap paid credits on a plan.
 - **Personal data.** Masking is pattern-based and does not recognize names. Link labels, headings and
   a short excerpt from each page are sent to the LLM provider.

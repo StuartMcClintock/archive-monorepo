@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from pydantic import Field
 
 from police_archive.llm.contract import EffortName, ModelId, PositiveInt
+from police_archive.llm.roles import AgentName
 from police_archive.models import Strict
 
 MAX_OBSERVATION_CHARS = 80_000
@@ -117,6 +118,7 @@ class ModelSelection(Strict):
 
 
 class ModelRequest(ModelSelection):
+    agent: AgentName = "collector"  # Selects the broker's own prompt and tools.
     observation: str = Field(min_length=1, max_length=MAX_OBSERVATION_CHARS)
 
 

@@ -207,9 +207,33 @@ class ServiceSettings(Strict):
     llm_broker_url: str = Field(
         "http://llm-{provider}-{backend}:8081", pattern=r"^http://[a-z0-9.{}-]+:\d+$"
     )
+    lookup_url: str = Field("http://lookup:8084", pattern=r"^http://[a-z0-9.-]+:\d+$")
     clamd_socket: Path = Path("/run/clamd/clamd.sock")
     max_definition_age_hours: float = Field(72, gt=0)
     processor_timeout_seconds: float = Field(300, gt=0)
+
+
+class ScoutSettings(Strict):
+    """Budgets for looking at one department. run.no_limits does not lift them."""
+
+    max_pages: int = Field(20, ge=1, le=60)
+    max_turns: int = Field(25, ge=1, le=100)
+    token_budget: int = Field(150_000, ge=1_000, le=1_000_000)
+    timeout_seconds: float = Field(900, gt=0, le=7200)
+
+
+class FinderSettings(Strict):
+    """Budgets for finding one agency's website. run.no_limits does not lift them."""
+
+    folder: Path = Path("data/finder")  # Holds agencies.json and results/.
+
+    max_searches: int = Field(4, ge=1, le=20)
+    max_pages: int = Field(6, ge=1, le=30)
+    max_turns: int = Field(10, ge=1, le=50)
+    token_budget: int = Field(60_000, ge=1_000, le=500_000)
+    timeout_seconds: float = Field(600, gt=0, le=3600)
+    # Enforced by the lookup service until it restarts, because each search can cost money.
+    search_ceiling: int = Field(1_000, ge=1)
 
 
 class Settings(Strict):
@@ -220,6 +244,8 @@ class Settings(Strict):
     hard_limits: Limits
     storage: StorageSettings = Field(default_factory=StorageSettings)
     services: ServiceSettings = Field(default_factory=ServiceSettings)
+    scout: ScoutSettings = Field(default_factory=ScoutSettings)
+    finder: FinderSettings = Field(default_factory=FinderSettings)
 
 
 class Configuration(BaseModel):
