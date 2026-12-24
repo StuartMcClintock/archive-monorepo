@@ -1,13 +1,16 @@
 """Tests of the decisions in infra_core.py and host_core.py. They use synthetic values only, and start no program."""
 import copy
 import json
+import random
 import re
 import tempfile
+import zlib
 import unittest
 from pathlib import Path
 
 from .support import INFRASTRUCTURE
 
+import data_volume
 import host_core
 import infra_core
 
@@ -225,6 +228,43 @@ class VolumeTests(unittest.TestCase):
     BLANK = {"serial": "vol01", "expected_serial": "vol01", "type": "disk", "children": [], "mounted_at": [], "is_system_disk": False,
              "signatures": [], "label": "", "looks_blank": True}
     USED = {**BLANK, "signatures": ["ext4"], "label": "archival-data", "looks_blank": False}
+
+    def test_only_zeros_and_random_filler_count_as_new(self):
+        """AWS delivered a volume of random filler with a zero block near each end on 2026-12-24."""
+        noise, zeros = random.Random(1).randbytes(4 * 1024 * 1024), bytes(4096)
+        for new in (zeros * 8, noise, zeros + noise[4096:], noise[:-4096] + zeros):
+            self.assertTrue(host_core.never_written(new))
+        table = b"".join(number.to_bytes(4, "little") for number in range(1024))   # like the tables of a file system
+        text = (b"plain text of an archived document. " * 120)[:4096]
+        for used in (b"\1" + bytes(4095), bytes(4095) + b"\1", table, text, noise[:2048] + bytes(2048), b"\xff" * 4096):
+            for data in (used, noise[:40960] + used + noise[:40960], zeros * 4 + used):
+                self.assertFalse(host_core.never_written(data))
+        self.assertFalse(host_core.never_written(zlib.compress(text) + bytes(4096)))
+
+    def test_a_damaged_archive_volume_is_not_taken_for_a_new_one(self):
+        """Its beginning and end are lost, but one backup of the tables is left, in any of the places where ext4 puts them."""
+        mib = 1024 * 1024
+        for size in (10 * 1024 * mib, 20 * 1024 * mib, 2000 * 1024 * mib):
+            samples = host_core.volume_samples(size)
+            self.assertLess(sum(length for _, length in samples), 32 * mib)
+            self.assertTrue(all(0 <= offset and offset + length <= size for offset, length in samples))
+            for group in (1, 3, 5, 7, 9, 25, 27, 49):
+                self.assertIn(group * 128 * mib, [offset for offset, _ in samples])
+        with tempfile.NamedTemporaryFile() as disk:
+            size = 1024 * mib
+            disk.truncate(size)   # sparse
+            self.assertTrue(data_volume.looks_blank(disk.name, size))
+            disk.seek(3 * 128 * mib)
+            superblock = bytearray(1024)
+            superblock[56:58] = b"\x53\xef"
+            disk.write(superblock)
+            disk.flush()
+            self.assertFalse(data_volume.looks_blank(disk.name, size))
+
+    def test_a_volume_in_use_is_never_formatted_again(self):
+        source = (INFRASTRUCTURE / "host/data_volume.py").read_text()
+        self.assertIn('args.may_initialize == "yes" and not (USED.exists() and USED.read_text().strip() == args.volume_id)', source)
+        self.assertLess(source.index("check_marker("), source.index("USED.write_text("), "only after the volume is known to be good")
 
     def test_a_new_volume_is_formatted_once(self):
         self.assertEqual(host_core.decide_volume(self.BLANK, True), "initialize")

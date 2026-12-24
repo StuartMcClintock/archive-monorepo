@@ -3,7 +3,9 @@
 Nothing here starts a program, opens a connection or writes a file, so the tests can cover it completely. Keep it that way.
 """
 import json
+import math
 import re
+from collections import Counter
 
 PROJECTS = {
     "curriculum": {
@@ -81,6 +83,30 @@ def parse_settings(text):
 
 
 # ---------------------------------------------------------------- data volume
+BLOCK = 4096
+
+
+def never_written(data):
+    """True if every block is all zeros or random, which is how AWS delivers new volumes. The tables of a file system are neither.
+
+    4096 random bytes have an entropy of about 7.955 bits per byte, and rarely less than 7.93. Compressed files can come close, so
+    this alone does not prove much: look at the places where a file system keeps its tables (see volume_samples).
+    """
+    for start in range(0, len(data), BLOCK):
+        block = data[start:start + BLOCK]
+        if any(block) and -sum(n / len(block) * math.log2(n / len(block)) for n in Counter(block).values()) < 7.9:
+            return False
+    return True
+
+
+def volume_samples(size):
+    """(offset, length) of the places to look at: both ends, and the start of the block groups of ext4, which are 128 MiB apart. Copies of
+    its main tables are in groups 1, 3, 5, 7, 9, 25, 27, 49, 81 and 125, so a formatted volume is noticed even if its beginning is lost."""
+    mib = 1024 * 1024
+    groups = range(1, min(size // (128 * mib), 256))
+    return [(0, 4 * mib), *((group * 128 * mib, 64 * 1024) for group in groups), (max(0, size - 4 * mib) // BLOCK * BLOCK, 4 * mib)]
+
+
 def decide_volume(facts, may_initialize):
     """Return "mount" or "initialize", or refuse. Formatting needs every sign that the disk is new, and permission."""
     if facts["serial"] != facts["expected_serial"]:
@@ -96,9 +122,9 @@ def decide_volume(facts, may_initialize):
             return "mount"
         raise Refused(f"the volume holds something else ({', '.join(facts['signatures'])}, label {facts['label']!r}). It was not changed")
     if not facts["looks_blank"]:
-        raise Refused("the volume has no known file system but is not blank. It was not changed")
+        raise Refused("the volume has no known file system, but holds something other than zeros or random filler. It was not changed")
     if not may_initialize:
-        raise Refused("the volume is blank, but it was given as an existing archive volume. Check EXISTING_DATA_VOLUME_ID")
+        raise Refused("the volume is blank, but it was given as an existing archive volume, or this instance has used it before. It was not changed")
     return "initialize"
 
 
