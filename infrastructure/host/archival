@@ -312,8 +312,9 @@ def find(args):
         raise Refused("only police has a finder")
     if not (DATA / "police/finder/agencies.json").is_file():
         raise Refused("no list of agencies. On your Mac: python3 -m registry missing. Here: sudo archival edit police agencies")
-    if not (CONFIG / "police/secrets/brave_api_key").stat().st_size:
-        raise Refused("no search key: sudo archival set-secret police brave_api_key")
+    keys = [CONFIG / "police/secrets" / name for name in sorted(PROJECTS["police"]["secrets"]["lookup"])]
+    if not any(key.is_file() and key.stat().st_size for key in keys):
+        raise Refused(f"no search key: sudo archival set-secret police {' or '.join(key.name for key in keys)}")
     start_job(args, "finder_service", "find-websites")
 
 

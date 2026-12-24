@@ -123,7 +123,7 @@ class ComposeTests(unittest.TestCase):
             {
                 "llm-openai-api": ["openai_api_key"],
                 "llm-anthropic-api": ["anthropic_api_key"],
-                "lookup": ["brave_api_key"],
+                "lookup": ["brave_api_key", "tavily_api_key"],
             },
         )
         logins = {

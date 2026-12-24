@@ -135,6 +135,9 @@ class HostCommandTests(unittest.TestCase):
         key.touch()
         with self.assertRaisesRegex(Refused, "no search key"):
             self.job(self.host.find)
+        key.with_name("tavily_api_key").write_text("synthetic")   # one of the two is enough
+        self.job(self.host.find)
+        key.with_name("tavily_api_key").unlink()   # a host that was set up before there were two
         key.write_text("synthetic")
         self.assertEqual(self.job(self.host.find), [*start, "-T", "--name", "finder", "find-websites", "--live"])
         for function in (self.host.scout, self.host.find):

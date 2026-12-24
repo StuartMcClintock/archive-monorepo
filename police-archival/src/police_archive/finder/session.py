@@ -24,7 +24,10 @@ from police_archive.util import clean_metadata
 
 # Another search cannot help until a person acts, so these end the whole batch.
 FATAL = frozenset(
-    {"search_ceiling", "search_key_refused", "search_quota", "lookup_unavailable", "unknown_result"}
+    {
+        "search_ceiling", "search_key_refused", "search_quota", "no_search_key",
+        "lookup_unavailable", "unknown_result",
+    }
 )
 MAX_TEXT = 200_000
 

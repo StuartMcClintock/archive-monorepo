@@ -18,7 +18,7 @@ from police_archive import cli
 from police_archive.config import ConfigError
 from police_archive.documents.scanner import ClamdScanner, ScannerError
 from police_archive.eventlog import EventLog, redact
-from police_archive.lookup.service import load_key
+from police_archive.lookup.service import load_keys
 from police_archive.processing.client import ProcessorError, SpoolExtractor
 from police_archive.security import preflight
 
@@ -172,15 +172,21 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual((code, "attestation is missing" in text), (3, True))
 
     def test_the_search_key(self) -> None:
-        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "brave_api_key"
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        brave, tavily = folder / "brave_api_key", folder / "tavily_api_key"
+        tavily.touch()
         for text in (None, "", "short", "two words here", "k\u00e9y-that-is-long"):
             if text is not None:
-                path.write_text(text)
+                brave.write_text(text)
             with self.assertRaises(ConfigError) as caught:
-                load_key(path)
+                load_keys(folder)
             self.assertNotIn(text or "none", str(caught.exception))
-        path.write_text(f"{KEY}\n")
-        self.assertEqual(load_key(path), KEY)
+        brave.write_text(f"{KEY}\n")
+        self.assertEqual(load_keys(folder), {"brave": KEY})
+        tavily.write_text("another-key")
+        self.assertEqual(load_keys(folder), {"brave": KEY, "tavily": "another-key"})
+        brave.write_text("")
+        self.assertEqual(load_keys(folder), {"tavily": "another-key"})
 
     def test_offline_commands(self) -> None:
         code, text = self.run_cli("validate-config", "--config", "config/departments.example.yaml")

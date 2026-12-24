@@ -75,6 +75,7 @@ scout:
 # The finder searches for the website of an agency that has none. Per agency.
 finder:
   folder: /data/finder
+  search: auto                 # brave | tavily | auto: the one that has a key. For one run: --search
   max_searches: 4
   max_pages: 6
   max_turns: 10

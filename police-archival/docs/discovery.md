@@ -25,8 +25,18 @@ interruption. `--again` includes everything.
 
 ## 1. Find missing websites
 
-The finder needs a Brave Search API key in `secrets/brave_api_key`. Each search counts against your plan there.
-`finder.search_ceiling` limits the searches until the lookup service restarts, and the model costs extra.
+The finder needs a key for a web search. Each search counts against your plan there.
+
+| Search | Key | Free each month | After that, on 2026-12-24 |
+| --- | --- | --- | --- |
+| [Brave](https://brave.com/search/api/) | `secrets/brave_api_key` | $5 of credit, about 1,000 searches. Needs a card, so set a usage limit there | $5 per 1,000 |
+| [Tavily](https://docs.tavily.com/documentation/api-credits) | `secrets/tavily_api_key` | 1,000 searches, no card | Stops, or $8 per 1,000 if you turn on pay-as-you-go |
+
+Set one or both, and leave the other file empty. `--search brave` or `--search tavily` chooses for one run, and
+`finder.search` in `config/collection.yaml` for all. Without a choice, the finder uses the one that has a key, and Brave
+if both have one. It never changes to the other one by itself: when a plan is used up, the run stops, and repeating
+the command with the other one goes on with the agencies that are left. To compare the two, repeat a small batch with
+`--again`; each result file names its search. `finder.search_ceiling` limits the searches until the lookup service restarts, and the model costs extra.
 
 ```sh
 mkdir -p data/finder/results                                          # On Linux, results/ owned by uid 10010
@@ -86,14 +96,14 @@ departments that the OpenPoliceData project lists with calls for service.
 ## On the instance
 
 ```sh
-sudo archival set-secret police brave_api_key
+sudo archival set-secret police brave_api_key          # or tavily_api_key, or both
 sudo archival edit police agencies                     # paste the output of "missing"
-sudo archival find police -- --live
+sudo archival find police -- --live                    # add --search tavily or --search brave to choose
 sudo archival scout police -- --live --department <id>
 sudo archival findings police                          # lists results and maps; add a name to print one
 ```
 
 `find` and `scout` have the same conditions as `collect`: built, tested, verified and authorized, and one job at a time.
 Copy the printed JSON into a file on your computer for `add-proposals` or `add-maps`. An instance that was set up
-before this feature needs `./infra bootstrap` once, for the new folder and the empty key file.
+before this feature needs `./infra bootstrap` once, for the new folder and the empty key files.
 `archival verify` looks only at running containers, so it does not test the finder's.

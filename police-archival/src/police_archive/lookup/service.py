@@ -1,4 +1,4 @@
-"""Web search and page opening for the finder, with the search key and its own route out.
+"""Web search and page opening for the finder, with the search keys and its own route out.
 
 The finder sends words, or the id of an earlier search result. It can never name an address, so a
 misled finder cannot carry data to a website of an attacker's choice. Pages are opened without
@@ -16,9 +16,8 @@ import re
 import sys
 import zlib
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
-from urllib.parse import urlencode
 
 import uvicorn
 from pydantic import Field, ValidationError
@@ -27,7 +26,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from police_archive.config import ConfigError, Settings, load_settings
+from police_archive.config import ConfigError, SearchProvider, Settings, load_settings
+from police_archive.lookup.providers import PROVIDERS, RESULTS_PER_SEARCH, secret_name
 from police_archive.models import Strict
 from police_archive.network.connector import HttpsUpstream, Upstream, UpstreamError
 from police_archive.network.robots import MAX_ROBOTS_BYTES, parse_robots
@@ -46,10 +46,8 @@ from police_archive.security.preflight import (
 )
 from police_archive.util import read_regular
 
-SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
-SECRET = Path("/run/secrets/brave_api_key")
+SECRETS = Path("/run/secrets")
 META_HEADER = "x-archive-meta"
-RESULTS_PER_SEARCH = 10
 MAX_KNOWN_RESULTS = 5_000
 MAX_SEARCH_BYTES = 2_000_000
 MAX_REQUEST_BYTES = 4_000
@@ -66,6 +64,7 @@ class LookupFailure(Exception):
 
 
 class SearchRequest(Strict):
+    provider: SearchProvider
     query: str = Field(min_length=3, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")
 
 
@@ -77,39 +76,42 @@ class LookupCore:
     def __init__(
         self,
         settings: Settings,
-        key: str,
+        keys: Mapping[SearchProvider, str],
         upstream: Upstream,
         throttle: HostThrottle | None = None,
     ) -> None:
         self._limits = settings.limits
         self._ceiling = settings.finder.search_ceiling
         self._agent = settings.run.user_agent
-        self._key = key
+        self._keys = dict(keys)
         self._upstream = upstream
         self._throttle = throttle or HostThrottle()
         self._searches = 0
         self._count = 0
         self._known: OrderedDict[str, str] = OrderedDict()
 
-    async def search(self, query: str) -> list[dict[str, str]]:
+    @property
+    def providers(self) -> list[SearchProvider]:
+        return [name for name in PROVIDERS if name in self._keys]
+
+    async def search(self, name: SearchProvider, query: str) -> list[dict[str, str]]:
+        if name not in self._keys:
+            raise LookupFailure("no_search_key", f"{secret_name(name)} is empty")
         if self._searches >= self._ceiling:
             raise LookupFailure(
                 "search_ceiling", "restart the lookup service to reset finder.search_ceiling"
             )
         self._searches += 1
-        parameters = {"q": query, "count": RESULTS_PER_SEARCH, "country": "us"}
-        headers = {
-            "Accept": "application/json",
-            "Accept-Encoding": "identity",
-            "X-Subscription-Token": self._key,
-        }
-        await self._throttle.wait(host_of(SEARCH_URL), 1.1)  # Entry plans allow one a second.
+        provider = PROVIDERS[name]
+        call = provider.call(query, self._keys[name])
+        # Brave's entry plan allows one a second, and Tavily's 100 a minute.
+        await self._throttle.wait(host_of(call.url), 1.1)
         status, sent, body = await self._get(
-            f"{SEARCH_URL}?{urlencode(parameters)}", headers, MAX_SEARCH_BYTES
+            call.url, call.headers, MAX_SEARCH_BYTES, call.method, call.body
         )
-        if status in (401, 403):
+        if status in provider.refused:
             raise LookupFailure("search_key_refused", "the search provider refused the key")
-        if status == 402:
+        if status in provider.used_up:
             raise LookupFailure("search_quota", "the search provider reports a used-up plan")
         if status != 200:
             raise LookupFailure(
@@ -119,9 +121,9 @@ class LookupCore:
                 retry_after=parse_retry_after(sent.get("retry-after")),
             )
         try:
-            found = (json.loads(body).get("web") or {}).get("results") or []
+            found = provider.items(json.loads(body))
             return [entry for item in found[:RESULTS_PER_SEARCH] if (entry := self._remember(item))]
-        except (ValueError, AttributeError, TypeError) as exc:
+        except (ValueError, KeyError, AttributeError, TypeError) as exc:
             raise LookupFailure("search_failed", "unreadable search answer") from exc
 
     def _remember(self, item: dict[str, object]) -> dict[str, str] | None:
@@ -193,14 +195,19 @@ class LookupCore:
         raise LookupFailure("robots_disallowed", "robots.txt does not admit this address")
 
     async def _get(
-        self, url: str, headers: dict[str, str], limit: int
+        self,
+        url: str,
+        headers: dict[str, str],
+        limit: int,
+        method: str = "GET",
+        body: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         """One request. The connector resolves once and connects to public addresses only."""
         timeout = self._limits.request_timeout_seconds
         try:
             async with (
                 asyncio.timeout(timeout),
-                self._upstream.open("GET", url, headers, timeout) as response,
+                self._upstream.open(method, url, headers, timeout, body) as response,
             ):
                 data = await _read(response.body, limit)
                 return response.status, response.headers, _plain(response.headers, data, limit)
@@ -249,7 +256,7 @@ def _plain(headers: dict[str, str], data: bytes, limit: int) -> bytes:
 
 def create_app(core: LookupCore) -> Starlette:
     async def health(_: Request) -> Response:
-        return JSONResponse({"status": "ok", "service": "lookup"})
+        return JSONResponse({"status": "ok", "service": "lookup", "search": core.providers})
 
     def answer[T: Strict](
         model: type[T], act: Callable[[T], object]
@@ -272,7 +279,7 @@ def create_app(core: LookupCore) -> Starlette:
         return endpoint
 
     async def search(request: SearchRequest) -> Response:
-        return JSONResponse({"results": await core.search(request.query)})
+        return JSONResponse({"results": await core.search(request.provider, request.query)})
 
     async def open_result(request: OpenRequest) -> Response:
         meta, body = await core.open(request.result)
@@ -302,14 +309,22 @@ def _refusal(failure: LookupFailure) -> JSONResponse:
     )
 
 
-def load_key(path: Path = SECRET) -> str:
-    try:
-        key = read_regular(path, 4096).decode("ascii").strip()
-    except (ValueError, OSError) as exc:
-        raise ConfigError(f"the search key {path} is not readable") from exc
-    if not re.fullmatch(r"[\x21-\x7e]{8,500}", key):
-        raise ConfigError("the brave_api_key secret is empty or malformed")
-    return key
+def load_keys(folder: Path = SECRETS) -> dict[SearchProvider, str]:
+    """The keys that are set. An empty file means that this provider is not used."""
+    keys: dict[SearchProvider, str] = {}
+    for provider in PROVIDERS:
+        name = secret_name(provider)
+        try:
+            key = read_regular(folder / name, 4096).decode("ascii").strip()
+        except (ValueError, OSError) as exc:
+            raise ConfigError(f"the search key {name} is not readable") from exc
+        if key and not re.fullmatch(r"[\x21-\x7e]{8,500}", key):
+            raise ConfigError(f"the {name} secret is malformed")
+        if key:
+            keys[provider] = key
+    if not keys:
+        raise ConfigError("no search key is set: " + " or ".join(map(secret_name, PROVIDERS)))
+    return keys
 
 
 def main() -> None:
@@ -321,10 +336,10 @@ def main() -> None:
         settings = load_settings(
             Path(os.environ.get("POLICE_ARCHIVE_SETTINGS", "/config/collection.yaml"))
         )
-        key = load_key()
+        keys = load_keys()
     except (ConfigError, SecurityConfigurationError) as exc:
         sys.exit(f"lookup refused to start: {exc}")
-    core = LookupCore(settings, key, HttpsUpstream())
+    core = LookupCore(settings, keys, HttpsUpstream())
     # Binds inside the container only; Compose publishes no ports.
     uvicorn.run(
         create_app(core), host="0.0.0.0", port=8084, access_log=False, server_header=False

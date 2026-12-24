@@ -11,13 +11,14 @@ import sys
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from police_archive.config import (
     ConfigError,
     Configuration,
     Department,
     Mode,
+    SearchProvider,
     load_configuration,
     load_settings,
 )
@@ -95,6 +96,11 @@ def build_parser() -> argparse.ArgumentParser:
         departments=False,
     )
     find.add_argument("--limit", type=int, help="Stop after this many agencies.")
+    find.add_argument(
+        "--search",
+        choices=["auto", *get_args(SearchProvider)],
+        help="The web search to use. The default is finder.search in the settings file.",
+    )
     find.add_argument("--again", action="store_true", help="Include agencies tried before.")
     find.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
     find.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
@@ -304,9 +310,9 @@ async def _find_websites(args: argparse.Namespace) -> int:
         except LlmError as exc:
             problems.append(f"LLM broker check failed: {exc}")
         try:
-            await lookup.check()
+            provider = await lookup.check(args.search or settings.finder.search)
         except FetchError as exc:
-            problems.append(f"lookup service check failed: {exc.code}")
+            problems.append(f"lookup service check failed: {exc}")
         if problems:
             raise SecurityConfigurationError(problems)
         model = RunModel(
@@ -315,8 +321,9 @@ async def _find_websites(args: argparse.Namespace) -> int:
             authentication=authentication,
             max_retry_after=settings.limits.max_retry_after_seconds,
         )
+        print(f"web search: {provider}")
         path, results = await run_finder(
-            settings, agencies, lookup, model, folder / "results",
+            settings, agencies, lookup, model, folder / "results", search=provider,
             report=lambda item: print(
                 f"{item.ori}: {item.url if isinstance(item, Proposal) else 'not found'}", flush=True
             ),

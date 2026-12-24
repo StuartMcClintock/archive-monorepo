@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from police_archive.config import SearchProvider
 from police_archive.fetch.client import FetchError
 from police_archive.fetch.page import check_html
 
@@ -17,6 +18,7 @@ _WAIT_SECONDS = 300.0  # The service paces requests, follows redirects and reads
 class LookupClient:
     def __init__(self, client: httpx.AsyncClient) -> None:
         self._client = client
+        self.provider: SearchProvider | None = None  # Set by check().
 
     @classmethod
     def connect(cls, base_url: str) -> LookupClient:
@@ -26,16 +28,22 @@ class LookupClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def check(self) -> None:
+    async def check(self, wanted: str = "auto") -> SearchProvider:
+        """Settle which search provider this run uses. It never changes on its own afterwards."""
         try:
             response = await self._client.get("/healthz", timeout=10)
             if response.status_code != 200 or response.json().get("service") != "lookup":
                 raise FetchError("lookup_unavailable", "unexpected answer")
-        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            with_key = list(response.json()["search"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise FetchError("lookup_unavailable", type(exc).__name__) from exc
+        if not with_key or wanted not in ("auto", *with_key):
+            raise FetchError("no_search_key", f"no key for {wanted}")
+        self.provider = with_key[0] if wanted == "auto" else wanted  # type: ignore[assignment]
+        return self.provider
 
     async def search(self, query: str) -> list[dict[str, str]]:
-        response = await self._post("/v1/search", {"query": query})
+        response = await self._post("/v1/search", {"provider": self.provider, "query": query})
         try:
             return [
                 {name: str(item[name]) for name in ("id", "url", "title", "description")}

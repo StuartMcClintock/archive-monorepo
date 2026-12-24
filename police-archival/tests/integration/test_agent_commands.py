@@ -30,8 +30,8 @@ class Broker(ScriptedModel):
 
 
 class Lookup:
-    async def check(self) -> None:
-        return None
+    async def check(self, wanted: str) -> str:
+        return "brave" if wanted == "auto" else wanted
 
     async def aclose(self) -> None:
         return None
@@ -98,6 +98,12 @@ class CommandTests(OfflineCase):
         code, text = await self.run_command(Broker(turns), "find-websites")
         self.assertEqual((code, self.agent), (0, "finder"), text)
         self.assertIn("1 proposed, 0 not found", text)
+        self.assertIn("web search: brave", text)
         code, text = await self.run_command(Broker([]), "find-websites")
         self.assertEqual((code, self.agent), (0, None))
         self.assertIn("tried before", text)
+        code, text = await self.run_command(
+            Broker(turns), "find-websites", "--again", "--search", "tavily")
+        self.assertEqual((code, "web search: tavily" in text), (0, True), text)
+        used = [json.loads(path.read_text())["search"] for path in folder.glob("results/*.json")]
+        self.assertEqual(sorted(used), ["brave", "tavily"])
