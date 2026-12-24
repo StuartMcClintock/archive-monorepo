@@ -25,6 +25,8 @@ UNSUPPORTED_EXTENSIONS = frozenset(
     "js vbs bat cmd ps1 sh jar scr iso mp3 wav m4a aac ogg mp4 mov avi wmv jpg jpeg png gif tif "
     "tiff xml kml kmz shp geojson".split()
 )
+# Common city website systems serve files at addresses without an extension.
+_DOCUMENT_PATHS = re.compile(r"/(?:showpublisheddocument|documentcenter/view)/\d+", re.IGNORECASE)
 _HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6", "caption")
 _SKIPPED_SCHEMES = ("mailto:", "tel:", "sms:", "fax:", "javascript:", "data:", "blob:")
 
@@ -61,6 +63,8 @@ class ParsedLink:
             return "document"
         if self.extension in UNSUPPORTED_EXTENSIONS:
             return "unsupported_file"
+        if _DOCUMENT_PATHS.search(urlsplit(self.url).path):
+            return "document"
         return "page_or_unknown"
 
 

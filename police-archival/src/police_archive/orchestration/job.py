@@ -9,7 +9,7 @@ from pathlib import Path
 
 from police_archive.agent.state import AgentState
 from police_archive.agent.workflow import DepartmentWorkflow, StopReason
-from police_archive.config import Configuration, Department, Mode
+from police_archive.config import Configuration, Department, Mode, without_work_limits
 from police_archive.documents.scanner import Scanner
 from police_archive.eventlog import EventLog
 from police_archive.fetch.client import Fetcher
@@ -55,6 +55,7 @@ class JobContext:
     index: ArchiveIndex
     quarantine: Quarantine
     storage: ByteBudget
+    no_limits: bool = False
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,8 @@ class JobReport:
 async def run_department(context: JobContext, department: Department) -> JobReport:
     started = iso()
     limits = context.configuration.limits_for(department)
+    if context.no_limits:
+        limits = without_work_limits(limits)
     log = EventLog(context.run_dir / "logs" / f"{department.id}.jsonl")
     log.write("job_started", status=context.mode.value)
     archive = DepartmentArchive(context.archive_root, department, context.index)

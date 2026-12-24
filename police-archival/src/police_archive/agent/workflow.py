@@ -172,11 +172,10 @@ class DepartmentWorkflow:
 
     async def _act(self) -> Phase:
         self.state.recent.clear()
-        progressed = False
+        before = self._toolbox.progress()
         for call in self._calls:
             result = await self._toolbox.execute(call.name, call.arguments)
             self.state.recent.append(result)
-            progressed = progressed or bool(result["ok"])
             if self._toolbox.finished:
                 return self._stop(StopReason.FINISHED)
             await asyncio.sleep(0)
@@ -184,6 +183,8 @@ class DepartmentWorkflow:
             self.state.recent.append(
                 {"ok": False, "result": "no tool call received; use finish_collection to end"}
             )
+        # A model without memory can repeat harmless calls forever, so "ok" alone is not progress.
+        progressed = self._toolbox.progress() != before
         self._idle_turns = 0 if progressed else self._idle_turns + 1
         if self._idle_turns >= MAX_IDLE_TURNS:
             return self._stop(StopReason.STALLED)

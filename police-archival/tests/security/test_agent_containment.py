@@ -82,6 +82,27 @@ class ContainmentTests(OfflineCase):
         sources = json.loads((self.archive / "US/WA/gammaton-pd/sources.json").read_text())
         self.assertEqual(sources["collection_pages"][0]["url"], SEED)
 
+    async def test_a_folder_page_is_opened_and_not_archived(self) -> None:
+        folder = "https://gammaton.example/logs/-folder-7"
+        file = "/home/showpublisheddocument/12/63"
+        self.upstream.replies[SEED] = html("<a href='/logs/-folder-7'>Call logs, Quarter 1</a>")
+        self.upstream.replies[folder] = html(f"<html><a href='{file}'>Call log, week 1</a></html>")
+        self.upstream.replies[f"https://gammaton.example{file}"] = pdf("ok")
+
+        def download(text: str) -> Any:
+            return lambda seen: [("download_document", {
+                "link_id": link_id(seen, text), "classification": "calls_for_service_log",
+            })]
+
+        result = await self.play(download("Quarter 1"), download("week 1"))
+        self.assertEqual(self.last_results()[0]["result"], "collected:new_document")
+        self.assertEqual(result["counts"]["collected"], 1)
+        self.assertEqual((result["usage"]["pages"], result["usage"]["files"]), (2, 1))
+        self.assertEqual(self.upstream.urls().count(folder), 1)
+        self.assertEqual(
+            [p.suffix for p in self.archive.glob("US/WA/gammaton-pd/*/originals/*")], [".pdf"]
+        )
+
     async def test_invented_dates_are_discarded(self) -> None:
         self.upstream.replies["https://gammaton.example/moved/call-log-2021-02.pdf"] = pdf("ok")
         await self.play(
@@ -114,12 +135,26 @@ class ContainmentTests(OfflineCase):
             return [("list_links", {"page_id": "P1"})]
 
         self.assertEqual(
-            (await self.play(*[busy] * 50, max_agent_steps=5))["stop_reason"], "step_budget"
+            (await self.play(*[busy] * 50, max_agent_steps=2))["stop_reason"], "step_budget"
         )
         self.assertEqual(
             (await self.play(*[busy] * 50, token_budget=1000))["stop_reason"], "token_budget"
         )
         self.assertEqual((await self.play(*[[]] * 50))["stop_reason"], "stalled")
+        # Calls that succeed but bring nothing new are no progress either. The first one is new.
+        self.assertEqual((await self.play(*[busy] * 50))["stop_reason"], "stalled")
+        self.assertEqual(len(self.model.observations), 4)
+
+        ids: dict[str, str] = {}
+
+        def repeat(seen: dict[str, Any]) -> list[Any]:
+            own = {"link_id": seen["current_page"]["own_link"]}
+            denied = {"link_id": ids.get("denied") or link_id(seen, "December 2020")}
+            ids["denied"] = denied["link_id"]
+            return [("register_source", own), ("check_archive", own), ("fetch_page", denied),
+                    ("list_links", {"page_id": "P1", "offset": 9_999})]
+
+        self.assertEqual((await self.play(*[repeat] * 50, max_pages=500))["stop_reason"], "stalled")
         await self.play(
             lambda seen: [
                 ("download_document", {
@@ -130,6 +165,27 @@ class ContainmentTests(OfflineCase):
             max_files=1,
         )
         self.assertEqual(self.last_results()[1]["result"], "file_budget_exhausted")
+
+    async def test_no_limits_lifts_the_budgets(self) -> None:
+        def busy(seen: dict[str, Any]) -> list[Any]:
+            return [("list_links", {"page_id": "P1"})]
+
+        limits = {"max_agent_steps": 1, "token_budget": 1000, "max_pages": 1, "max_files": 1}
+        self.configuration = self.make_configuration(**limits)
+        self.configuration.settings.run.no_limits = True
+        for override, reason in ((None, "finished"), (False, "token_budget"), (True, "finished")):
+            self.model = ScriptedModel([busy, busy, [("finish_collection", {"summary": "x"})]])
+            summary = await run_collection(
+                self.configuration, self.configuration.departments, Mode.BACKFILL,
+                self.dependencies(), no_limits=override,
+            )
+            self.assertEqual(summary["departments"]["gammaton-pd"]["stop_reason"], reason)
+            self.assertEqual(summary["no_limits"], override is not False)
+            if reason == "finished":
+                self.assertEqual(
+                    self.model.observations[-1]["remaining"],
+                    dict.fromkeys(("turns", "pages", "files"), "unlimited"),
+                )
 
     async def test_model_failure_fails_the_job_without_a_handoff(self) -> None:
         flaky = await self.play(LlmError(ErrorCategory.TRANSIENT_FAILURE, "http_529"), [])

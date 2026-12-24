@@ -52,9 +52,11 @@ async def run_collection(
     dependencies: Dependencies,
     workers: int | None = None,
     run_id: str | None = None,
+    no_limits: bool | None = None,
 ) -> dict[str, Any]:
     """Collect every department and return the run summary."""
     settings = configuration.settings
+    no_limits = settings.run.no_limits if no_limits is None else no_limits
     count = workers if workers is not None else settings.run.workers
     if not 1 <= count <= settings.run.max_workers:
         raise ValueError(f"workers must be between 1 and {settings.run.max_workers}")
@@ -73,6 +75,7 @@ async def run_collection(
             "run_id": run_id,
             "mode": mode.value,
             "workers": count,
+            "no_limits": no_limits,
             "started_at": started,
             "departments_requested": [department.id for department in departments],
         }
@@ -90,6 +93,7 @@ async def run_collection(
                 index=index,
                 quarantine=quarantine,
                 storage=ByteBudget(storage.max_total_bytes, used),
+                no_limits=no_limits,
             )
             reports = await _run_pool(context, departments, count)
         finally:
@@ -195,6 +199,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"# Collection run {summary['run_id']}",
         "",
         f"- Mode: {summary['mode']}",
+        f"- Work limits: {'off' if summary['no_limits'] else 'on'}",
         f"- Started: {summary['started_at']}",
         f"- Finished: {summary['finished_at']}",
         "",

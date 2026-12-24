@@ -26,6 +26,7 @@ from police_archive.models import (
     Classification,
     DateSpan,
     ExtractionStatus,
+    FileFormat,
     ManifestEntry,
     OutcomeStatus,
     ResourceOutcome,
@@ -51,6 +52,16 @@ class AcquireRequest:
     date_evidence: str | None = None
     etag: str | None = None
     last_modified: str | None = None
+    unopened: bool = False  # Nobody has looked at this link, so a web page is not yet a record.
+
+
+class UnopenedPage(Exception):
+    """The link led to a web page instead of a file. Nothing was archived."""
+
+    def __init__(self, fetched: Fetched, data: bytes) -> None:
+        super().__init__(fetched.final_url)
+        self.fetched = fetched
+        self.data = data
 
 
 @dataclass
@@ -160,6 +171,14 @@ class Acquirer:
                 self._discard(download)
                 return self._record(request, OutcomeStatus.FAILED, code=exc.reason)
             return self._quarantine(request, download, exc.reason, exc.detail)
+        if (
+            request.unopened
+            and file_format is FileFormat.HTML
+            and download.size <= self.limits.max_page_bytes
+        ):
+            data = download.path.read_bytes()
+            self._discard(download)
+            raise UnopenedPage(fetched, data)
         try:
             scan = await self.scanner.scan(download.path)
         except ScannerError as exc:

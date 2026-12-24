@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from datetime import date
 from enum import StrEnum
 from pathlib import Path
@@ -67,6 +68,18 @@ class Limits(Strict):
     max_redirects: int = Field(5, ge=0)
     max_retry_after_seconds: float = Field(120, ge=0)
     min_request_interval_seconds: float = Field(2.0, ge=0)
+
+
+UNLIMITED = sys.maxsize
+_WORK_LIMITS = (
+    "max_pages", "max_files", "max_revisits", "max_agent_steps", "token_budget",
+    "agent_timeout_seconds",
+)
+
+
+def without_work_limits(limits: Limits) -> Limits:
+    """The agent may work as long and as much as it wants. Sizes, retries and pacing stay."""
+    return limits.model_copy(update=dict.fromkeys(_WORK_LIMITS, UNLIMITED))
 
 
 # For this field a larger value is the more conservative one.
@@ -159,6 +172,7 @@ class DepartmentsFile(Strict):
 class RunSettings(Strict):
     workers: int = Field(2, ge=1)
     max_workers: int = Field(8, ge=1, le=64)
+    no_limits: bool = False
     user_agent: str = Field("police-archive/0.1", pattern=r"^[\x20-\x7e]{3,200}$")
 
     @model_validator(mode="after")

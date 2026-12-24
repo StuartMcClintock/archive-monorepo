@@ -13,7 +13,8 @@ To use the EC2 instance in [`infrastructure/`](../../infrastructure/README.md), 
    use Colima as described below. Docker Desktop makes it hard to add firewall rules inside its VM.
 2. `cp .env.example .env`. Check that every image in [`../images/pins.conf`](../../images/README.md) has a digest:
    `python3 ../images/pins.py check`.
-3. `cp config/departments.example.yaml config/departments.yaml` and list a few departments. Check each
+3. `cp config/departments.example.yaml config/departments.yaml` and list a few departments.
+   [`python3 -m registry draft`](../registry/README.md) can write the entries. Check each
    site's terms and robots.txt yourself.
 4. Choose a provider, backend and model, and set up its key or login as described in
    [llm-backends.md](llm-backends.md). Prefer an API backend for the first pilot: it has fewer parts.
@@ -202,7 +203,7 @@ Then `docker compose stop clamd` and run it again: it must raise `ScannerError`.
    image or `compose.yaml`.
 2. Set `POLICE_ARCHIVE_LIVE` in `.env` and run `docker compose run --rm collector preflight`.
 3. Pilot with one department and small limits, for example `max_files: 5`, `max_pages: 5` and
-   `workers: 1`. The first live run is also the first test of the LLM provider integration.
+   `workers: 1`. Add `--limits`, because `run.no_limits` in `config/collection.yaml` lifts them. The first live run is also the first test of the LLM provider integration.
 4. Read `summary.md`, the manifest, the logs and the quarantine records. Compare the results with the
    website by hand before adding departments.
 

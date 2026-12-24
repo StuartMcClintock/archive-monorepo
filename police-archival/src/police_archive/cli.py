@@ -63,6 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--workers", type=int)
     collect.add_argument("--department", action="append", help="Limit to one id; repeatable.")
     collect.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
+    collect.add_argument(
+        "--limits",
+        action=argparse.BooleanOptionalAction,
+        help="Keep or lift the limits on pages, files, revisits, turns, tokens and time per "
+        "department. The default is run.no_limits in the settings file.",
+    )
     collect.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
     add_llm_arguments(collect)
 
@@ -167,6 +173,8 @@ async def _collect(args: argparse.Namespace) -> int:
         departments = [item for item in departments if item.id in args.department]
     llm = resolve_llm(llm_arguments(args), os.environ, configuration.settings.llm)
     services = await _preflight(configuration, args.attestation, llm)
+    no_limits = configuration.settings.run.no_limits if args.limits is None else not args.limits
+    print(f"work limits: {'OFF, so model use has almost no ceiling' if no_limits else 'on'}")
     model = RunModel(
         services.broker,
         llm,
@@ -180,6 +188,7 @@ async def _collect(args: argparse.Namespace) -> int:
             args.mode,
             Dependencies(services.gateway, model, services.scanner, services.extractor),
             args.workers,
+            no_limits=no_limits,
         )
     finally:
         await services.aclose()

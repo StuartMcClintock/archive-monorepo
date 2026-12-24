@@ -8,7 +8,12 @@ from typing import Any
 
 import yaml
 
-from police_archive.config import ConfigError, load_configuration
+from police_archive.config import (
+    UNLIMITED,
+    ConfigError,
+    load_configuration,
+    without_work_limits,
+)
 from tests.support.fakes import ALPHAVILLE
 
 ROOT = Path(__file__).parents[2]
@@ -48,6 +53,18 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(configuration.limits_for(configuration.departments[0]).max_files, 150)
         self.refuses("max_files=201 violates", limits={"max_files": 201})
         self.refuses("min_request_interval", limits={"min_request_interval_seconds": 0.5})
+
+    def test_lifting_work_limits_keeps_the_others(self) -> None:
+        self.assertFalse(self.load().settings.run.no_limits)
+        before = self.load().settings.limits.model_dump()
+        after = without_work_limits(self.load().settings.limits).model_dump()
+        lifted = {name for name, value in after.items() if value == UNLIMITED}
+        self.assertEqual(lifted, {
+            "max_pages", "max_files", "max_revisits", "max_agent_steps", "token_budget",
+            "agent_timeout_seconds",
+        })
+        self.assertEqual({k: v for k, v in before.items() if k not in lifted},
+                         {k: v for k, v in after.items() if k not in lifted})
 
     def test_rejects_unsafe_sources(self) -> None:
         self.refuses("https", seed_urls=["http://police.alphaville.example/"])

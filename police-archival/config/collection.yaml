@@ -22,6 +22,10 @@ run:
   workers: 2                   # Departments collected at the same time.
   max_workers: 8               # Ceiling for --workers.
   user_agent: "police-archive/0.1"
+  # true lifts max_pages, max_files, max_revisits, max_agent_steps, token_budget and
+  # agent_timeout_seconds, here, in departments.yaml and in hard_limits. Download sizes, storage,
+  # request pacing and llm.broker_token_ceiling still apply. For one run: --limits or --no-limits.
+  no_limits: true
 
 # Per-department defaults. A department may override any of these within hard_limits.
 limits:
