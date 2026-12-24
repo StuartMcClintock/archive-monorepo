@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -30,13 +31,19 @@ class Broker(ScriptedModel):
 
 
 class Lookup:
-    async def check(self, wanted: str) -> str:
-        return "brave" if wanted == "auto" else wanted
+    def __init__(self) -> None:
+        self.searches: Counter[str] = Counter()
+
+    async def check(self, wanted: str, free: list[str]) -> list[str]:
+        self.order = free if wanted == "free" else ["brave" if wanted == "auto" else wanted]
+        self.provider = self.order[0]
+        return self.order
 
     async def aclose(self) -> None:
         return None
 
     async def search(self, query: str) -> list[dict[str, str]]:
+        self.searches[self.provider] += 1
         return [{"id": "R1", "url": "https://a.example/pd", "title": "A", "description": ""}]
 
     async def open(self, result: str) -> tuple[str, str, bytes]:
@@ -103,7 +110,10 @@ class CommandTests(OfflineCase):
         self.assertEqual((code, self.agent), (0, None))
         self.assertIn("tried before", text)
         code, text = await self.run_command(
-            Broker(turns), "find-websites", "--again", "--search", "tavily")
-        self.assertEqual((code, "web search: tavily" in text), (0, True), text)
-        used = [json.loads(path.read_text())["search"] for path in folder.glob("results/*.json")]
-        self.assertEqual(sorted(used), ["brave", "tavily"])
+            Broker(turns), "find-websites", "--again", "--search", "free")
+        self.assertEqual(code, 0, text)
+        self.assertIn("web search: tavily, then exa, then youcom, then serper", text)
+        self.assertRegex(text, r"searches: 1 with tavily\. Model tokens: \d+")
+        used = [json.loads(path.read_text()) for path in folder.glob("results/*.json")]
+        self.assertEqual(sorted(str(run["searches"]) for run in used),
+                         ["{'brave': 1}", "{'tavily': 1}"])

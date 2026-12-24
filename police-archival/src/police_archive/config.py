@@ -222,7 +222,7 @@ class ScoutSettings(Strict):
     timeout_seconds: float = Field(900, gt=0, le=7200)
 
 
-SearchProvider = Literal["brave", "tavily"]
+SearchProvider = Literal["brave", "tavily", "exa", "youcom", "serper"]
 
 
 class FinderSettings(Strict):
@@ -230,8 +230,13 @@ class FinderSettings(Strict):
 
     folder: Path = Path("data/finder")  # Holds agencies.json and results/.
 
-    # For one run: --search. "auto" takes the one that has a key, and Brave if both have one.
-    search: SearchProvider | Literal["auto"] = "auto"
+    # For one run: --search. "auto" takes one that has a key, and stays with it. "free" goes
+    # through free_searches, and on to the next one when a free allowance is used up.
+    search: SearchProvider | Literal["auto", "free"] = "auto"
+    # Only services that stop when nothing is left. Those that renew monthly come first.
+    free_searches: list[SearchProvider] = Field(
+        ["tavily", "exa", "youcom", "serper"], min_length=1
+    )
     max_searches: int = Field(4, ge=1, le=20)
     max_pages: int = Field(6, ge=1, le=30)
     max_turns: int = Field(10, ge=1, le=50)

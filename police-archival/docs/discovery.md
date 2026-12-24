@@ -27,16 +27,28 @@ interruption. `--again` includes everything.
 
 The finder needs a key for a web search. Each search counts against your plan there.
 
-| Search | Key | Free each month | After that, on 2026-12-24 |
+| Search | Key in `secrets/` | Free, on 2026-12-24 | When that is used up |
 | --- | --- | --- | --- |
-| [Brave](https://brave.com/search/api/) | `secrets/brave_api_key` | $5 of credit, about 1,000 searches. Needs a card, so set a usage limit there | $5 per 1,000 |
-| [Tavily](https://docs.tavily.com/documentation/api-credits) | `secrets/tavily_api_key` | 1,000 searches, no card | Stops, or $8 per 1,000 if you turn on pay-as-you-go |
+| [Tavily](https://docs.tavily.com/documentation/api-credits) | `tavily_api_key` | 1,000 searches a month | Stops, unless you turn on pay-as-you-go |
+| [Exa](https://exa.ai/pricing) | `exa_api_key` | $10 a month, about 2,500 | Stops, unless you turn on auto recharge |
+| [You.com](https://you.com/pricing) | `youcom_api_key` | Once: $10, and $90 more for a verified account, about 20,000. Ends after 60 days | Stops, unless you turn on auto top-up |
+| [Serper](https://serper.dev/) (Google's results) | `serper_api_key` | 2,500, probably once | Stops |
+| [Brave](https://brave.com/search/api/) | `brave_api_key` | $5 a month, about 1,000. Needs a card | **Can charge your card**, so set a usage limit there |
 
-Set one or both, and leave the other file empty. `--search brave` or `--search tavily` chooses for one run, and
-`finder.search` in `config/collection.yaml` for all. Without a choice, the finder uses the one that has a key, and Brave
-if both have one. It never changes to the other one by itself: when a plan is used up, the run stops, and repeating
-the command with the other one goes on with the agencies that are left. To compare the two, repeat a small batch with
-`--again`; each result file names its search. `finder.search_ceiling` limits the searches until the lookup service restarts, and the model costs extra.
+Set at least one, and leave the other files empty. Then choose with `--search` for one run, or with `finder.search` in
+`config/collection.yaml` for all:
+
+- **`free`** uses those in `finder.free_searches` that have a key, one after the other. It goes on to the next one when an
+  allowance is used up, a key is refused, or three searches in a row fail. The output says when and why. The next run
+  starts with the first one again, so a monthly allowance is used as soon as it is back.
+- **A name**, such as `exa`, uses only that one. When its plan is used up, the run stops, and repeating the command with
+  another one goes on with the agencies that are left.
+- **`auto`**, the default, uses one that has a key, in the order Brave, Tavily, Exa, You.com, Serper.
+
+Have one account for each search. The program cannot see your plan, so check there that nothing can charge you.
+Each result names the search that found it, and each result file has the number of searches and model tokens. To compare
+searches, repeat a small batch with `--again`. `finder.search_ceiling` limits the searches of all together until the
+lookup service restarts, and the model costs extra.
 
 ```sh
 mkdir -p data/finder/results                                          # On Linux, results/ owned by uid 10010
@@ -96,9 +108,9 @@ departments that the OpenPoliceData project lists with calls for service.
 ## On the instance
 
 ```sh
-sudo archival set-secret police brave_api_key          # or tavily_api_key, or both
+sudo archival set-secret police tavily_api_key         # and any of the others
 sudo archival edit police agencies                     # paste the output of "missing"
-sudo archival find police -- --live                    # add --search tavily or --search brave to choose
+sudo archival find police -- --live --search free
 sudo archival scout police -- --live --department <id>
 sudo archival findings police                          # lists results and maps; add a name to print one
 ```

@@ -27,7 +27,8 @@ _CREDENTIAL_NAMES = frozenset({"SSH_AUTH_SOCK", "GITHUB_TOKEN"})
 _FORBIDDEN_PATHS = (
     "/var/run/docker.sock", "/run/docker.sock",
     "/run/secrets/openai_api_key", "/run/secrets/anthropic_api_key",
-    "/run/secrets/brave_api_key", "/run/secrets/tavily_api_key", "/auth",
+    "/run/secrets/brave_api_key", "/run/secrets/tavily_api_key", "/run/secrets/exa_api_key",
+    "/run/secrets/youcom_api_key", "/run/secrets/serper_api_key", "/auth",
     "/root/.ssh", "/root/.aws", "/home/app/.ssh", "/home/app/.aws",
 )
 

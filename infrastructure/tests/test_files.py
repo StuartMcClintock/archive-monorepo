@@ -100,7 +100,12 @@ class ComposeTests(unittest.TestCase):
             self.assertEqual(base["name"], rules["compose_name"])
             own = {"test"} if project == "police" else set()
             self.assertLessEqual(set(extra["services"]) - own, set(base["services"]))
-            self.assertLessEqual(set(extra["secrets"]), set(base["secrets"]))
+            self.assertEqual(set(extra["secrets"]), set(base["secrets"]))
+            bootstrap = (INFRASTRUCTURE / "host/bootstrap.sh").read_text()
+            created = re.search(rf"for name in ([\w ]+); do secret /etc/archival/{project}/", bootstrap).group(1).split()
+            self.assertEqual(set(created), set(base["secrets"]))
+            for service, names in rules["secrets"].items():
+                self.assertEqual(set(base["services"][service]["secrets"]), names, service)
             self.assertLessEqual(set(extra.get("volumes") or {}), set(base["volumes"]))
             for name, service in extra["services"].items():
                 if name in own:

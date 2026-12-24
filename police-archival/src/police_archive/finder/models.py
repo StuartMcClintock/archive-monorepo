@@ -31,6 +31,7 @@ class Proposal(Strict):
     evidence_url: str  # The page that was opened.
     title: str
     basis: str  # The model's words. Shown to the reviewer, never acted on.
+    search: str | None = None  # The search provider that found it.
     # Read from the page by ordinary code. The registry checks the website again by itself.
     names_place: bool
     names_state: bool
@@ -46,7 +47,8 @@ class FinderResults(Strict):
     run_id: str
     started_at: str
     model: str
-    search: str | None = None  # The search provider, so that their results can be compared.
+    searches: dict[str, int] = Field(default_factory=dict)  # Answered, of each search provider.
+    tokens: int = 0
     stopped_by: str | None = None  # Why the rest of the list was not tried.
     proposals: list[Proposal] = Field(default_factory=list)
     not_found: list[NotFound] = Field(default_factory=list)
