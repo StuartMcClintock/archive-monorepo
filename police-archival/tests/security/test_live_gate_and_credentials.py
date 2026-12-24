@@ -170,6 +170,8 @@ class CommandLineTests(unittest.TestCase):
             with (
                 self.subTest(module.__name__),
                 mock.patch.dict("os.environ", {}, clear=True),
+                # The tests may themselves run in a hardened container, where nothing is wrong.
+                mock.patch.object(module, "container_problems", return_value=["synthetic"]),
                 self.assertRaises(SystemExit) as caught,
             ):
                 module.main(*arguments)

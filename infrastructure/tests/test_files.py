@@ -128,6 +128,10 @@ class ComposeTests(unittest.TestCase):
         self.assertIn("converter: asks for 3 CPUs", problems)
         self.assertIn("browser: restart", problems)
 
+    def test_only_the_police_tests_can_run_programs_from_tmp(self):
+        services = {**load_yaml(REPOSITORY / "police-archival/compose.yaml")["services"], **load_yaml(INFRASTRUCTURE / "compose/police.yaml")["services"]}
+        self.assertEqual([name for name, service in services.items() if any("exec" in mount.split(":")[1].split(",") for mount in service.get("tmpfs", []))], ["test"])
+
     def test_archives_are_on_the_data_volume(self):
         for project, service, target in (("curriculum", "agent", "/data/archive"), ("curriculum", "agent", "/data/state"), ("police", "collector", "/data/archive")):
             config, _ = merged_compose(project, host_core.PROJECTS[project]["folder"], VARIABLES[project])
