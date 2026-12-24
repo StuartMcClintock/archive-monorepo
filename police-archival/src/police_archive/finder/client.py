@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+from collections import Counter
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import httpx
@@ -14,11 +16,19 @@ from police_archive.fetch.page import check_html
 
 _WAIT_SECONDS = 300.0  # The service paces requests, follows redirects and reads robots.txt.
 
+# This provider is of no use for the rest of the run, but another one may be.
+_NEXT = frozenset({"search_quota", "search_key_refused"})
+_TROUBLE = frozenset({"search_failed", "timeout", "transport_error"})
+_MAX_TROUBLE = 3  # In a row. Then the next provider is tried, if there is one.
+
 
 class LookupClient:
     def __init__(self, client: httpx.AsyncClient) -> None:
         self._client = client
-        self.provider: SearchProvider | None = None  # Set by check().
+        self.searches: Counter[str] = Counter()  # Answered searches of each provider.
+        self.on_switch: Callable[[str, str, str], None] = lambda old, why, new: None
+        self._order: list[SearchProvider] = []  # Set by check(). The first one is in use.
+        self._trouble = 0
 
     @classmethod
     def connect(cls, base_url: str) -> LookupClient:
@@ -28,8 +38,15 @@ class LookupClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def check(self, wanted: str = "auto") -> SearchProvider:
-        """Settle which search provider this run uses. It never changes on its own afterwards."""
+    @property
+    def provider(self) -> SearchProvider | None:
+        return self._order[0] if self._order else None
+
+    async def check(
+        self, wanted: str = "auto", free: Sequence[SearchProvider] = ()
+    ) -> list[SearchProvider]:
+        """Settle which search providers this run may use, in this order. Only "free" gives more
+        than one, so that a run never spends money at a provider that nobody chose."""
         try:
             response = await self._client.get("/healthz", timeout=10)
             if response.status_code != 200 or response.json().get("service") != "lookup":
@@ -37,13 +54,30 @@ class LookupClient:
             with_key = list(response.json()["search"])
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise FetchError("lookup_unavailable", type(exc).__name__) from exc
-        if not with_key or wanted not in ("auto", *with_key):
+        if wanted == "free":
+            self._order = [name for name in dict.fromkeys(free) if name in with_key]
+        else:
+            self._order = [name for name in with_key if wanted in ("auto", name)][:1]
+        if not self._order:
             raise FetchError("no_search_key", f"no key for {wanted}")
-        self.provider = with_key[0] if wanted == "auto" else wanted  # type: ignore[assignment]
-        return self.provider
+        return list(self._order)
 
     async def search(self, query: str) -> list[dict[str, str]]:
-        response = await self._post("/v1/search", {"provider": self.provider, "query": query})
+        while True:
+            name = self.provider
+            try:
+                response = await self._post("/v1/search", {"provider": name, "query": query})
+                break
+            except FetchError as exc:
+                self._trouble += exc.code in _TROUBLE
+                useless = exc.code in _NEXT or self._trouble >= _MAX_TROUBLE
+                if not useless or len(self._order) < 2:
+                    raise
+                self._trouble = 0
+                self._order.pop(0)
+                self.on_switch(str(name), exc.code, self._order[0])
+        self._trouble = 0
+        self.searches[str(name)] += 1
         try:
             return [
                 {name: str(item[name]) for name in ("id", "url", "title", "description")}

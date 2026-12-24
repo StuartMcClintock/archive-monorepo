@@ -262,7 +262,7 @@ services:
     networks: [lookup_internal, lookup_egress]
     volumes:
       - ./config/collection.yaml:/config/collection.yaml:ro
-    secrets: [brave_api_key, tavily_api_key]
+    secrets: [brave_api_key, tavily_api_key, exa_api_key, youcom_api_key, serper_api_key]
     healthcheck:
       test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8084/healthz', timeout=5)"]
       interval: 60s
@@ -363,3 +363,9 @@ secrets:
     file: ./secrets/brave_api_key
   tavily_api_key:
     file: ./secrets/tavily_api_key
+  exa_api_key:
+    file: ./secrets/exa_api_key
+  youcom_api_key:
+    file: ./secrets/youcom_api_key
+  serper_api_key:
+    file: ./secrets/serper_api_key

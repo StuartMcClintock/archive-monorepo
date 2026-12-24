@@ -98,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     find.add_argument("--limit", type=int, help="Stop after this many agencies.")
     find.add_argument(
         "--search",
-        choices=["auto", *get_args(SearchProvider)],
+        choices=["auto", "free", *get_args(SearchProvider)],
         help="The web search to use. The default is finder.search in the settings file.",
     )
     find.add_argument("--again", action="store_true", help="Include agencies tried before.")
@@ -310,7 +310,9 @@ async def _find_websites(args: argparse.Namespace) -> int:
         except LlmError as exc:
             problems.append(f"LLM broker check failed: {exc}")
         try:
-            provider = await lookup.check(args.search or settings.finder.search)
+            providers = await lookup.check(
+                args.search or settings.finder.search, settings.finder.free_searches
+            )
         except FetchError as exc:
             problems.append(f"lookup service check failed: {exc}")
         if problems:
@@ -321,9 +323,12 @@ async def _find_websites(args: argparse.Namespace) -> int:
             authentication=authentication,
             max_retry_after=settings.limits.max_retry_after_seconds,
         )
-        print(f"web search: {provider}")
+        print(f"web search: {', then '.join(providers)}", flush=True)
+        lookup.on_switch = lambda old, why, new: print(
+            f"web search: {old} stopped ({why}), going on with {new}", flush=True
+        )
         path, results = await run_finder(
-            settings, agencies, lookup, model, folder / "results", search=provider,
+            settings, agencies, lookup, model, folder / "results",
             report=lambda item: print(
                 f"{item.ori}: {item.url if isinstance(item, Proposal) else 'not found'}", flush=True
             ),
@@ -332,6 +337,8 @@ async def _find_websites(args: argparse.Namespace) -> int:
         await broker.aclose()
         await lookup.aclose()
     print(f"{len(results.proposals)} proposed, {len(results.not_found)} not found")
+    used = ", ".join(f"{count} with {name}" for name, count in results.searches.items())
+    print(f"searches: {used or 'none'}. Model tokens: {results.tokens}")
     print(f"results are in {path}. Add them to the registry, which checks them again")
     if results.stopped_by:
         print(f"stopped early: {results.stopped_by}", file=sys.stderr)

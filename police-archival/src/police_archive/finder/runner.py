@@ -55,18 +55,15 @@ async def run_finder(
     *,
     sleep: Sleep = asyncio.sleep,
     report: Callable[[Proposal | NotFound], None] = lambda _: None,
-    search: str | None = None,
 ) -> tuple[Path, FinderResults]:
     """One agency after the other. The file is rewritten after each, so nothing is lost."""
-    results = FinderResults(
-        run_id=new_run_id(), started_at=iso(), model=model.config.model, search=search
-    )
+    results = FinderResults(run_id=new_run_id(), started_at=iso(), model=model.config.model)
     path = folder / f"{results.run_id}.json"
     log = EventLog(folder / "logs" / f"{results.run_id}.jsonl")
     for agency in agencies:
         log.write("phase", phase="find", target=agency.ori)
         try:
-            outcome = await _find(settings, agency, lookup, model, log, sleep)
+            outcome = await _find(settings, agency, lookup, model, log, sleep, results)
         except LookupStopped as exc:
             results.stopped_by = str(exc)
         except LlmError as exc:
@@ -81,6 +78,7 @@ async def run_finder(
                 results.not_found.append(outcome)
             if outcome:
                 report(outcome)
+        results.searches = dict(lookup.searches)
         atomic_write_json(path, results.model_dump(mode="json"))
         if results.stopped_by:
             log.write("stop", reason=results.stopped_by)
@@ -95,6 +93,7 @@ async def _find(
     model: RunModel,
     log: EventLog,
     sleep: Sleep,
+    results: FinderResults,
 ) -> Proposal | NotFound | None:
     """None if the services failed, which says nothing about the agency."""
     budget = settings.finder
@@ -105,6 +104,8 @@ async def _find(
             reason = (await turns.run()).value
     except TimeoutError:
         reason = "timeout"
+    finally:
+        results.tokens += turns.tokens
     log.write("stop", target=agency.ori, reason=reason)
     if session.proposal:
         return session.proposal

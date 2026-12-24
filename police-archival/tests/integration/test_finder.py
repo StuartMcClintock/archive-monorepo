@@ -22,9 +22,18 @@ from police_archive.network.throttle import HostThrottle
 from tests.support.fakes import FakeUpstream, OfflineCase, Reply, ScriptedModel, html, no_sleep
 
 KEY = "synthetic-search-key"
-KEYS = {"brave": KEY, "tavily": "synthetic-tavily-key"}
+KEYS = {"brave": KEY} | {
+    name: f"synthetic-{name}-key" for name in ("tavily", "exa", "youcom", "serper")}
 SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
-TAVILY_URL = "https://api.tavily.com/search"
+ADDRESSES = {
+    "brave": SEARCH_URL,
+    "tavily": "https://api.tavily.com/search",
+    "exa": "https://api.exa.ai/search",
+    "youcom": "https://ydc-index.io/v1/search",
+    "serper": "https://google.serper.dev/search",
+}
+KEY_HEADERS = {"brave": "X-Subscription-Token", "tavily": "Authorization", "exa": "x-api-key",
+               "youcom": "X-API-Key", "serper": "X-API-KEY"}
 SITE = "https://www.deltaville.example"
 AGENCY = Agency(ori="TX0000001", name="Deltaville Police Department", type="City",
                 place="DELTAVILLE", counties="LAMAR", state="TX")
@@ -32,27 +41,46 @@ SECOND = AGENCY.model_copy(update={"ori": "TX0000002", "name": "Epsilon Police D
 SEARCH = ("search_web", {"query": "Deltaville police Texas"})
 PROPOSE = ("propose_website", {"result_id": "R1", "basis": "City website"})
 
+USED_UP = (
+    ("brave", Reply(b"{}", status=402)),
+    ("tavily", Reply(b"{}", status=433)),
+    ("tavily", Reply(b"{}", status=432)),
+    ("exa", Reply(b'{"tag":"NO_MORE_CREDITS"}', status=402)),
+    ("youcom", Reply(b'{"detail":"Insufficient credits"}', status=402)),
+    ("youcom", Reply(b'{"tag":"spend_cap_exceeded"}', status=429)),
+    ("serper", Reply(b'{"message":"Not enough credits","statusCode":400}', status=400)),
+)
+
 
 class Internet(FakeUpstream):
-    """Answers searches with a fixed list."""
+    """Answers searches with a fixed list, in the form of the provider that was asked."""
 
     def __init__(self, *addresses: str) -> None:
         super().__init__()
-        self.answer = Reply(json.dumps({"web": {"results": [
-            {"url": url, "title": f"Result {url}", "description": "x"} for url in addresses
-        ]}}).encode())
+        self.answer: Reply | None = None  # Instead of the list, for every provider.
+        self.answers: dict[str, Reply] = {}  # The same for one provider.
+        found = [(url, f"Result {url}") for url in addresses]
+        self.lists: dict[str, Any] = {
+            "brave": {"web": {"results": [
+                {"url": u, "title": t, "description": "x"} for u, t in found]}},
+            "tavily": {"results": [{"url": u, "title": t, "content": "x"} for u, t in found]},
+            "exa": {"results": [{"url": u, "title": t, "highlights": ["x"]} for u, t in found]},
+            "youcom": {"results": {"web": [
+                {"url": u, "title": t, "description": "", "snippets": ["x"]} for u, t in found]}},
+            "serper": {"organic": [{"link": u, "title": t, "snippet": "x"} for u, t in found]},
+        }
 
     def open(self, method: str, url: str, *arguments: Any, **options: Any) -> Any:
-        if url.startswith(SEARCH_URL):
-            self.replies[url] = self.answer
-        elif url == TAVILY_URL and self.answer.status == 200:
-            items = json.loads(self.answer.body)["web"]["results"]
-            self.replies[url] = Reply(json.dumps({"results": [
-                {"url": i["url"], "title": i["title"], "content": "y", "score": 1} for i in items
-            ]}).encode())
-        elif url == TAVILY_URL:
-            self.replies[url] = self.answer
+        for name, address in ADDRESSES.items():
+            if url.split("?")[0] == address:
+                found = Reply(json.dumps(self.lists[name]).encode())
+                self.replies[url] = self.answer or self.answers.get(name) or found
         return super().open(method, url, *arguments, **options)
+
+    def asked(self) -> list[str]:
+        """The providers, in the order of the searches."""
+        names = {address: name for name, address in ADDRESSES.items()}
+        return [names[url.split("?")[0]] for url in self.urls() if url.split("?")[0] in names]
 
     def searches(self) -> list[str]:
         return [parse_qs(urlsplit(url).query)["q"][0] for url in self.urls()
@@ -78,11 +106,12 @@ class FinderTests(OfflineCase):
     async def find(self, *turns: Any, agencies: tuple[Agency, ...] = (AGENCY,)) -> FinderResults:
         self.model = ScriptedModel(turns)
         self.lookup_client = self.lookup()
-        provider = await self.lookup_client.check(self.search)
+        self.switches: list[tuple[str, ...]] = []
+        self.lookup_client.on_switch = lambda *switch: self.switches.append(switch)
+        await self.lookup_client.check(self.search, self.settings.finder.free_searches)
         self.path, results = await run_finder(
             self.settings, list(agencies), self.lookup_client,
-            RunModel(self.model, self.llm, sleep=no_sleep), self.tmp / "results", sleep=no_sleep,
-            search=provider)
+            RunModel(self.model, self.llm, sleep=no_sleep), self.tmp / "results", sleep=no_sleep)
         return results
 
     def results(self, turn: int = -1) -> list[str]:
@@ -103,53 +132,98 @@ class FinderTests(OfflineCase):
             self.assertEqual("X-Subscription-Token" in headers, url.startswith(SEARCH_URL), url)
         self.assertNotIn(KEY, json.dumps(self.model.observations) + self.path.read_text())
 
-    async def test_the_same_result_from_either_search(self) -> None:
-        self.keys, found = KEYS, []
+    async def test_the_same_result_from_every_search(self) -> None:
+        self.keys, found, bodies = KEYS, [], {}
         for self.search in PROVIDERS:
             self.internet.requests.clear()
             self.internet.bodies.clear()
             results = await self.find([SEARCH], [("open_result", {"result_id": "R1"})], [PROPOSE])
-            self.assertEqual(results.search, self.search)
-            found.append(results.proposals)
+            (proposal,) = results.proposals
+            self.assertEqual((proposal.search, results.searches), (self.search, {self.search: 1}))
+            self.assertGreater(results.tokens, 0)
+            found.append((proposal.model_dump(exclude={"search"}),
+                          self.model.observations[1]["results"]))
             sent = json.dumps(self.internet.requests)
             for name, key in KEYS.items():  # Each key goes only to its own provider.
                 self.assertEqual(sent.count(key), int(name == self.search))
-        self.assertEqual(found[0], found[1])
-        method, url, headers = self.internet.requests[0]
-        self.assertEqual((method, url), ("POST", TAVILY_URL))
-        self.assertEqual(headers["Authorization"], f"Bearer {KEYS['tavily']}")
-        body = json.loads(self.internet.bodies[0] or b"")
-        self.assertEqual(body["query"], "Deltaville police Texas")
-        # Anything but this costs two credits for each search.
-        self.assertEqual((body["search_depth"], body["auto_parameters"]), ("basic", False))
+            method, url, headers = self.internet.requests[0]
+            self.assertIn(KEYS[self.search], headers[KEY_HEADERS[self.search]])
+            if self.search != "brave":
+                self.assertEqual((method, url), ("POST", ADDRESSES[self.search]))
+                bodies[self.search] = json.loads(self.internet.bodies[0] or b"")
+                self.assertIn("Deltaville police Texas", bodies[self.search].values())
+        self.assertTrue(all(item == found[0] for item in found), found)
+        # Anything but these costs more for each search.
+        self.assertEqual(bodies["tavily"]["search_depth"], "basic")
+        self.assertIs(bodies["tavily"]["auto_parameters"], False)
+        self.assertEqual((bodies["exa"]["type"], bodies["exa"]["numResults"]), ("lite", 10))
+        self.assertNotIn("extraction", bodies["youcom"])
 
     async def test_which_search_is_used(self) -> None:
-        brave, tavily = {"brave": KEY}, {"tavily": KEYS["tavily"]}
-        for keys, wanted, expected in (
-            (brave, "auto", "brave"), (tavily, "auto", "tavily"), (KEYS, "auto", "brave"),
-            (KEYS, "tavily", "tavily"), (brave, "tavily", None), (tavily, "brave", None),
+        free = ("tavily", "exa", "youcom", "serper")
+        for having, wanted, expected in (
+            (("brave",), "auto", ["brave"]), (("tavily",), "auto", ["tavily"]),
+            (tuple(KEYS), "auto", ["brave"]), (tuple(KEYS), "serper", ["serper"]),
+            (("brave",), "tavily", []), (tuple(KEYS), "free", list(free)),
+            (("serper", "exa", "brave"), "free", ["exa", "serper"]), (("brave",), "free", []),
         ):
-            self.keys = keys
-            with self.subTest(keys=list(keys), wanted=wanted):
+            self.keys = {name: KEYS[name] for name in having}
+            with self.subTest(having=having, wanted=wanted):
                 if expected:
-                    self.assertEqual(await self.lookup().check(wanted), expected)
+                    self.assertEqual(await self.lookup().check(wanted, free), expected)
                     continue
                 with self.assertRaises(FetchError) as caught:
-                    await self.lookup().check(wanted)
+                    await self.lookup().check(wanted, free)
                 self.assertEqual(caught.exception.code, "no_search_key")
 
-    async def test_a_used_up_plan_stops_and_the_other_search_goes_on(self) -> None:
-        self.keys, good = KEYS, self.internet.answer
-        end = [("give_up", {"reason": "none"})]
-        for self.search, status in (("brave", 402), ("tavily", 432), ("tavily", 433)):
-            self.internet.answer = Reply(b"{}", status=status)
+    async def test_a_used_up_plan_stops_a_run_with_one_search(self) -> None:
+        self.keys = KEYS
+        for self.search, reply in USED_UP:
+            self.internet.requests.clear()
+            self.internet.answers = {self.search: reply}
             results = await self.find([SEARCH], agencies=(AGENCY, SECOND))
             self.assertEqual((results.stopped_by, results.not_found), ("search_quota", []))
-            used = {url.split("?")[0] for url in self.internet.urls()}
-            self.assertEqual(used, {SEARCH_URL} | ({TAVILY_URL} if status > 402 else set()))
-        self.internet.answer, self.search = good, "brave"
+            self.assertEqual(self.internet.asked(), [self.search])
+        self.internet.answers, self.search = {}, "brave"
+        end = [("give_up", {"reason": "none"})]
         await self.find([SEARCH], end, [SEARCH], end, agencies=(AGENCY, SECOND))
         self.assertEqual(tried_before(self.path.parent), {AGENCY.ori, SECOND.ori})
+
+    async def test_free_goes_on_with_the_next_search(self) -> None:
+        self.keys, self.search = KEYS, "free"
+        end = [("give_up", {"reason": "none"})]
+        self.internet.answers = {
+            "tavily": Reply(b"{}", status=432), "exa": Reply(b"{}", status=401)}
+        results = await self.find([SEARCH], end, [SEARCH], end, agencies=(AGENCY, SECOND))
+        self.assertEqual((results.stopped_by, len(results.not_found)), (None, 2))
+        # The model was not disturbed, and the first two were not asked again.
+        self.assertEqual(self.internet.asked(), ["tavily", "exa", "youcom", "youcom"])
+        self.assertEqual(results.searches, {"youcom": 2})
+        self.assertEqual(self.switches, [("tavily", "search_quota", "exa"),
+                                         ("exa", "search_key_refused", "youcom")])
+
+    async def test_free_stops_when_nothing_is_left_and_never_uses_brave(self) -> None:
+        self.keys, self.search = KEYS, "free"
+        self.internet.answers = {name: reply for name, reply in USED_UP if name != "brave"}
+        results = await self.find([SEARCH], agencies=(AGENCY, SECOND))
+        self.assertEqual((results.stopped_by, results.not_found), ("search_quota", []))
+        self.assertEqual(self.internet.asked(), ["tavily", "exa", "youcom", "serper"])
+
+    async def test_free_leaves_a_search_that_keeps_failing(self) -> None:
+        self.keys, self.search = KEYS, "free"
+        self.internet.answers = {"tavily": Reply(b"{}", status=400)}  # Nothing says why.
+        words = [("search_web", {"query": f"Deltaville police {n}"}) for n in range(3)]
+        results = await self.find(words, [("give_up", {"reason": "none"})])
+        self.assertEqual(self.internet.asked(), ["tavily"] * 3 + ["exa"])
+        self.assertEqual(self.switches, [("tavily", "search_failed", "exa")])
+        self.assertEqual(results.searches, {"exa": 1})
+
+    async def test_too_fast_is_not_used_up(self) -> None:
+        self.keys, self.search = KEYS, "youcom"
+        self.internet.answer = Reply(b'{"errors":[{"title":"Rate limit exceeded"}]}', status=429)
+        results = await self.find([SEARCH], [("give_up", {"reason": "none"})])
+        self.assertEqual((results.stopped_by, results.not_found), (None, []))
+        self.assertGreater(len(self.internet.asked()), 1)
 
     async def test_what_the_model_cannot_do(self) -> None:
         results = await self.find(

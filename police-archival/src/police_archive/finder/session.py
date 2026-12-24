@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -33,6 +34,11 @@ MAX_TEXT = 200_000
 
 
 class Lookup(Protocol):
+    searches: Counter[str]
+
+    @property
+    def provider(self) -> str | None: ...
+
     async def search(self, query: str) -> list[dict[str, str]]: ...
 
     async def open(self, result: str) -> tuple[str, str | None, bytes]: ...
@@ -44,6 +50,7 @@ class Result:
     url: str
     title: str
     description: str
+    search: str | None = None  # The provider that found it.
     status: str = "new"  # Then "opened", or the reason why it could not be opened.
     page: dict[str, Any] | None = None
 
@@ -128,6 +135,7 @@ class FinderSession:
                 item["url"],
                 clean_metadata(item["title"], 200) or "",
                 clean_metadata(item["description"], 400) or "",
+                self._lookup.provider,
             )
         return True, f"new_results:{len(fresh)}"
 
@@ -168,6 +176,7 @@ class FinderSession:
             evidence_url=result.url,
             title=page.get("title") or result.title,
             basis=clean_metadata(basis) or "",
+            search=result.search,
             names_place=page.get("names_the_place", False),
             names_state=page.get("names_the_state", False),
         )

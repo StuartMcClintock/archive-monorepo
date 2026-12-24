@@ -104,14 +104,15 @@ class LookupCore:
         self._searches += 1
         provider = PROVIDERS[name]
         call = provider.call(query, self._keys[name])
-        # Brave's entry plan allows one a second, and Tavily's 100 a minute.
+        # Brave's entry plan allows one a second, and Tavily's 100 a minute. The others allow more.
         await self._throttle.wait(host_of(call.url), 1.1)
         status, sent, body = await self._get(
             call.url, call.headers, MAX_SEARCH_BYTES, call.method, call.body
         )
         if status in provider.refused:
             raise LookupFailure("search_key_refused", "the search provider refused the key")
-        if status in provider.used_up:
+        words = provider.used_up_words
+        if status in provider.used_up or (status != 200 and words and words in body.lower()):
             raise LookupFailure("search_quota", "the search provider reports a used-up plan")
         if status != 200:
             raise LookupFailure(

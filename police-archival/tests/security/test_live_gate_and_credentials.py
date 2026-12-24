@@ -18,6 +18,7 @@ from police_archive import cli
 from police_archive.config import ConfigError
 from police_archive.documents.scanner import ClamdScanner, ScannerError
 from police_archive.eventlog import EventLog, redact
+from police_archive.lookup.providers import PROVIDERS, secret_name
 from police_archive.lookup.service import load_keys
 from police_archive.processing.client import ProcessorError, SpoolExtractor
 from police_archive.security import preflight
@@ -174,7 +175,9 @@ class CommandLineTests(unittest.TestCase):
     def test_the_search_key(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         brave, tavily = folder / "brave_api_key", folder / "tavily_api_key"
-        tavily.touch()
+        for name in PROVIDERS:
+            (folder / secret_name(name)).touch()
+        brave.unlink()
         for text in (None, "", "short", "two words here", "k\u00e9y-that-is-long"):
             if text is not None:
                 brave.write_text(text)

@@ -78,3 +78,9 @@ secrets:
     file: /etc/archival/police/secrets/brave_api_key
   tavily_api_key:
     file: /etc/archival/police/secrets/tavily_api_key
+  exa_api_key:
+    file: /etc/archival/police/secrets/exa_api_key
+  youcom_api_key:
+    file: /etc/archival/police/secrets/youcom_api_key
+  serper_api_key:
+    file: /etc/archival/police/secrets/serper_api_key

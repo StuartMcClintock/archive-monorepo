@@ -11,13 +11,15 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import yaml
 
-from police_archive.config import ServiceSettings
+from police_archive.config import SearchProvider, ServiceSettings
 from police_archive.gateway.app import SITE_PROXY_HOST, SITE_PROXY_PORT
 from police_archive.llm.contract import OPTIONS
+from police_archive.lookup.providers import PROVIDERS, secret_name
+from police_archive.security.preflight import _FORBIDDEN_PATHS
 
 ROOT = Path(__file__).parents[2]
 COMPOSE: dict[str, Any] = yaml.safe_load((ROOT / "compose.yaml").read_text())
@@ -123,7 +125,7 @@ class ComposeTests(unittest.TestCase):
             {
                 "llm-openai-api": ["openai_api_key"],
                 "llm-anthropic-api": ["anthropic_api_key"],
-                "lookup": ["brave_api_key", "tavily_api_key"],
+                "lookup": [secret_name(name) for name in PROVIDERS],
             },
         )
         logins = {
@@ -139,6 +141,12 @@ class ComposeTests(unittest.TestCase):
                 "llm-anthropic-cli": "anthropic_cli_login:/auth",
             },
         )
+
+    def test_every_search_provider_is_wired(self) -> None:
+        self.assertEqual(set(PROVIDERS), set(get_args(SearchProvider)))
+        for name in map(secret_name, PROVIDERS):
+            self.assertEqual(COMPOSE["secrets"][name], {"file": f"./secrets/{name}"})
+            self.assertIn(f"/run/secrets/{name}", _FORBIDDEN_PATHS)
 
     def test_brokers_match_the_url_template_and_start_only_when_chosen(self) -> None:
         template = ServiceSettings().llm_broker_url
