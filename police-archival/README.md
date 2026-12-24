@@ -16,12 +16,24 @@ Collected: calls-for-service logs, dispatch logs, released historical CAD record
 datasets, and combined incident/call logs that contain calls for service.
 
 Not collected: arrest-only logs, case reports, scanner audio, live feeds, news, or anything behind a
-login. The tool does not discover departments, bypass access controls, run browser automation,
+login. The collector does not discover departments, bypass access controls,
 normalize incidents, search for people, compress files or upload to the cloud. Agency redactions are
 preserved as published.
 
 A source that needs JavaScript or an unsupported format is recorded as unsupported, not worked
 around.
+
+## Finding departments
+
+[`registry/`](registry/README.md) is a local database of 19,645 US law enforcement agencies, built from FBI,
+Census Bureau and .gov data, with an official website for many of them. It prints entries to review for
+`departments.yaml`. It needs only Python 3.9 or later, and the collector never uses it.
+
+```sh
+python3 -m registry update                       # once: download the sources and build
+python3 -m registry search --state TX --website  # largest first
+python3 -m registry draft TX2270100              # an entry to review
+```
 
 ## How it works
 
@@ -154,6 +166,7 @@ software's decisions; they say nothing about real malware or about a host's isol
 
 ## Documentation
 
+- [Agency registry](registry/README.md)
 - [Architecture and decisions](docs/architecture.md)
 - [Security model and remaining risks](docs/security.md)
 - [Deployment and verification](docs/deployment.md)
