@@ -50,6 +50,12 @@ UID 1000, which some containers use, belongs to an account without login or sudo
 
 Typing a key in `./infra connect` sends it through the encrypted session. If you have turned on session logging in Systems Manager, turn it off before.
 
+## The dashboard
+
+`archival-dashboard.service` starts at the first visit and listens on 127.0.0.1 only. Whoever may open a Systems Manager session to the instance may see it, and so may any program on your
+Mac while `./infra dashboard` runs. It reads files that websites had a hand in, so systemd gives it a temporary user, no network, and a read-only view of the police folder without quarantine
+and without keys. It refuses requests under another host name, which stops websites that point their own name at it. Check the limits with `sudo systemd-analyze security archival-dashboard`.
+
 ## Risks that remain
 
 - **The two projects are not isolated from each other by a strong boundary.** They share a kernel, a Docker daemon and a disk. An escape from one container reaches both

@@ -172,7 +172,7 @@ class HostTests(unittest.TestCase):
             self.assertFalse({node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)} & {"eval", "exec", "__import__"})
 
     def test_python_files_parse(self):
-        for path in (INFRASTRUCTURE / "host/archival", INFRASTRUCTURE / "host/archive_data.py", INFRASTRUCTURE / "host/data_volume.py", INFRASTRUCTURE / "tests/test_commands.py", INFRASTRUCTURE / "tests/fakes/aws"):
+        for path in (INFRASTRUCTURE / "host/archival", INFRASTRUCTURE / "host/archive_data.py", INFRASTRUCTURE / "host/dashboard.py", INFRASTRUCTURE / "host/data_volume.py", INFRASTRUCTURE / "tests/test_commands.py", INFRASTRUCTURE / "tests/fakes/aws"):
             ast.parse(path.read_text(), str(path))
 
     def test_the_two_runtime_calculations_use_the_same_files(self):
@@ -185,11 +185,22 @@ class HostTests(unittest.TestCase):
 
     def test_units_installed_by_bootstrap_exist(self):
         bootstrap = (INFRASTRUCTURE / "host/bootstrap.sh").read_text()
-        for unit in ("archival-firewall.service", "archival-police-firewall.service", "archival-disk-guard.timer"):
+        for unit in ("archival-firewall.service", "archival-police-firewall.service", "archival-disk-guard.timer", "archival-dashboard.service", "archival-dashboard.socket"):
             self.assertIn(unit, bootstrap)
             self.assertTrue((INFRASTRUCTURE / "host/systemd" / unit).exists())
         self.assertNotRegex(bootstrap, r"curl|wget|docker (compose )?(up|run)|\| *(ba)?sh\b")
         self.assertNotRegex(bootstrap, r"\bmkfs|\bwipefs", "only data_volume.py may format, after its checks")
+
+    def test_the_dashboard_is_local_and_can_only_look(self):
+        units = INFRASTRUCTURE / "host/systemd"
+        port = re.findall(r"^Listen\w+=(.+)$", (units / "archival-dashboard.socket").read_text(), re.M)
+        self.assertEqual(port, ["127.0.0.1:8700"])
+        self.assertIn('"portNumber=8700,localPortNumber=$port"', (INFRASTRUCTURE / "scripts/dashboard.sh").read_text())
+        service = (units / "archival-dashboard.service").read_text().splitlines()
+        for line in ("DynamicUser=yes", "PrivateNetwork=yes", "RestrictAddressFamilies=none", "ProtectSystem=strict", "TemporaryFileSystem=/srv:ro", "CapabilityBoundingSet=", "NoNewPrivileges=yes"):
+            self.assertIn(line, service)
+        self.assertEqual([line for line in service if line.startswith(("Bind", "ReadWrite", "User", "Ambient"))], ["BindReadOnlyPaths=/srv/archival/police"])
+        self.assertTrue(any(line.startswith("InaccessiblePaths=/srv/archival/police/quarantine ") for line in service))
 
     def test_formatting_happens_in_one_place(self):
         source = (INFRASTRUCTURE / "host/data_volume.py").read_text()

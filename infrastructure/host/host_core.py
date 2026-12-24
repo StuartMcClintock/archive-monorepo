@@ -273,6 +273,16 @@ def container_problems(details):
     return problems
 
 
+def configured_profile(project, settings):
+    """The police model broker that compose.env selects, such as "openai-cli", or None if it selects none."""
+    chosen = [settings.get(f"ARCHIVE_LLM_{name}") or "" for name in ("PROVIDER", "BACKEND")]
+    if project != "police" or not any(chosen):
+        return None
+    if "-".join(chosen) not in PROJECTS[project]["profiles"]:
+        raise Refused(f"ARCHIVE_LLM_PROVIDER={chosen[0]} and ARCHIVE_LLM_BACKEND={chosen[1]} are not a valid choice: sudo archival edit police env")
+    return "-".join(chosen)
+
+
 # ---------------------------------------------------------------- states
 def readiness(bootstrap, release, built, tested, verified, authorized):
     """The states after "Systems Manager is connected". Each needs the ones it builds on, and only for the current release."""

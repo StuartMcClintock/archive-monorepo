@@ -47,6 +47,7 @@ aws ec2 get-console-output --profile archival --region us-east-2 --latest --outp
 | The build failed | **E** `sudo less /var/log/archival/build-<project>.log`. Often a full system disk: `sudo archival prune`, or a larger `ROOT_VOLUME_GIB` with a new instance |
 | "does not keep the designed isolation" | The application's `compose.yaml` changed in a way that `host_core.py` does not expect. Review the change, then update the rules and tests together. Do not bypass it |
 | "No usable sandbox", or the `browser` service never becomes healthy | Ubuntu blocks user namespaces for Chromium: `sudo journalctl -k \| grep apparmor`. Give this one container an AppArmor profile that is Docker's default plus `userns,`, through `security_opt` in `compose/<project>.yaml`. It is not included because it could not be tested. Never use `--no-sandbox`, or turn the restriction off for the host |
+| The dashboard does not open | **E** `sudo systemctl status archival-dashboard.socket archival-dashboard.service` and `sudo journalctl -u archival-dashboard`. "Port in use" on the Mac: `./infra dashboard --port 8800` |
 | Name lookups fail in containers | **E** `/etc/resolv.conf` must list the VPC's DNS server, not 127.0.0.53. `sudo systemctl restart archival-firewall archival-police-firewall` reads it again |
 | A connection is blocked that should work | **E** `sudo nft list table inet archival_guard` shows counters. Only ports 80 and 443 to public addresses are open |
 | Containers are killed, exit code 137 | Not enough memory. README, "Memory and processors" |

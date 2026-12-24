@@ -1,0 +1,9 @@
+# Only programs on this host can connect. ./infra dashboard brings the port to your Mac through Systems Manager.
+[Unit]
+Description=Address of the archive dashboard
+
+[Socket]
+ListenStream=127.0.0.1:8700
+
+[Install]
+WantedBy=sockets.target
