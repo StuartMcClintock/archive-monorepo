@@ -48,7 +48,8 @@ services:
     cpus: 1.5
     mem_limit: 1536m
     memswap_limit: 1536m
-    tmpfs: ["/tmp:size=256m,mode=1777,nosuid,nodev"]   # not noexec: the tests run stand-ins for the model CLIs from here
+    # The tests run stand-ins for the model CLIs from here. Docker mounts a tmpfs with noexec unless "exec" is given.
+    tmpfs: ["/tmp:size=256m,mode=1777,exec,nosuid,nodev"]
     volumes:
       - {type: bind, source: ., target: /work, read_only: true, bind: {create_host_path: false}}
 
