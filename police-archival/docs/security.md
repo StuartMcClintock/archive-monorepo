@@ -82,7 +82,6 @@ unlocked for the same reason.
 To update: edit the `.in` file, run the `uv pip compile` command shown at the top of the `.txt` file,
 review the changes and advisories, and run the tests.
 
-Base images have no default, because no digest could be verified offline. Suggested starting points
-are `python:3.12-slim-bookworm` (small, current security support, glibc wheels) and the official
-`clamav/clamav` image. Pin both by digest in `.env`, rebuild at least monthly, and repeat the
-deployment checks after any change to an image, Docker or the host.
+Base images are pinned by digest in [`images/pins.conf`](../../images/README.md), which both projects share.
+`compose.yaml` cannot use an image without a digest. Review the pins and rebuild at least monthly, and
+repeat the deployment checks after any change to an image, Docker or the host.

@@ -1,0 +1,6 @@
+[Unit]
+Description=End collection jobs if a disk is nearly full
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/archival disk-guard

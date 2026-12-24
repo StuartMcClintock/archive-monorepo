@@ -55,6 +55,12 @@ machine or VM, because collection opens untrusted files and can cost money:
 - [Curriculum deployment](curriculum-archival/docs/DEPLOYMENT.md) and [security](curriculum-archival/docs/SECURITY.md)
 - [Police deployment](police-archival/docs/deployment.md) and [security](police-archival/docs/security.md)
 
+**Docker images.** Both projects take every image from [`images/pins.conf`](images/README.md), pinned by digest. Nothing builds without one. Run
+`python3 images/pins.py check` to check them.
+
+**Run on AWS.** [`infrastructure/`](infrastructure/README.md) describes one EC2 instance that can serve as this machine for both projects, managed from your Mac with
+`./infra`. It has **never been deployed**. `./infra validate` and `./infra plan` work without AWS. `./infra provision` creates resources that cost money, and asks first.
+
 ## Choosing a model
 
 Both projects use the same `--llm-*` options and `ARCHIVE_LLM_*` environment variables. You must choose all three of these,
@@ -66,12 +72,12 @@ because the choice decides who is billed:
 | `--llm-backend` | `api` (billed to an API key) or `cli` (Codex or Claude Code, signed in with a subscription) |
 | `--llm-model` | Any model ID the provider accepts |
 
-Neither project ever switches provider, backend or model by itself. They share these conventions but no code, and each keeps its own
+Neither project ever switches provider, backend or model by itself. They share these conventions but no application code, and each keeps its own
 copy of the contract ([curriculum](curriculum-archival/docs/llm-contract.md), [police](police-archival/docs/llm-contract.md)).
 A change to the shared options belongs in both.
 
 ## What stays out of Git
 
-Archives, quarantined files, databases, `.env` files and everything in `secrets/` except its README are ignored. Back up
+Archives, quarantined files, databases, `.env` files and everything in `secrets/` except its README are ignored, as is `infrastructure/config/local.env`. Back up
 archives separately: a clone of this repository does not contain them. They can also include personal information that
 an agency or school published, so restrict who can read them.

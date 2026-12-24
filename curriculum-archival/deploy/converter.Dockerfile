@@ -1,4 +1,5 @@
-ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+# From ../images/pins.conf, through compose.yaml. No default, so that nothing is built on an unpinned image.
+ARG PYTHON_IMAGE
 FROM ${PYTHON_IMAGE}
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN apt-get update \

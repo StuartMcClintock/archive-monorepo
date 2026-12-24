@@ -1,0 +1,336 @@
+# AWS infrastructure
+
+One EC2 instance on which both archival applications can run, away from your Mac. You manage it with `./infra` from the top folder of this
+repository.
+
+> **Status:** written without contacting AWS or Docker. The scripts for your Mac have run only against a fake AWS CLI, whose answers were written by
+> hand. The template and everything that runs on the instance have never run. Expect to fix small things, and treat every security statement here as a claim until you
+> have worked through the checklist in [docs/deployment.md](docs/deployment.md#part-2-verify-the-instance).
+
+- [docs/deployment.md](docs/deployment.md): permissions, first setup, and the verification checklist
+- [docs/security.md](docs/security.md): what protects what, and the risks that remain
+- [docs/troubleshooting.md](docs/troubleshooting.md): failures and recovery
+
+## Quick start
+
+Everything in this block runs **on your Mac**, in the top folder of this repository. Check the image versions in [`images/pins.conf`](../images/README.md), then review and commit `images/`, `infra` and `infrastructure/`,
+because only committed files are sent to the instance.
+
+```sh
+# Local only. No AWS.
+./infra validate
+python3 -m unittest infrastructure.tests.test_commands      # runs ./infra against a fake AWS CLI
+cp infrastructure/config/local.env.example infrastructure/config/local.env
+./infra plan
+
+# Reads from AWS, changes nothing.
+aws login --profile archival
+aws sts get-caller-identity --profile archival              # put the account ID into local.env
+./infra preflight
+
+# CREATES RESOURCES. CHARGES BEGIN. Asks twice.
+./infra provision
+./infra status
+
+# Sends code to the instance and builds images there. Charges for the running instance continue.
+./infra deploy curriculum
+./infra test curriculum                                     # synthetic data, no network
+./infra up curriculum
+./infra verify curriculum
+
+# When you are done
+./infra stop
+```
+
+Real collection is not part of this. It needs the full checklist first, and starts only in a terminal on the instance.
+
+## Architecture
+
+```
+your Mac ── HTTPS ── AWS Systems Manager ── HTTPS, opened by the instance ── EC2 instance (no inbound rule, no SSH, no key pair)
+                                                                              │
+  system disk, 30 GiB, replaceable        host: Docker, firewall, automatic stop, "archival" command
+    images, releases, keys                 ├─ curriculum-archiver: its own networks, volumes and keys
+  archive volume, 20 GiB, kept             └─ police-archive:      its own networks, volumes and keys
+    /srv/archival/curriculum, police                │
+                                                    └─ only through each application's proxy or gateway ── internet, ports 80 and 443
+```
+
+| Decision | Reason |
+| --- | --- |
+| One CloudFormation stack | One thing to create, look at and delete. The archive volume is in it, but is kept when the stack is deleted |
+| Own VPC with one public subnet | Nothing else is in it, and it is free. A private subnet would need a NAT gateway or endpoints, which cost money all the time |
+| 30 + 20 GiB instead of 20 + 30 | The curriculum images hold PyTorch, document models, Java, Chromium and ClamAV, so 20 GiB for the system looked too tight. Both sizes are guesses |
+| Applications unchanged | Differences are in [`compose/`](compose/): limits for this instance, paths on the archive volume, and no restart after boot |
+| Docker from Ubuntu's repository | No other publisher has to be trusted. Setup stops if the version is older than 26, which both projects need for isolation |
+| Code sent through Systems Manager | The instance gets no GitHub access, and no S3 bucket is needed. `git archive` of one commit, in parts, checked by SHA-256 |
+| Image pinned at creation | The latest Ubuntu image is looked up once. A later update cannot replace the instance because Canonical published a new one |
+| Automatic stop on the instance itself | Works without permissions, sessions or a paid service |
+
+### Files
+
+```
+infra                      the command (top folder)
+images/                    Docker images by digest, for both projects
+infrastructure/
+  cloudformation/main.yaml all AWS resources, and the automatic stop
+  config/                  defaults.env, and your local.env (not in Git)
+  compose/                 settings added to each application's compose.yaml
+  scripts/                 what runs on your Mac. infra_core.py holds the decisions
+  host/                    what runs on the instance. host_core.py holds the decisions
+  tests/                   offline tests
+```
+
+## Requirements
+
+**On your Mac:** AWS CLI 2, the Session Manager plugin, Git, and Python 3.9 or later. Nothing else has to be installed.
+
+**AWS account:** permission to create the resources below, including an IAM role. [docs/deployment.md](docs/deployment.md#permissions) lists the
+permissions. Your account is a Project account on a free plan, limited to us-east-2. Not known, and impossible to find out by reading only:
+
+- whether it may create IAM roles and pass them to EC2, VPCs, and CloudFormation change sets
+- whether `m7i-flex.large` starts on this plan. It is listed as Free Tier eligible, which means that credits pay for it, not that it is free
+- whether the billing and Free Tier APIs answer. `./infra costs` works without them, but shows less
+
+If something is refused, the scripts stop and name it. They never fall back to something less safe, and nothing here needs a paid plan as far as known.
+
+## What is created
+
+| Resource | Charged | When the stack is deleted |
+| --- | --- | --- |
+| EC2 instance `m7i-flex.large`, on demand | while running | deleted |
+| Public IPv4 address, automatic | while running | released |
+| System disk, 30 GiB gp3, encrypted | always, also while stopped | deleted |
+| **Archive volume, 20 GiB gp3, encrypted** | always, also while stopped | **kept, and still charged** |
+| VPC, subnet, internet gateway, route table, security group | no | deleted |
+| IAM role and instance profile | no | deleted |
+
+Not created: NAT gateway, load balancer, VPC endpoint, Elastic IP, S3 bucket, database, Secrets Manager, CloudWatch logs or alarms, snapshots.
+
+## Costs
+
+`./infra plan` calculates an estimate from the `PRICE_` settings. **Those prices were written from memory and not checked.** Compare them with
+the [AWS price list](https://aws.amazon.com/ec2/pricing/on-demand/), and correct them in `local.env`. With them, the estimate is:
+
+| | Estimate |
+| --- | --- |
+| While running | $0.10 per hour, $0.40 for a full start of 4 hours |
+| Storage, always | $4.00 per month |
+| 20 full starts in a month, with storage | about $12 |
+| Never stopped | about $78 per month |
+
+- **Estimated** costs come from `./infra plan`. **Usage charges, credits and what you pay** come from `./infra costs --billed`, which asks first, because
+  the Cost Explorer API charges about $0.01 for each request.
+- Billing data is often a day late, and AWS Budgets and its notifications depend on it. They can tell you about a mistake, but cannot stop it. The automatic stop can.
+- Model providers bill separately. Set a spending limit there.
+- **The archive depends on the free plan.** When its credits or its period run out, AWS may close the account and later delete what is in it. Check the terms of your plan, watch
+  `./infra costs`, which shows the end date if the API answers, and copy the archive elsewhere in time. At the estimates above, $100 lasts about 8 months with 20 full starts a month,
+  or about 5 weeks if the instance never stops.
+
+## Settings
+
+All are in [`config/defaults.env`](config/defaults.env), with explanations. Put changes in `config/local.env`. The files are read as data and never executed.
+
+| Setting | Default | To change it later |
+| --- | --- | --- |
+| `INSTANCE_TYPE` | `m7i-flex.large` | `./infra provision --update`; restarts the instance |
+| `DATA_VOLUME_GIB` | 20 | `./infra provision --update`, then `./infra bootstrap`; can only grow |
+| `MAX_RUNTIME_MINUTES`, `STOP_GRACE_MINUTES`, `MAX_EXTENDED_RUNTIME_MINUTES` | 240, 15, 720 | `./infra bootstrap` |
+| `CONTAINER_MEMORY_PERCENT`, `MIN_FREE_DISK_MIB` | 85, 2048 | `./infra bootstrap` |
+| `DEPLOY_REF`, `PROJECTS` | see file | next `./infra deploy` |
+| `ROOT_VOLUME_GIB`, network settings | 30, own VPC | `./infra destroy`, then `provision` with the kept volume |
+
+Limits for single containers are variables in `compose/*.yaml`. Set them on the instance with `sudo archival edit <project> env`.
+
+## Daily use
+
+**M** = on your Mac. **E** = on the EC2 instance, after `./infra connect`.
+
+| Where | Command | Effect |
+| --- | --- | --- |
+| M | `./infra start` | Starts the instance. **Charges begin** |
+| M | `./infra status`, `runtime`, `jobs`, `disk-usage`, `logs <project>` | Read only |
+| M | `./infra up <project>` | Starts the services, but no collection. Updates malware definitions first |
+| M | `./infra extend 2h` | Moves the automatic stop. **Costs more** |
+| M | `./infra down <project>` | Ends its jobs and services. Keeps data |
+| M | `./infra stop` | Ends jobs cleanly, then stops the instance |
+| E | `sudo archival collect <project> -- <options>` | **Real collection**, in the background |
+| E | `sudo archival stop-jobs` | Ends collections cleanly |
+| E | `sudo archival --help` | Everything else |
+
+When the sign-in expires, commands end with code 10 and tell you to run `aws login --profile archival`. What was already running on the
+instance goes on. Repeat the command, or look at `./infra status`.
+
+### Automatic stop
+
+Each start gets 4 hours. 15 minutes before the end, jobs are interrupted as if with Ctrl-C. Then the instance powers off, which stops it and
+keeps both disks. No session has to be open. An extension applies to the current start only, up to 12 hours in total.
+
+A timer on the instance does this, and a second, simpler one powers off at 12.5 hours whatever happens. Containers cannot reach either. Limits:
+
+- They cannot help if the instance never gets as far as starting them. `provision` checks them, and stops an instance that it cannot reach.
+- An attacker with root on the instance could disable them.
+- A reboot starts a new 4 hours.
+
+An independent stop on the AWS side would cover these cases, for example an EventBridge Scheduler rule that calls `StopInstances`, or a CloudWatch alarm. It would probably cost
+nothing or a few cents per month, but needs another IAM role, and the free plan may not allow it. It is not included. Until then, look at `./infra status` when you finish.
+
+## Deploy an application
+
+The commit must exist in your local clone. It does not have to be pushed. Files that Git does not track are never sent, and a commit that contains
+something like a key, an archive or `.env` is refused.
+
+```sh
+# Mac
+./infra deploy curriculum                    # the commit in DEPLOY_REF, normally HEAD
+./infra deploy police --ref 1a2b3c4
+```
+
+`deploy` sends the files, checks the merged Compose configuration against the intended isolation, and builds the images. It starts nothing. Each
+deployment has to be tested, verified and authorized again.
+
+**Images.** The commit must contain a digest for every image in [`images/pins.conf`](../images/README.md), except the ARM64 scanner. Otherwise nothing is sent. The same rule holds for both projects, and there is
+no setting for it here. The build stops if an image is not for x86_64.
+
+To go back, deploy the earlier commit. Its images come back with it.
+
+### Settings and keys on the instance
+
+```sh
+# EC2
+sudo archival edit curriculum env            # model provider, backend, model
+sudo archival edit curriculum local          # config/local.toml
+sudo archival edit police env
+sudo archival edit police departments        # starts as the synthetic example
+sudo archival set-secret police anthropic_api_key     # asks for the key without showing it
+```
+
+Use keys made for this project only, with a spending limit. They are stored on the encrypted system disk, readable only by the container that
+needs them, and are gone when the instance is deleted. Never paste a key into a `./infra` command: Systems Manager keeps a history of commands.
+AWS Secrets Manager would cost a monthly fee for each secret and give the instance's role more permissions, so it is not used.
+
+**Subscriptions (CLI backends).** Both applications support them in separate containers, and this setup keeps that. Sign in on the instance as
+each project's `docs/llm-backends.md` describes, never by copying `~/.codex` or `~/.claude`. Unresolved: whether the providers' terms allow unattended
+use on a server, whether the sign-in works from a data center address, and how long it lasts. Start with API keys.
+
+```sh
+# EC2, for example. First set CLAUDE_CODE_VERSION with: sudo archival edit curriculum env
+sudo archival build curriculum llm-proxy inference-anthropic
+sudo archival up curriculum --profile cli-anthropic
+sudo archival compose curriculum -- exec inference-anthropic claude auth login
+```
+
+For police, first copy the CLI's Linux binary to `/opt/archival/current/police/police-archival/vendor/` and set its checksum. A deployment of another commit needs it again.
+
+## Collect
+
+Only after the [checklist](docs/deployment.md#part-2-verify-the-instance), for both the instance and the project.
+
+```sh
+# EC2. Curriculum also needs its school registry once. This downloads files from NCES.
+sudo archival compose curriculum -- run --rm registry update
+
+sudo archival authorize curriculum
+sudo archival collect curriculum -- nces:sch:<number>
+sudo archival collect police -- --live --mode backfill --department <id>
+sudo archival jobs
+sudo archival logs curriculum
+```
+
+`collect` refuses to start without a build, tests, verification and authorization for this exact commit, with little disk space or runtime left, or beside another
+job. The police application's own live switch and attestation still apply. You can bypass `archival` with plain Docker commands. Don't.
+
+Jobs do not continue after a stop. Start them again: both applications recognize what they already have.
+
+## Look at results safely
+
+Archived originals are untrusted, even after a clean virus scan. Look at them on the instance, as text:
+
+```sh
+# EC2
+sudo ls /srv/archival/police/archive/runs/
+sudo less /srv/archival/police/archive/runs/<run>/summary.md
+sudo archival compose curriculum -- run --rm agent show <id>
+```
+
+- Use `less`, not `cat`: text can contain codes that control your terminal. `./infra logs` removes them.
+- Prefer manifests, summaries and extracted text. Nothing here copies documents to your Mac, on purpose. If you need an original there, that is a
+  decision to open an untrusted file. Use a separate VM.
+- Archives can contain personal information. Treat what you copy out of a terminal the same way.
+
+## Disk space
+
+`./infra disk-usage` shows both disks and each folder. Every two minutes, the instance checks for `MIN_FREE_DISK_MIB` of free space on each. Below that, it
+ends running jobs, and starts no new ones. Both applications share the archive volume, so one can use up the other's space. `max_total_bytes` of the
+police application is 20 GB, about the whole volume, so the check here comes first.
+
+- **Archive volume full:** raise `DATA_VOLUME_GIB`, then `./infra provision --update` and `./infra bootstrap`. Nothing is lost. AWS limits how often a volume can change.
+- **System disk full:** `sudo archival prune` on the instance removes finished jobs, the build cache and replaced images, but never volumes.
+
+## Archive data
+
+| | Survives stop | Survives `destroy` |
+| --- | --- | --- |
+| `/srv/archival`: both archives, quarantine, curriculum state and registry, settings without secrets | yes | **yes** |
+| Keys, sign-ins, attestation, images, releases, malware definitions, police staging | yes | no |
+
+A volume is formatted only if this stack created it, it is the right volume, and it is blank. Every other case is an error. If the volume is missing, Docker does not start,
+so nothing can be written in the wrong place.
+
+**There is no backup.** One volume in one zone holds the only copy until the planned S3 pipeline exists. That pipeline should get its own IAM role, not this one.
+To back up by hand, stop the instance and create an EBS snapshot, which is charged per GB and month.
+
+### Destroy, and use the archive again
+
+```sh
+# Mac
+./infra destroy                              # shows what goes and what stays, then asks
+# put EXISTING_DATA_VOLUME_ID=vol-… into local.env, as it tells you
+./infra provision                            # a new instance with the same archive
+```
+
+`./infra delete-archive-volume <id>` is the only command that deletes archive data. It needs the ID and two typed sentences.
+
+## Memory and processors
+
+Nobody has measured either application here. **8 GiB may not be enough**, most of all for curriculum: ClamAV, Chromium and the document converter are all
+large, and its own guide suggests 32 GB. The defaults are cautious guesses for one application at a time:
+
+| | Limits |
+| --- | --- |
+| All containers together | 85% of memory, so that the host stays reachable |
+| Curriculum | converter 4 GiB, clamd 3 GiB, browser 2 GiB, agent 1.5 GiB; one school, one browser job and one conversion at a time |
+| Police | clamd 4 GiB, collector and processor 1.5 GiB each, gateway and model broker 0.5 GiB each; use `--workers 1` at first |
+
+The single limits add up to more than the machine has. That works while they do not all peak together. If they do, the kernel ends one process, and the file is reported as failed.
+
+### Measure
+
+```sh
+# EC2, during a synthetic or first small run
+sudo docker stats
+free -m; vmstat 5
+systemctl show archival.slice -p MemoryCurrent -p MemoryPeak
+sudo journalctl -k | grep -i "out of memory"
+sudo archival disk
+```
+
+For throughput, compare documents per hour in the applications' own reports. Move to a larger instance type if processes are killed for lack of memory, if `MemoryPeak` stays near the limit, or if `vmstat` shows
+constant waiting. A larger type may not be allowed on the free plan. Try `--alongside`, which runs both applications, only after that.
+
+### Separate instances later
+
+Each application already has its own folders, networks, keys and release. To separate them, provision a second stack with another `STACK_NAME`, deploy one application to each, and copy
+its folder in `/srv/archival` over. The applications do not change. `provision` refuses a second instance today, as protection against duplicates, so `refuse_duplicates` in `scripts/provision.sh` has to be adapted.
+Do this before relying on the isolation between the two projects: see [docs/security.md](docs/security.md#risks-that-remain).
+
+## Tests
+
+```sh
+# Mac. No AWS, Docker or network.
+./infra validate                                          # files and decision logic
+python3 -m unittest infrastructure.tests.test_commands    # simulated ./infra runs
+```
+
+The second one really runs the scripts, with a `PATH` that contains only a fake `aws` and basic tools. It shows how they react to prepared answers, not
+that AWS gives such answers. Nothing tests the host setup before a real instance does.

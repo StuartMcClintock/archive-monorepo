@@ -1,0 +1,13 @@
+[Unit]
+Description=Firewall for all containers
+Wants=network-online.target
+After=network-online.target systemd-resolved.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/archival/firewall.sh
+
+[Install]
+WantedBy=multi-user.target

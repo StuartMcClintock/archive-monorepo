@@ -1,0 +1,50 @@
+#!/bin/bash
+# Manages the AWS host for the archival applications, from your Mac. See infrastructure/README.md.
+set -euo pipefail
+scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/infrastructure/scripts
+
+usage() {
+    cat <<'TEXT'
+Usage: ./infra <command>
+
+On this Mac only, without AWS
+  validate                     check the files in infrastructure/
+  plan                         show settings, resources and a cost estimate
+
+Reads from AWS, changes nothing
+  preflight                    check tools, sign-in, account, region and image
+  status                       stack, instance, disks and applications
+  costs [--billed]             credits and chargeable resources; --billed asks before a request that costs $0.01
+
+Changes AWS or can cost money (asks first where it matters)
+  plan --change-set            let CloudFormation calculate the changes, then discard them
+  provision                    create the instance, or continue an unfinished setup
+  provision --update           apply a new INSTANCE_TYPE or a larger DATA_VOLUME_GIB
+  bootstrap                    install updates and current settings on the instance
+  start | stop                 start or stop the instance
+  destroy                      delete everything except the archive volume
+  delete-archive-volume <id>   permanently delete a kept archive volume
+
+On the instance, through Systems Manager
+  connect                      open a terminal
+  deploy <project|all> [--ref <commit>] [--no-build]
+  up <project> [--profile <name>] | down <project>
+  test <project>               the project's own synthetic tests
+  verify <project>             isolation checks
+  logs <project> [--lines <n>] [--services]
+  jobs | disk-usage | runtime | extend <2h|90m>
+
+<project> is curriculum or police. Starting a real collection is possible only in a terminal on the instance.
+TEXT
+}
+
+command=${1:-help}
+[[ $# -eq 0 ]] || shift
+case $command in
+    preflight|validate|plan|provision|bootstrap|status|start|stop|connect|deploy|costs|destroy|delete-archive-volume)
+        exec /bin/bash "$scripts/$command.sh" "$@" ;;
+    up|down|test|verify|logs|jobs|disk-usage|runtime|extend)
+        exec /bin/bash "$scripts/remote.sh" "$command" "$@" ;;
+    help|-h|--help) usage ;;
+    *) echo "unknown command: $command" >&2; usage >&2; exit 2 ;;
+esac

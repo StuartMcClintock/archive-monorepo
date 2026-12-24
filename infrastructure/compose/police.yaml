@@ -1,0 +1,64 @@
+# Settings for the EC2 host, added on top of police-archival/compose.yaml by /usr/local/sbin/archival. Nothing here loosens that file.
+# See curriculum.yaml in this folder for the reasons. Relative paths start at police-archival/ in the deployed release.
+#
+# clamd keeps its original 4 GiB: its configuration reloads definitions beside the old ones, which briefly needs about twice the memory.
+
+services:
+  gateway:
+    mem_limit: ${GATEWAY_MEMORY:-512m}
+    memswap_limit: ${GATEWAY_MEMORY:-512m}
+    volumes:
+      - {type: bind, source: /srv/archival/police/config/departments.yaml, target: /config/departments.yaml, read_only: true, bind: {create_host_path: false}}
+
+  collector:
+    cpus: ${COLLECTOR_CPUS:-1.5}
+    mem_limit: ${COLLECTOR_MEMORY:-1536m}
+    memswap_limit: ${COLLECTOR_MEMORY:-1536m}
+    volumes:
+      - {type: bind, source: /srv/archival/police/config/departments.yaml, target: /config/departments.yaml, read_only: true, bind: {create_host_path: false}}
+      # On the system disk: a new instance has to be verified and attested again.
+      - {type: bind, source: /etc/archival/police/deployment-attestation.yaml, target: /config/deployment-attestation.yaml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/archive, target: /data/archive, bind: {create_host_path: false}}
+
+  processor:
+    mem_limit: ${PROCESSOR_MEMORY:-1536m}
+    memswap_limit: ${PROCESSOR_MEMORY:-1536m}
+
+  llm-openai-api: {mem_limit: 512m, memswap_limit: 512m}
+  llm-anthropic-api: {mem_limit: 512m, memswap_limit: 512m}
+  llm-openai-cli: {mem_limit: 1g, memswap_limit: 1g}
+  llm-anthropic-cli: {mem_limit: 1g, memswap_limit: 1g}
+
+  # The project's own tests, which normally need a Python environment. No network, no credentials, no data.
+  test:
+    profiles: [test]
+    build:
+      context: .
+      dockerfile: ../infrastructure/compose/police-test.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
+    image: police-archive-test:local
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    restart: "no"
+    pids_limit: 256
+    cpus: 1.5
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    tmpfs: ["/tmp:size=256m,mode=1777,nosuid,nodev"]   # not noexec: the tests run stand-ins for the model CLIs from here
+    volumes:
+      - {type: bind, source: ., target: /work, read_only: true, bind: {create_host_path: false}}
+
+volumes:
+  quarantine:   # refused files and their records are evidence, so they stay with the archive
+    driver: local
+    driver_opts: {type: none, o: bind, device: /srv/archival/police/quarantine}
+
+secrets:
+  openai_api_key:
+    file: /etc/archival/police/secrets/openai_api_key
+  anthropic_api_key:
+    file: /etc/archival/police/secrets/anthropic_api_key

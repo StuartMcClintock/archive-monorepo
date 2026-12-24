@@ -60,4 +60,4 @@ Do not mount home folders, publish ports, or give any container the Docker socke
 - ClamAV recognizes known malware. A clean result is not proof. Open originals inside the VM or in a viewer you trust, with macros disabled.
 - Files flagged for macros or student records are kept. Review them, then decide whether to delete them.
 - The proxy allows any public site on ports 80 and 443, because schools use many hosts.
-- Base images, packages and models are not pinned by hash until you do so (see `DEPLOYMENT.md`).
+- Base images are pinned by digest (`images/pins.conf`). Packages, Chromium and models are not until you do so (see `DEPLOYMENT.md`).

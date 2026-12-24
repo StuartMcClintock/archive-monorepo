@@ -1,0 +1,8 @@
+# Operator settings for the curriculum archiver on this host, on top of config/default.toml. See config/local.example.toml.
+# One school at a time, because the host has 8 GiB of memory. Raise it only after measuring.
+
+[workers]
+concurrency = 1
+
+[llm]
+max_concurrency = 1

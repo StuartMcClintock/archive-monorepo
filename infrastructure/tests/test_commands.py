@@ -1,0 +1,388 @@
+"""Simulated runs of ./infra. The scripts really run, but `aws` is tests/fakes/aws, and support.Sandbox keeps the real one out of reach.
+
+They show how the scripts react to the answers written here. They do not show that AWS gives such answers.
+"""
+import json
+import unittest
+
+from .support import Sandbox, synthetic_pins
+
+INSTANCE, VOLUME = "i-0123456789abcdef0", "vol-0123456789abcdef0"
+IDENTITY = {"Account": "111122223333", "Arn": "arn:aws:iam::111122223333:user/operator"}
+ABSENT = {"error": "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id archival-mvp does not exist"}
+EXPIRED = {"error": "An error occurred (ExpiredToken) when calling the GetCallerIdentity operation: The security token included in the request is expired"}
+DENIED = {"error": "An error occurred (AccessDenied) when calling the operation: User is not authorized to perform: iam:CreateRole"}
+OUTPUTS = {"InstanceId": INSTANCE, "DataVolumeId": VOLUME, "DataVolumeCreatedByStack": "yes", "AvailabilityZone": "us-east-2a",
+           "VpcId": "vpc-0123456789abcdef0", "SecurityGroupId": "sg-0123456789abcdef0", "InstanceRoleName": "role", "ImageId": "ami-0123456789abcdef0"}
+IMAGE = {"ImageId": "ami-0123456789abcdef0", "OwnerId": "099720109477", "Architecture": "x86_64", "State": "available", "RootDeviceType": "ebs",
+         "RootDeviceName": "/dev/sda1", "Name": "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20990101", "BlockDeviceMappings": []}
+KEPT = {"VolumeId": VOLUME, "State": "available", "Encrypted": True, "Size": 20, "AvailabilityZone": "us-east-2a", "CreateTime": "2099-01-01T00:00:00Z",
+        "Tags": [{"Key": "ManagedBy", "Value": "archive-monorepo-infrastructure"}, {"Key": "Purpose", "Value": "archive-data"}]}
+TEMPLATE = {"TemplateBody": "Resources:\n  DataVolume:\n    Type: AWS::EC2::Volume\n    DeletionPolicy: RetainExceptOnCreate\n"}
+
+
+def stack(status="CREATE_COMPLETE", **outputs):
+    values = {**OUTPUTS, **outputs}
+    return {"Stacks": [{"StackId": "arn:aws:cloudformation:us-east-2:111122223333:stack/archival-mvp/x", "StackStatus": status,
+                        "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in values.items() if value]}]}
+
+
+def instance(state="running"):
+    return {"Reservations": [{"Instances": [{"InstanceId": INSTANCE, "State": {"Name": state}, "InstanceType": "m7i-flex.large", "LaunchTime": "2099-01-01T00:00:00Z"}]}]}
+
+
+def online(status="Online"):
+    return {"InstanceInformationList": [{"InstanceId": INSTANCE, "PingStatus": status}]}
+
+
+def invocation(status="Success", out="", err=""):
+    return {"Status": status, "StandardOutputContent": out, "StandardErrorContent": err}
+
+
+def ready(**changes):
+    """A finished stack with a running, connected instance."""
+    answers = {
+        "sts get-caller-identity": [IDENTITY], "cloudformation describe-stacks": [stack()], "ec2 describe-instances": [instance()],
+        "ssm describe-instance-information": [online()], "ssm send-command": [{"Command": {"CommandId": "c-1"}}],
+        "ssm get-command-invocation": [invocation(out="fine\n")], "ec2 wait": [{}],
+    }
+    return {**answers, **{name.replace("__", " ").replace("_", "-"): value for name, value in changes.items()}}
+
+
+def new(**changes):
+    """Everything that provisioning from nothing asks for."""
+    answers = ready()
+    answers.update({
+        "cloudformation describe-stacks": [ABSENT, stack()], "ec2 describe-instances": [{"Reservations": []}, instance()], "ec2 describe-volumes": [{"Volumes": []}],
+        "ec2 describe-instance-type-offerings": [{"InstanceTypeOfferings": [{"Location": "us-east-2b"}]}],
+        "ssm get-parameters": [{"Parameters": [{"Value": IMAGE["ImageId"]}]}], "ec2 describe-images": [{"Images": [IMAGE]}],
+        "cloudformation create-change-set": [{}],
+        "cloudformation describe-change-set": [{"Status": "CREATE_COMPLETE", "Changes": [
+            {"ResourceChange": {"Action": "Add", "LogicalResourceId": "Instance", "ResourceType": "AWS::EC2::Instance"}}]}],
+        "cloudformation delete-change-set": [{}], "cloudformation delete-stack": [{}], "cloudformation execute-change-set": [{}],
+        "cloudformation wait": [{}], "cloudformation update-termination-protection": [{}],
+        "cloudformation describe-stack-events": [{"StackEvents": [
+            {"LogicalResourceId": "InstanceRole", "ResourceStatus": "CREATE_FAILED", "ResourceStatusReason": "not authorized to perform iam:CreateRole"}]}],
+    })
+    return {**answers, **{name.replace("__", " ").replace("_", "-"): value for name, value in changes.items()}}
+
+
+CHANGING = ("create", "delete", "execute", "update", "start", "stop", "send", "run", "terminate", "modify", "attach", "detach")
+CONFIRMED = "create change set\narchival-mvp\n"
+
+
+class Commands(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sandbox = Sandbox()
+        cls.addClassCleanup(cls.sandbox.remove)
+        cls.sandbox.copy_repository()
+
+    def infra(self, *arguments, code=0, **options):
+        done = self.sandbox.infra(*arguments, **options)
+        self.text = done.stdout + done.stderr
+        self.assertEqual(done.returncode, code, self.text)
+        self.assertNotIn("no answer prepared", self.text)
+        return self.text
+
+    def changes(self):
+        return [name for name in self.sandbox.names() if name.split()[1].split("-")[0] in CHANGING]
+
+    def sent(self):
+        """The scripts sent to the instance, without the parts of releases."""
+        scripts = ["\n".join(request["input"]["Parameters"]["commands"]) for request in self.sandbox.requests() if request["name"] == "ssm send-command"]
+        return [script for script in scripts if ".part" not in script or "bootstrap.sh" in script]
+
+
+class IdentityTests(Commands):
+    def test_plan_does_not_contact_aws(self):
+        self.assertIn("AWS was not contacted", self.infra("plan"))
+        self.assertEqual(self.sandbox.requests(), [])
+
+    def test_wrong_region_stops_before_any_request(self):
+        self.assertIn("HOME_REGION", self.infra("status", code=1, local="REGION=eu-west-1\n"))
+        self.assertEqual(self.sandbox.requests(), [])
+
+    def test_expired_sign_in(self):
+        self.assertIn("aws login --profile archival", self.infra("provision", code=10, answers={"sts get-caller-identity": [EXPIRED]}))
+
+    def test_failed_cleanup_keeps_the_exit_code(self):
+        rm = self.sandbox.bin / "rm"
+        self.addCleanup(rm.write_text, rm.read_text())
+        rm.write_text("#!/bin/sh\nexit 1\n")
+        self.infra("status", code=10, answers={"sts get-caller-identity": [EXPIRED]})
+
+    def test_sign_in_that_expires_later(self):
+        text = self.infra("runtime", code=10, answers=ready(ssm__get_command_invocation=[EXPIRED]))
+        self.assertIn("may still be running", text)
+
+    def test_wrong_account(self):
+        text = self.infra("provision", code=1, answers=new(), local="ACCOUNT_ID=999988887777\n", typed=CONFIRMED)
+        self.assertIn("Nothing was done", text)
+        self.assertEqual(self.sandbox.names(), ["sts get-caller-identity"])
+
+    def test_changes_need_an_expected_account(self):
+        for command in ("provision", "start", "stop", "destroy", "bootstrap"):
+            self.assertIn("set ACCOUNT_ID", self.infra(command, code=1, answers=ready(), local=""))
+            self.assertEqual(self.changes(), [])
+
+    def test_requests_name_the_profile_and_region(self):
+        self.infra("runtime", answers=ready())
+        for request in self.sandbox.requests():
+            self.assertEqual(request["arguments"][:4], ["--profile", "archival", "--region", "us-east-2"])
+
+    def test_missing_plugin(self):
+        plugin = self.sandbox.bin / "session-manager-plugin"
+        hidden = plugin.rename(plugin.with_suffix(".hidden"))
+        self.addCleanup(hidden.rename, plugin)
+        self.assertIn("plugin is not installed", self.infra("connect", code=1, answers=ready()))
+        self.assertEqual(self.sandbox.requests(), [])
+
+
+class PreflightTests(Commands):
+    ANSWERS = {
+        "sts get-caller-identity": [IDENTITY], "ec2 describe-availability-zones": [{}], "cloudformation list-stacks": [{}],
+        "ec2 describe-instance-types": [{"InstanceTypes": [{"VCpuInfo": {"DefaultVCpus": 2}, "MemoryInfo": {"SizeInMiB": 8192}, "FreeTierEligible": True}]}],
+        "ec2 describe-instance-type-offerings": [{"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}],
+        "ssm get-parameters": [{"Parameters": [{"Value": IMAGE["ImageId"]}]}], "ec2 describe-images": [{"Images": [IMAGE]}],
+        "service-quotas get-service-quota": [{"Quota": {"Value": 8.0}}], "freetier get-account-plan-state": [{"accountPlanType": "FREE"}],
+        "ssm describe-instance-information": [{}], "cloudformation describe-stacks": [ABSENT], "ec2 describe-volumes": [{"Volumes": []}],
+    }
+
+    def test_success_does_not_claim_write_permission(self):
+        text = self.infra("preflight", answers=self.ANSWERS)
+        self.assertIn("NOT CHECKED", text)
+        self.assertNotIn("FAIL", text)
+        self.assertEqual(self.changes(), [])
+
+    def test_optional_checks_only_warn(self):
+        answers = {**self.ANSWERS, "service-quotas get-service-quota": [DENIED], "freetier get-account-plan-state": [DENIED]}
+        self.assertEqual(self.infra("preflight", answers=answers).count("WARN"), 2)
+
+    def test_an_image_of_another_owner_fails(self):
+        answers = {**self.ANSWERS, "ec2 describe-images": [{"Images": [{**IMAGE, "OwnerId": "999988887777"}]}]}
+        self.assertIn("FAIL  image", self.infra("preflight", code=1, answers=answers))
+
+
+class ProvisionTests(Commands):
+    def test_nothing_is_created_without_both_confirmations(self):
+        for typed in ("", "yes\n", "create change set\n", "create change set\nyes\n"):
+            with self.subTest(typed):
+                self.infra("provision", code=1, answers=new(), typed=typed)
+                self.assertNotIn("cloudformation execute-change-set", self.sandbox.names())
+                if "cloudformation create-change-set" in self.sandbox.names():
+                    self.assertIn("cloudformation delete-change-set", self.sandbox.names(), "nothing may be left behind")
+
+    def test_complete_run(self):
+        text = self.infra("provision", answers=new(), typed=CONFIRMED)
+        for state in ("[1/4]", "[2/4]", "[3/4]", "[4/4]"):
+            self.assertIn(state, text)
+        request = next(r["input"] for r in self.sandbox.requests() if r["name"] == "cloudformation create-change-set")
+        parameters = {item["ParameterKey"]: item["ParameterValue"] for item in request["Parameters"]}
+        self.assertEqual((parameters["ImageId"], parameters["AvailabilityZone"]), (IMAGE["ImageId"], "us-east-2b"))
+        self.assertIn("cloudformation update-termination-protection", self.sandbox.names())
+        (script,) = self.sent()
+        self.assertIn(f"VOLUME_ID={VOLUME} MAY_INITIALIZE=yes MAX_RUNTIME_MINUTES=240", script)
+
+    def test_an_existing_stack_is_not_created_again(self):
+        self.assertIn("Nothing is created again", self.infra("provision", answers=ready()))
+        self.assertNotIn("cloudformation create-change-set", self.sandbox.names())
+
+    def test_other_instances_and_kept_volumes_prevent_duplicates(self):
+        self.assertIn("in another stack", self.infra("provision", code=1, answers=new(ec2__describe_instances=[instance()]), typed=CONFIRMED))
+        self.assertIn("EXISTING_DATA_VOLUME_ID", self.infra("provision", code=1, answers=new(ec2__describe_volumes=[{"Volumes": [KEPT]}]), typed=CONFIRMED))
+        self.assertEqual(self.changes(), [])
+
+    def test_a_kept_volume_is_attached_and_never_formatted(self):
+        answers = new(cloudformation__describe_stacks=[ABSENT, stack(DataVolumeCreatedByStack="no")], ec2__describe_volumes=[{"Volumes": [KEPT]}])
+        self.infra("provision", answers=answers, typed=CONFIRMED, local=f"ACCOUNT_ID=111122223333\nEXISTING_DATA_VOLUME_ID={VOLUME}\n")
+        self.assertIn("MAY_INITIALIZE=no", self.sent()[0])
+
+    def test_unfinished_and_broken_stacks(self):
+        for status, message in (("CREATE_IN_PROGRESS", "still working"), ("ROLLBACK_COMPLETE", "./infra destroy")):
+            self.assertIn(message, self.infra("provision", code=1, answers=new(cloudformation__describe_stacks=[stack(status)])))
+            self.assertEqual(self.changes(), [])
+
+    def test_failed_creation_gives_the_reason(self):
+        text = self.infra("provision", code=1, answers=new(cloudformation__wait=[{"error": "Waiter StackCreateComplete failed"}]), typed=CONFIRMED)
+        self.assertIn("InstanceRole: not authorized to perform iam:CreateRole", text)
+
+    def test_missing_permission(self):
+        self.assertIn("does not permit", self.infra("provision", code=11, answers=new(cloudformation__create_change_set=[DENIED]), typed=CONFIRMED))
+
+    def test_missing_outputs(self):
+        self.assertIn("DataVolumeId", self.infra("provision", code=1, answers=ready(cloudformation__describe_stacks=[stack(DataVolumeId="")])))
+        self.assertEqual(self.changes(), [])
+
+    def test_an_instance_that_never_connects_is_stopped(self):
+        answers = ready(ssm__describe_instance_information=[{"InstanceInformationList": []}], ec2__stop_instances=[{}])
+        self.assertIn("stopped to avoid charges", self.infra("provision", code=1, answers=answers))
+        self.assertIn("ec2 stop-instances", self.sandbox.names())
+
+    def test_failed_bootstrap(self):
+        answers = ready(ssm__get_command_invocation=[invocation(), invocation("Failed", err="bootstrap FAILED in step \"install Docker\"")])
+        text = self.infra("provision", code=1, answers=answers)
+        self.assertIn("install Docker", text)
+        self.assertNotIn("[4/4]", text)
+
+    def test_an_update_that_replaces_the_instance_is_discarded(self):
+        change = {"Action": "Modify", "LogicalResourceId": "Instance", "ResourceType": "AWS::EC2::Instance", "Replacement": "True"}
+        answers = new(cloudformation__describe_stacks=[stack()], cloudformation__describe_change_set=[{"Status": "CREATE_COMPLETE", "Changes": [{"ResourceChange": change}]}])
+        self.assertIn("must not be executed", self.infra("provision", "--update", code=1, answers=answers, typed=CONFIRMED))
+        self.assertIn("cloudformation delete-change-set", self.sandbox.names())
+        self.assertNotIn("cloudformation execute-change-set", self.sandbox.names())
+        self.assertNotIn("cloudformation delete-stack", self.sandbox.names())
+
+
+class LifecycleTests(Commands):
+    def test_start(self):
+        self.infra("start", answers=ready(ec2__describe_instances=[instance("stopped")], ec2__start_instances=[{}]))
+        self.assertIn("ec2 start-instances", self.sandbox.names())
+        self.assertIn("already running", self.infra("start", answers=ready()))
+        self.assertNotIn("ec2 start-instances", self.sandbox.names())
+        self.assertIn("still stopping", self.infra("start", code=1, answers=ready(ec2__describe_instances=[instance("stopping")])))
+        self.assertIn("cannot be started", self.infra("start", code=1, answers=ready(ec2__describe_instances=[instance("terminated")])))
+
+    def test_stop_ends_jobs_first(self):
+        self.infra("stop", answers=ready(ec2__stop_instances=[{}]))
+        names = self.sandbox.names()
+        self.assertLess(names.index("ssm send-command"), names.index("ec2 stop-instances"))
+        self.assertIn("stop-jobs --all --grace-seconds 900", self.sent()[0])
+
+    def test_stop_works_when_jobs_cannot_be_ended(self):
+        for changes in ({"ssm__describe_instance_information": [online("ConnectionLost")]}, {"ssm__get_command_invocation": [invocation("Failed")]},
+                        {"ssm__send_command": [DENIED]}):
+            self.assertIn("warning", self.infra("stop", answers=ready(ec2__stop_instances=[{}], **changes)))
+            self.assertIn("ec2 stop-instances", self.sandbox.names())
+
+    def test_a_stopped_instance_is_left_alone(self):
+        self.infra("stop", answers=ready(ec2__describe_instances=[instance("stopped")]))
+        self.assertEqual(self.changes(), [])
+
+    def test_commands_need_a_connected_instance(self):
+        self.assertIn("./infra start", self.infra("runtime", code=1, answers=ready(ec2__describe_instances=[instance("stopped")])))
+        self.assertIn("ConnectionLost", self.infra("runtime", code=1, answers=ready(ssm__describe_instance_information=[online("ConnectionLost")])))
+
+    def test_status_shows_each_state(self):
+        answers = ready(ec2__describe_volumes=[{"Volumes": [KEPT]}], ec2__describe_instance_status=[{"InstanceStatuses": []}],
+                        ssm__get_command_invocation=[invocation(out="bootstrap: failed\n")])
+        text = self.infra("status", answers=answers)
+        for part in ("CREATE_COMPLETE", "running", "Systems Manager: Online", "bootstrap: failed", "instance unknown"):
+            self.assertIn(part, text)
+
+    def test_text_from_the_instance_cannot_control_the_terminal(self):
+        self.assertNotIn("\x1b", self.infra("logs", "police", answers=ready(ssm__get_command_invocation=[invocation(out="\x1b]0;x\x07 text")])))
+
+
+class RemoteTests(Commands):
+    def test_arguments(self):
+        for arguments, expected in ((("extend", "2h"), "extend 2h"), (("disk-usage",), "disk"), (("logs", "police", "--lines", "50"), "logs police --lines 50"),
+                                    (("up", "police", "--profile", "anthropic-api"), "up police --profile anthropic-api")):
+            self.infra(*arguments, answers=ready())
+            self.assertEqual(self.sent(), [f"/usr/local/sbin/archival {expected}"])
+
+    def test_wrong_arguments_are_not_sent(self):
+        for arguments in (("extend", "2h;reboot"), ("extend",), ("extend", ""), ("logs", "$(id)"), ("logs", "police", "--lines", "1;id"), ("up", "all"),
+                          ("up", "police", "--profile", "a b"), ("test",), ("runtime", "x"), ("deploy",), ("deploy", "other"), ("collect", "police"),
+                          ("delete-archive-volume",), ("delete-archive-volume", "all")):
+            with self.subTest(arguments):
+                self.infra(*arguments, code=2, answers=ready())
+                self.assertEqual(self.sandbox.requests(), [])
+
+    def test_failure_on_the_instance_is_passed_on(self):
+        self.assertIn("ended with Failed", self.infra("test", "police", code=20, answers=ready(ssm__get_command_invocation=[invocation("Failed", err="archival: x")])))
+
+
+class DeployTests(Commands):
+    def test_both_projects_are_sent_separately(self):
+        self.infra("deploy", "all", answers=ready())
+        commands = [script.split()[1:3] for script in self.sent()]
+        self.assertEqual(commands, [["install-release", "curriculum"], ["build", "curriculum"], ["install-release", "police"], ["build", "police"]])
+
+    def test_every_project_needs_every_digest(self):
+        path = self.sandbox.repository / "images/pins.conf"
+        for name in ("PYTHON", "CLAMAV_AMD64"):
+            path.write_text(synthetic_pins(**{name: "MISSING"}))
+            self.sandbox.commit("a digest is missing")
+            path.write_text(synthetic_pins())   # complete, but not committed: the commit counts
+            for project in ("police", "curriculum"):
+                with self.subTest(name, project=project):
+                    text = self.infra("deploy", project, code=1, answers=ready())
+                    self.assertIn(f"{name}: docker buildx imagetools inspect", text)
+                    self.assertIn("Nothing was sent", text)
+                    self.assertEqual(self.sandbox.requests(), [])
+            self.sandbox.git("reset", "--quiet", "--hard", "HEAD~1")
+
+    def test_the_arm64_scanner_is_not_needed_on_aws(self):
+        (self.sandbox.repository / "images/pins.conf").write_text(synthetic_pins(CLAMAV_ARM64="MISSING"))
+        self.sandbox.commit("no ARM64 digest")
+        self.addCleanup(self.sandbox.git, "reset", "--quiet", "--hard", "HEAD~1")
+        self.infra("deploy", "police", "--no-build", answers=ready())
+
+    def test_uncommitted_files_are_not_sent(self):
+        secret = self.sandbox.repository / "police-archival/.env"
+        secret.write_text("KEY=not-for-aws\n")
+        self.addCleanup(secret.unlink)
+        self.assertIn("not included", self.infra("deploy", "police", "--no-build", answers=ready()))
+        self.assertNotIn("not-for-aws", json.dumps(self.sandbox.requests()))
+
+    def test_tracked_secrets_stop_the_deployment(self):
+        secret = self.sandbox.repository / "police-archival/secrets"
+        secret.mkdir()
+        (secret / "openai_api_key").write_text("synthetic\n")
+        self.sandbox.commit("a mistake")
+        self.addCleanup(self.sandbox.git, "reset", "--quiet", "--hard", "HEAD~1")
+        self.assertIn("Nothing was sent", self.infra("deploy", "police", code=1, answers=ready()))
+        self.assertEqual(self.sent(), [])
+
+    def test_unknown_commit(self):
+        self.assertIn("not a commit", self.infra("deploy", "police", "--ref", "nowhere", code=1, answers=ready()))
+
+    def test_a_lost_part_stops_the_deployment(self):
+        self.infra("deploy", "police", code=20, answers=ready(ssm__get_command_invocation=[invocation("TimedOut")]))
+        self.assertEqual(self.sent(), [])
+
+
+class DestroyTests(Commands):
+    def answers(self, **changes):
+        return ready(**{"cloudformation__get_template": [TEMPLATE], "ec2__describe_instances": [instance("stopped")],
+                        "cloudformation__list_stack_resources": [{"StackResourceSummaries": [
+                            {"LogicalResourceId": name, "ResourceType": "AWS::X", "ResourceStatus": "CREATE_COMPLETE", "PhysicalResourceId": name} for name in ("Instance", "DataVolume")]}],
+                        "cloudformation__update_termination_protection": [{}], "cloudformation__delete_stack": [{}], "cloudformation__wait": [{}],
+                        "ec2__describe_volumes": [{"Volumes": [KEPT]}], **changes})
+
+    def test_it_needs_the_exact_phrase(self):
+        for typed in ("", "yes\n", "destroy\n"):
+            self.infra("destroy", code=1, answers=self.answers(), typed=typed)
+            self.assertEqual(self.changes(), [])
+
+    def test_the_archive_volume_is_kept(self):
+        text = self.infra("destroy", answers=self.answers(), typed="destroy archival-mvp\n")
+        self.assertRegex(text, r"KEEP +DataVolume")
+        self.assertRegex(text, r"DELETE +Instance")
+        self.assertIn(f"EXISTING_DATA_VOLUME_ID={VOLUME}", text)
+        self.assertIn("cloudformation delete-stack", self.sandbox.names())
+        self.assertNotIn("ec2 delete-volume", self.sandbox.names())
+
+    def test_a_template_that_would_delete_the_archive_is_refused(self):
+        unsafe = {"TemplateBody": TEMPLATE["TemplateBody"].replace("RetainExceptOnCreate", "Delete")}
+        self.assertIn("Nothing was deleted", self.infra("destroy", code=1, answers=self.answers(cloudformation__get_template=[unsafe]), typed="destroy archival-mvp\n"))
+        self.assertEqual(self.changes(), [])
+
+    def test_deleting_the_archive_needs_two_phrases_and_a_free_volume(self):
+        both = f"permanently delete {VOLUME}\nI have a copy or do not need the archive\n"
+        free = self.answers(cloudformation__describe_stacks=[ABSENT], ec2__delete_volume=[{}])
+        for typed in ("", both.splitlines()[0] + "\n"):
+            self.infra("delete-archive-volume", VOLUME, code=1, answers=free, typed=typed)
+            self.assertEqual(self.changes(), [])
+        self.infra("delete-archive-volume", VOLUME, code=1, answers=self.answers(), typed=both)
+        self.assertEqual(self.changes(), [])
+        attached = {**free, "ec2 describe-volumes": [{"Volumes": [{**KEPT, "State": "in-use"}]}]}
+        self.infra("delete-archive-volume", VOLUME, code=1, answers=attached, typed=both)
+        self.assertEqual(self.changes(), [])
+        self.infra("delete-archive-volume", VOLUME, answers=free, typed=both)
+        self.assertEqual(self.changes(), ["ec2 delete-volume"])
+
+
+if __name__ == "__main__":
+    unittest.main()

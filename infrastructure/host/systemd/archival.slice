@@ -1,0 +1,10 @@
+# Docker puts every container of both projects in this slice (daemon.json). Together they cannot take the memory that the host needs
+# for Systems Manager, Docker and the automatic stop.
+[Unit]
+Description=All archival containers
+
+[Slice]
+MemoryMax=@MEMORY_PERCENT@%
+CPUWeight=50
+IOWeight=50
+TasksMax=4096

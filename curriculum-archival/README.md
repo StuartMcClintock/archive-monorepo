@@ -13,6 +13,7 @@ It has two parts:
 ## Use, inside the VM
 
 ```
+eval "$(python3 ../images/pins.py env --shell)"             # once per terminal: the pinned images
 docker compose run --rm registry search "school name" --state TX   # find a school's id
 docker compose run --rm agent collect <id> --llm-provider anthropic --llm-backend api --llm-model claude-sonnet-5-6
                                                             # one school, by registry id or NCES id
