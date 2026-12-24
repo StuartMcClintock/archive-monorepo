@@ -7,7 +7,8 @@ attack on one component gains little. Containers reduce risk; they do not remove
 
 | Component | Network | Credentials | Can write |
 | --- | --- | --- | --- |
-| gateway | internet, collector | none | nothing |
+| browser | gateway only | none | nothing |
+| gateway | internet, browser, collector | none | nothing |
 | LLM broker, API | internet, collector | one API key | nothing |
 | LLM broker, CLI | collector, its egress proxy | one plan login | that login |
 | CLI egress proxy | internet, its CLI broker | none | nothing |
@@ -27,7 +28,8 @@ AWS credentials do not belong anywhere in this deployment.
 | Threat | Enforced by |
 | --- | --- |
 | Unapproved destination or redirect | Gateway, from its own copy of the configuration, at every hop |
-| SSRF, DNS rebinding | Gateway resolves once, requires every address to be public, connects to that address, and verifies TLS for the hostname |
+| SSRF, DNS rebinding | The gateway's proxy admits approved hosts on port 443 only, resolves once, requires every address to be public, and connects to that address. Chromium verifies TLS for the hostname |
+| Browser exploits | Chromium's own sandbox, in a container without a route out, credentials, archive or settings. `seccomp-chromium.json` replaces Docker's profile there, because the sandbox needs user namespaces |
 | Collector bypassing the gateway | Internal-only Docker networks. Preflight also refuses a default route |
 | Prompt injection | Closed tool list, link ids, policy checks in code. The prompt is not a control |
 | Oversized or endless responses | Limits in the gateway and again in the collector |
@@ -49,9 +51,14 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
   Use a dedicated VM, or rootless Docker on Linux, to limit the damage.
 - **Self-checks are not proof.** Preflight reads what the kernel reports inside the collector. It
   cannot see host firewall rules or a misconfigured network. The attestation is a person's statement.
-- **The gateway is exposed.** It handles hostile HTTP and TLS with internet access. If compromised it
-  could reach whatever the host lets it reach, which is why the host firewall rules in the deployment
-  guide matter.
+- **The browser is exposed.** Chromium runs scripts from websites, and is the largest target here. If it
+  is taken over, it can still only reach approved hosts, but without pacing or robots.txt, and it can
+  falsify what later pages contain. To allow its sandbox, its container may create user namespaces,
+  which exposes more of the kernel. Rebuild its image often: `docker compose build --no-cache browser`.
+- **The gateway has internet access** and handles messages from the browser. If compromised it could reach
+  whatever the host lets it reach, which is why the host firewall rules in the deployment guide matter.
+- **Some interrupted downloads go unnoticed.** Chromium reports a broken transfer as complete. The size is
+  checked when the website declares it. If it does not, only a later parse error shows the damage.
 - **Host services.** On some setups a container on an internal network can still reach services on the
   host's bridge address. The deployment guide includes a test.
 - **Scanning.** ClamAV misses new and targeted malware. "Clean" means only "no known signature".
@@ -74,6 +81,7 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
 
 ## Dependencies and images
 
+Chromium comes from Debian when the image is built, signed but without a fixed version.
 `requirements/{gateway,collector,processor}.txt` are real, hash-locked files. They were resolved
 offline on 2026-12-23 from package metadata already cached on the development machine, so they are
 genuine but may not be the latest releases. No advisory check was possible. `pytest` and `ruff` are

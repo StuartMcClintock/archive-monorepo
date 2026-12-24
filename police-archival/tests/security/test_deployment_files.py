@@ -5,6 +5,7 @@ These read files only. They show what the configuration asks for, not what a hos
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typing import Any
 import yaml
 
 from police_archive.config import ServiceSettings
+from police_archive.gateway.app import SITE_PROXY_HOST, SITE_PROXY_PORT
 from police_archive.llm.contract import OPTIONS
 
 ROOT = Path(__file__).parents[2]
@@ -28,7 +30,8 @@ class ComposeTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(service["read_only"])
                 self.assertEqual(service["cap_drop"], ["ALL"])
-                self.assertEqual(service["security_opt"], ["no-new-privileges:true"])
+                profile = ["seccomp:./docker/seccomp-chromium.json"] if name == "browser" else []
+                self.assertEqual(service["security_opt"], ["no-new-privileges:true", *profile])
                 self.assertNotIn(str(service["user"]).split(":")[0], ("0", "root"))
                 for limit in ("pids_limit", "cpus", "mem_limit", "memswap_limit"):
                     self.assertTrue(service[limit])
@@ -52,6 +55,19 @@ class ComposeTests(unittest.TestCase):
         for name in ("processor", "clamd"):
             self.assertEqual(SERVICES[name]["network_mode"], "none")
             self.assertNotIn("networks", SERVICES[name])
+        # Chromium's only way out is the gateway, on a network that nothing else joins.
+        self.assertEqual(SERVICES["browser"]["networks"], ["browse_internal"])
+        self.assertIn("browse_internal", internal)
+        members = {name for name, item in SERVICES.items() if "browse_internal" in item.get("networks", [])}
+        self.assertEqual(members, {"browser", "gateway"})
+        self.assertFalse({"volumes", "secrets"} & set(SERVICES["browser"]))
+        gateway = SERVICES["gateway"]["networks"]
+        self.assertEqual([name for name in gateway if gateway[name]], ["browse_internal"])
+        self.assertEqual(gateway["browse_internal"], {"aliases": [SITE_PROXY_HOST]})
+        self.assertEqual(
+            SERVICES["browser"]["environment"],
+            {"SITE_PROXY": f"http://{SITE_PROXY_HOST}:{SITE_PROXY_PORT}"},
+        )
         # The gateway shares no network with any LLM service, so neither can relay for the other.
         llm = {name: set(item["networks"]) for name, item in SERVICES.items() if "llm-" in name}
         self.assertEqual(len(llm), 6)
@@ -143,6 +159,12 @@ class ImageTests(unittest.TestCase):
                 self.assertGreater(int(re.findall(r"^USER (\d+)", text, re.M)[-1]), 0)
                 self.assertNotRegex(text, r"curl|wget|ADD ")
 
+    def test_chromium_keeps_its_sandbox(self) -> None:
+        for path in (*(ROOT / "src").rglob("*.py"), *(ROOT / "docker").iterdir(), ROOT / "compose.yaml"):
+            self.assertNotRegex(path.read_text(), r"no-sandbox|disable-setuid|disable-web-security", str(path))
+        profile = json.loads((ROOT / "docker/seccomp-chromium.json").read_text())
+        self.assertEqual(profile["defaultAction"], "SCMP_ACT_ERRNO")
+
     def test_the_cli_image_verifies_an_operator_supplied_binary(self) -> None:
         text = (ROOT / "docker/llm-cli.Dockerfile").read_text()
         self.assertIn('test -n "${CLI_SHA256}"', text)
@@ -173,7 +195,7 @@ class ImageTests(unittest.TestCase):
         }
         entry_points = {
             "gateway": "police_archive.gateway.app, police_archive.llm.broker, "
-            "police_archive.network.egress_proxy",
+            "police_archive.network.egress_proxy, police_archive.browser.service",
             "collector": "police_archive.cli",
             "processor": "police_archive.processing.service, police_archive.processing.worker",
         }

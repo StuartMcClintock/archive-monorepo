@@ -1,7 +1,7 @@
-"""A CONNECT proxy that lets one model CLI reach its provider's hosts and nothing else.
+"""A CONNECT proxy that lets one container reach a fixed set of hosts and nothing else.
 
-The CLIs open their own connections, so the pinned connector cannot constrain them. Their container
-has no route out; this proxy is the only exit. It sees TLS ciphertext and holds no credential.
+The model CLIs and Chromium open their own connections, so the pinned connector cannot constrain
+them. Their containers have no route out; this proxy is the only exit. It sees TLS ciphertext and holds no credential.
 """
 
 from __future__ import annotations

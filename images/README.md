@@ -74,5 +74,5 @@ the two may use different user IDs. The definitions are then downloaded again.
 
 ## Not covered
 
-Digests fix the starting image, not what a build adds to it. Curriculum's Python packages, Chromium, Tika and document models, and Debian packages in general, are still whatever is current on the day of the build. See
+Digests fix the starting image, not what a build adds to it. Curriculum's Python packages, Chromium in both projects, Tika and document models, and Debian packages in general, are still whatever is current on the day of the build. See
 "Lock dependencies" in [its guide](../curriculum-archival/docs/DEPLOYMENT.md#lock-dependencies). The police project's Python packages are locked by hash.

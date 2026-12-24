@@ -63,7 +63,35 @@ x-llm-egress: &llm-egress
   memswap_limit: 256m
 
 services:
-  # The only component that can reach source websites.
+  # Makes every request to a source website. Its only way out is the gateway's proxy, so a website that
+  # takes over Chromium still reaches approved hosts only. Holds no key, archive or settings.
+  browser:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: docker/browser.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
+    image: police-archive-browser:local
+    user: "10009:10009"
+    # Docker's default profile stops Chromium from building its own sandbox. This one permits that and little else.
+    security_opt: ["no-new-privileges:true", "seccomp:./docker/seccomp-chromium.json"]
+    pids_limit: 600
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    shm_size: 256m
+    ulimits: {core: 0, nofile: 8192}
+    tmpfs: ["/tmp:size=512m,mode=1777,noexec,nosuid,nodev"]
+    environment: {SITE_PROXY: "http://site-proxy:8082"}
+    networks: [browse_internal]
+    healthcheck:  # Runs a script in a page, which fails if Chromium cannot build its sandbox.
+      test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/healthz', timeout=25)"]
+      interval: 60s
+      timeout: 30s
+      start_period: 2m
+      start_interval: 5s
+
+  # Decides which addresses may be opened and how often, and is the browser's only way out.
   gateway:
     <<: *hardening
     build:
@@ -75,7 +103,11 @@ services:
     user: "10004:10004"
     environment:
       POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
-    networks: [collect_internal, gateway_egress]
+    networks:
+      collect_internal: {}
+      browse_internal: {aliases: [site-proxy]}
+      gateway_egress: {}
+    depends_on: {browser: {condition: service_healthy}}
     volumes:
       - ./config/collection.yaml:/config/collection.yaml:ro
       - ./config/departments.yaml:/config/departments.yaml:ro
@@ -241,6 +273,7 @@ services:
 networks:
   # No default route out of the internal networks.
   collect_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-collect}}
+  browse_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-browse}}
   llm_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-llm}}
   openai_cli_internal:
     {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-openai}}

@@ -70,7 +70,7 @@ class RequestDomainApproval(Strict):
 
 
 class ReportUnsupported(Strict):
-    """Record a relevant source that these tools cannot collect, such as a script-only portal."""
+    """Record a relevant source that these tools cannot collect, such as a search form."""
 
     link_id: LinkId
     reason: str = Field(max_length=300)

@@ -58,7 +58,7 @@ Typing a key in `./infra connect` sends it through the encrypted session. If you
   limit at the provider for this reason. Suspect a compromise? `./infra stop`, revoke the keys, and do not reuse the instance.
 - **Archives could be altered by a compromised collector.** The checksums are stored beside the files. Only a copy elsewhere protects against that, and there is none yet.
 - **Data can leave through allowed ways:** requests to approved sites, DNS lookups by the proxies, and text sent to model providers.
-- **Chromium's sandbox** needs user namespaces, and the seccomp profile of the curriculum project permits them. Ubuntu 24.04 may block them. Never solve that with `--no-sandbox` or by turning
+- **Chromium's sandbox** needs user namespaces, and the seccomp profiles of both projects' browser containers permit them. Ubuntu 24.04 may block them. Never solve that with `--no-sandbox` or by turning
   off the restriction for the whole host.
 - **Most of what curriculum installs is not pinned** by hash, as its own guide explains: Python and Debian packages, Chromium, Tika and models. Its
   Docker images are pinned, like those of the police project.

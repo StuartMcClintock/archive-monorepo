@@ -81,6 +81,8 @@ class FakeUpstream:
         headers: dict[str, str],
         timeout: float,
         body: bytes | None = None,
+        *,
+        render: bool = False,
     ) -> AsyncIterator[UpstreamResponse]:
         self.requests.append((method, url, headers))
         self.bodies.append(body)
