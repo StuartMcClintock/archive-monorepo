@@ -172,7 +172,7 @@ class HostTests(unittest.TestCase):
             self.assertFalse({node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)} & {"eval", "exec", "__import__"})
 
     def test_python_files_parse(self):
-        for path in (INFRASTRUCTURE / "host/archival", INFRASTRUCTURE / "host/data_volume.py", INFRASTRUCTURE / "tests/test_commands.py", INFRASTRUCTURE / "tests/fakes/aws"):
+        for path in (INFRASTRUCTURE / "host/archival", INFRASTRUCTURE / "host/archive_data.py", INFRASTRUCTURE / "host/data_volume.py", INFRASTRUCTURE / "tests/test_commands.py", INFRASTRUCTURE / "tests/fakes/aws"):
             ast.parse(path.read_text(), str(path))
 
     def test_the_two_runtime_calculations_use_the_same_files(self):

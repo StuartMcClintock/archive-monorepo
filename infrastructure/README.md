@@ -77,7 +77,7 @@ infrastructure/
   config/                  defaults.env, and your local.env (not in Git)
   compose/                 settings added to each application's compose.yaml
   scripts/                 what runs on your Mac. infra_core.py holds the decisions
-  host/                    what runs on the instance. host_core.py holds the decisions
+  host/                    what runs on the instance. host_core.py holds the decisions, archive_data.py manages collected data
   tests/                   offline tests
 ```
 
@@ -257,6 +257,24 @@ sudo archival compose curriculum -- run --rm agent show <id>
 - Prefer manifests, summaries and extracted text. Nothing here copies documents to your Mac, on purpose. If you need an original there, that is a
   decision to open an untrusted file. Use a separate VM.
 - Archives can contain personal information. Treat what you copy out of a terminal the same way.
+
+## Pulls and old data
+
+Each police pull has an ID that starts with its date and time in UTC, such as `20261224T063718Z-ac8216d8`. Every file records the pull that saved it. If a
+file changes on the website, the next incremental pull saves it as a new version beside the old one, so earlier pulls stay complete.
+
+```sh
+# EC2
+sudo archival pulls police                       # every pull: date, time, result
+sudo archival pulls police <id>                  # the files that one pull saved
+sudo archival data police                        # the current archive, and what was set aside
+sudo archival data police set-aside              # start again with an empty archive. Named after its latest pull
+sudo archival data police restore <name>         # bring it back. The current archive must be empty
+sudo archival data police delete current         # or delete <name>. Asks first, and cannot be undone
+```
+
+This is for starting over, not for every pull: police skips what it finds in the current archive. `data` works for curriculum too, and refuses while a
+container uses the archive. Quarantine is not touched. What was set aside still uses space on the archive volume.
 
 ## Disk space
 

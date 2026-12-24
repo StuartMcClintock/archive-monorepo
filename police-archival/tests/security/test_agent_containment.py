@@ -10,7 +10,15 @@ from police_archive.agent.tools import TOOLS, tool_definitions
 from police_archive.config import Mode
 from police_archive.llm.base import ErrorCategory, LlmError
 from police_archive.orchestration.runner import run_collection
-from tests.support.fakes import GAMMATON, OfflineCase, ScriptedModel, html, link_id, pdf
+from tests.support.fakes import (
+    GAMMATON,
+    OfflineCase,
+    Reply,
+    ScriptedModel,
+    html,
+    link_id,
+    pdf,
+)
 
 SEED = "https://gammaton.example/pd/dispatch"
 
@@ -102,6 +110,48 @@ class ContainmentTests(OfflineCase):
         self.assertEqual(
             [p.suffix for p in self.archive.glob("US/WA/gammaton-pd/*/originals/*")], [".pdf"]
         )
+
+    async def test_a_city_site_with_long_menus_and_quarterly_folders(self) -> None:
+        """Every page repeats a long menu, files have no extension, and one folder is refused."""
+        site, logs = "https://gammaton.example", "/pd/dispatch/-folder-"
+        menu = "".join(f"<a href='/menu/{n}'>Department {n}</a>" for n in range(90))
+
+        def page(body: str) -> Any:
+            return html(f"<html><body>{menu}<h2>Call for Service Logs</h2>{body}</body></html>")
+
+        self.upstream.replies[SEED] = page(
+            "".join(f"<a href='{logs}{q}'>Quarter {q}</a>" for q in (1, 2, 3))
+        )
+        for quarter in (1, 2):
+            links = ""
+            for week in range(1, 13):
+                path = f"/home/showpublisheddocument/{quarter}{week:02}/6390"
+                self.upstream.replies[site + path] = pdf(f"calls {quarter} {week}")
+                links += f"<a href='{path}'>Week {week}</a>"
+            self.upstream.replies[f"{site}{logs}{quarter}"] = page(links)
+        self.upstream.replies[f"{site}{logs}3"] = Reply(status=403)
+
+        def download_weeks(seen: dict[str, Any]) -> list[Any]:
+            return [
+                ("download_document", {"link_id": link["id"], "classification": "cad_records"})
+                for link in seen["current_page"]["links"] if link["text"].startswith("Week")
+            ]
+
+        result = await self.play(
+            lambda seen: [
+                ("register_source", {"link_id": seen["current_page"]["own_link"]}),
+                *(("fetch_page", {"link_id": link_id(seen, f"Quarter {q}")}) for q in (3, 1, 2)),
+            ],
+            download_weeks,
+            lambda seen: [("list_links", {"page_id": "P2"})],
+            download_weeks,
+            [("finish_collection", {"summary": "done"})],
+        )
+        self.assertEqual(result["stop_reason"], "finished")
+        self.assertEqual(
+            (result["counts"]["collected"], result["counts"]["access_denied"]), (24, 1)
+        )
+        self.assertEqual(result["usage"]["agent_turns"], 5)
 
     async def test_invented_dates_are_discarded(self) -> None:
         self.upstream.replies["https://gammaton.example/moved/call-log-2021-02.pdf"] = pdf("ok")

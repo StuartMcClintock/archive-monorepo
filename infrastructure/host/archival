@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, "/usr/local/lib/archival")
+import archive_data  # noqa: E402
 from host_core import (PROJECTS, Refused, check_members, compose_problems, container_problems, current_limit, extend, external_images, parse_duration,  # noqa: E402
                        parse_settings, printable, readiness)
 
@@ -476,6 +477,75 @@ def show_disk(_args):
     print(run("docker", "system", "df").stdout, end="")
 
 
+def _amount(*folders):
+    files, size = archive_data.measure(*folders)
+    return f"{files} files, {size / MIB:.1f} MiB"
+
+
+def show_pulls(args):
+    """Every pull with its date and time, or the files that one pull saved."""
+    need_volume()
+    if args.project != "police":
+        raise Refused("curriculum keeps its runs in its own database. See curriculum-archival/README.md")
+    archive = DATA / "police/archive"
+    if args.pull:
+        entries = archive_data.files_of(archive, args.pull)
+        for entry in entries:
+            print(printable(f"{entry.get('original_path')}\n    version {entry.get('version')}, {entry.get('size')} bytes, \"{entry.get('link_label')}\"\n    {entry.get('source_url')}"))
+        print(f"{len(entries)} files were saved by {args.pull}")
+        return
+    found = archive_data.pulls(archive)
+    for pull in found:
+        totals = ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in pull["totals"].items() if count and name != "relevant_discovered")
+        print(printable(f"{pull['id']}  {pull['at']:%Y-%m-%d %H:%M} UTC  {pull['status']}: {totals or 'nothing found'}"))
+    print("the files of one pull: sudo archival pulls police <id>" if found else "no pull yet")
+
+
+def manage_data(args):
+    """List, set aside, restore or delete collected data."""
+    need_volume()
+    project, action, name = args.project, args.action, args.name
+    data = archive_data.Data(project, DATA / project)
+    if action == "list":
+        print(f"current: {_amount(*data.folders)}")
+        for tag in data.aside():
+            print(f"{tag}: {_amount(data.previous / tag)}, set aside")
+        return
+    if (action == "set-aside") != (name is None):
+        raise Refused("set-aside takes no name" if name else f"{action} what? See: sudo archival data {project}")
+    if action != "delete" or name == "current":
+        _archive_not_in_use(project, data.folders)
+    if action == "set-aside":
+        tag = data.set_aside()
+        print(f"the archive is set aside as {tag}, and the current one is empty\n  back again: sudo archival data {project} restore {tag}\n  delete it:  sudo archival data {project} delete {tag}")
+    elif action == "restore":
+        data.restore(name)
+        print(f"{name} is the current archive again")
+    else:
+        if not sys.stdin.isatty():
+            raise Refused("type this yourself, in a session on the instance")
+        folders = data.folders if name == "current" else [data.find(name)]
+        print(f"This permanently deletes {name}: {_amount(*folders)}. There is no backup. Settings, keys, sign-ins and quarantine stay")
+        if project == "police" and name == "current":
+            for pull in archive_data.pulls(data.folders[0]):
+                print(f"  pull of {pull['at']:%Y-%m-%d %H:%M} UTC, {pull['totals'].get('collected', 0)} files collected")
+        phrase = f"delete {project} {name}"
+        if input(f"Type \"{phrase}\" to confirm: ").strip() != phrase:
+            raise Refused("not confirmed. Nothing was deleted")
+        data.delete(data.set_aside() if name == "current" else name)
+        print("deleted")
+
+
+def _archive_not_in_use(project, folders):
+    """A running container keeps writing to a folder that was moved."""
+    running = [item["ID"] for item in containers(project)]
+    for item in json.loads(run("docker", "inspect", *running).stdout) if running else []:
+        for mount in item.get("Mounts") or []:
+            source = Path(mount.get("Source") or "/")
+            if any(source == folder or source in folder.parents or folder in source.parents for folder in folders):
+                raise Refused(f"{item['Name'].lstrip('/')} is using the archive. Wait until it ends, or: sudo archival stop-jobs")
+
+
 def show_logs(args):
     """Logs quote websites, so control characters are removed. They are data, not instructions."""
     jobs = [json.loads(line) for line in run("docker", "ps", "--all", "--format", "{{json .}}",
@@ -581,6 +651,10 @@ def main():
     add("extend", extend_runtime, project=False, help="extend this start, such as: extend 2h").add_argument("duration")
     add("jobs", show_jobs, project=False, help="running collections")
     add("disk", show_disk, project=False, help="disk usage")
+    data = add("data", manage_data)
+    data.add_argument("action", nargs="?", default="list", choices=["list", "set-aside", "restore", "delete"])
+    data.add_argument("name", nargs="?", help='a name from the list. For delete also "current"')
+    add("pulls", show_pulls).add_argument("pull", nargs="?", metavar="id")
     logs = add("logs", show_logs)
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--services", action="store_true", help="the services instead of the latest job")

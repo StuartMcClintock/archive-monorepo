@@ -64,6 +64,7 @@ class Toolbox:
             return True, f"archived_versions:{len(versions)}"
         if isinstance(call, tools.RegisterSource):
             self._archive.register_page(link.url, clean_metadata(link.link.text))
+            link.registered = True
             return True, "registered"
         if isinstance(call, tools.ReportUnsupported):
             return self._report_unsupported(link, call.reason)

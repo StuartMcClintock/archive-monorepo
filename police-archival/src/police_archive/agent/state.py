@@ -29,6 +29,7 @@ class LinkRecord:
     link: ParsedLink
     page_id: str | None = None
     status: str = NEW
+    registered: bool = False  # During this run, so the model sees that it is done.
 
     @property
     def url(self) -> str:
@@ -163,7 +164,12 @@ class AgentState:
 
     def _page_view(self, page: PageRecord, window: int) -> dict[str, Any]:
         records = [self.links[link_id] for link_id in page.link_ids]
-        internal = [record for record in records if record.status != UNAPPROVED]
+        # Menus repeat on every page of a site, so what is new on this page, or looks like a
+        # record, comes first. The order never changes, so list_links offsets stay valid.
+        internal = sorted(
+            (record for record in records if record.status != UNAPPROVED),
+            key=lambda record: (record.page_id != page.id, not _promising(record)),
+        )
         external = [record for record in records if record.status == UNAPPROVED]
         if self.focus_offset is None:
             shown = [record for record in internal if record.status == NEW][:window]
@@ -172,6 +178,7 @@ class AgentState:
         return {
             "id": page.id,
             "own_link": page.link_id,
+            "registered_as_source": self.links[page.link_id].registered,
             "title": page.page.title,
             "excerpt": page.page.excerpt,
             "login_form_present": page.page.login_form,
@@ -187,6 +194,11 @@ class AgentState:
                 "already_archived": sum(record.status == ARCHIVED for record in internal),
             },
         }
+
+
+def _promising(record: LinkRecord) -> bool:
+    link = record.link
+    return link.kind == "document" or looks_relevant(link.text, record.filename, link.heading)
 
 
 def _describe(record: LinkRecord) -> dict[str, Any]:
