@@ -1,0 +1,220 @@
+"""One department, start to finish: isolated state, budgets, timeout, result and handoff."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+from police_archive.agent.state import AgentState
+from police_archive.agent.workflow import DepartmentWorkflow, StopReason
+from police_archive.config import Configuration, Department, Mode
+from police_archive.documents.scanner import Scanner
+from police_archive.eventlog import EventLog
+from police_archive.fetch.client import Fetcher
+from police_archive.fetch.retry import Sleep
+from police_archive.llm.base import LlmError
+from police_archive.llm.session import RunModel
+from police_archive.models import DepartmentResult, JobStatus, OutcomeStatus
+from police_archive.orchestration.acquire import Acquirer
+from police_archive.processing.client import Extractor
+from police_archive.storage.archive import DepartmentArchive, uncovered_between
+from police_archive.storage.handoff import (
+    ELIGIBLE,
+    HandoffError,
+    previously_handed_off,
+    write_handoff,
+)
+from police_archive.storage.index import ArchiveIndex
+from police_archive.storage.quarantine import ByteBudget, Quarantine
+from police_archive.util import atomic_write_json, atomic_write_text, iso
+
+_SUCCESS = frozenset({OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED})
+
+
+@dataclass(frozen=True)
+class Dependencies:
+    """Everything with side effects, injected so tests never touch a network."""
+
+    fetcher: Fetcher
+    model: RunModel
+    scanner: Scanner
+    extractor: Extractor
+    sleep: Sleep = asyncio.sleep
+
+
+@dataclass(frozen=True)
+class JobContext:
+    configuration: Configuration
+    dependencies: Dependencies
+    mode: Mode
+    run_id: str
+    archive_root: Path
+    run_dir: Path
+    index: ArchiveIndex
+    quarantine: Quarantine
+    storage: ByteBudget
+
+
+@dataclass(frozen=True)
+class JobReport:
+    result: DepartmentResult
+    handoff: str | None  # Archive-relative path, or None when not eligible or not written.
+    handoff_error: str | None = None
+
+
+async def run_department(context: JobContext, department: Department) -> JobReport:
+    started = iso()
+    limits = context.configuration.limits_for(department)
+    log = EventLog(context.run_dir / "logs" / f"{department.id}.jsonl")
+    log.write("job_started", status=context.mode.value)
+    archive = DepartmentArchive(context.archive_root, department, context.index)
+    dependencies = context.dependencies
+    acquirer = Acquirer(
+        department=department,
+        limits=limits,
+        run_id=context.run_id,
+        fetcher=dependencies.fetcher,
+        scanner=dependencies.scanner,
+        extractor=dependencies.extractor,
+        archive=archive,
+        quarantine=context.quarantine,
+        budget=ByteBudget(limits.max_department_bytes, parent=context.storage),
+        log=log,
+        sleep=dependencies.sleep,
+    )
+    state = AgentState(department, limits, context.mode)
+    error: str | None = None
+    try:
+        async with asyncio.timeout(limits.agent_timeout_seconds):
+            stop = await DepartmentWorkflow(state, acquirer, dependencies.model).run()
+        reason = stop.value
+        if stop is StopReason.NO_ACCESSIBLE_SOURCE:
+            error = "no starting page or dataset could be opened"
+    except TimeoutError:
+        reason, error = "timeout", "department time limit reached"
+    except LlmError as exc:
+        reason, error = "llm_error", exc.label
+    except Exception as exc:  # One department must never take down the others.
+        reason, error = "internal_error", type(exc).__name__
+    if error:
+        log.write("job_error", reason=reason, code=error)
+
+    result = _build_result(context, archive, acquirer, state, started, reason, error)
+    return _finalize(context, archive, result, log)
+
+
+def _build_result(
+    context: JobContext,
+    archive: DepartmentArchive,
+    acquirer: Acquirer,
+    state: AgentState,
+    started: str,
+    reason: str,
+    error: str | None,
+) -> DepartmentResult:
+    outcomes = list(acquirer.outcomes.values())
+    counts = Counter(outcome.status.value for outcome in outcomes)
+    missed = state.likely_missed()
+    reported = state.tokens_in + state.tokens_out > 0 or state.turns_without_usage == 0
+    gaps = [
+        f"{outcome.status.value} ({outcome.code}): {outcome.label or 'unlabelled'} "
+        f"<{outcome.source_url}>"
+        for outcome in outcomes
+        if outcome.status not in _SUCCESS
+    ]
+    if missed:
+        gaps.append(f"{len(missed)} link(s) that look like call records were seen, not collected")
+    if reason not in (StopReason.FINISHED.value,):
+        gaps.append(f"collection stopped early: {reason}")
+    periods = archive.observed_periods()
+    gaps += [
+        f"no archived record is dated within {span.start} to {span.end}; cause not established"
+        for span in uncovered_between(periods)
+    ]
+    if error:
+        status = JobStatus.FAILED
+    elif reason != StopReason.FINISHED.value or missed or counts.keys() - {
+        item.value for item in _SUCCESS
+    }:
+        status = JobStatus.COMPLETED_WITH_GAPS
+    else:
+        status = JobStatus.COMPLETED
+    return DepartmentResult(
+        run_id=context.run_id,
+        department_id=archive.department.id,
+        mode=context.mode.value,
+        status=status,
+        started_at=started,
+        finished_at=iso(),
+        stop_reason=reason,
+        error=error,
+        counts={"relevant_discovered": len(outcomes) + len(missed)}
+        | {item.value: counts.get(item.value, 0) for item in OutcomeStatus},
+        observed_periods=periods,
+        coverage_status="partial" if periods else "unknown",
+        known_gaps=gaps,
+        resources=outcomes,
+        pending_domains=sorted(
+            (
+                pending
+                for pending in archive.sources.pending_domains.values()
+                if pending.host not in archive.department.allowed_hosts
+            ),
+            key=lambda pending: pending.host,
+        ),
+        usage={
+            "pages": state.pages_used,
+            "files": state.files_used,
+            "agent_turns": state.steps_used,
+            # Null when no response reported usage. Unreported is not zero.
+            "input_tokens": state.tokens_in if reported else None,
+            "output_tokens": state.tokens_out if reported else None,
+            "agent_turns_without_token_usage": state.turns_without_usage,
+        },
+    )
+
+
+def _finalize(
+    context: JobContext, archive: DepartmentArchive, result: DepartmentResult, log: EventLog
+) -> JobReport:
+    """Metadata first, then the immutable run files, and the handoff marker strictly last."""
+    archive.write_metadata()
+    results_dir = context.run_dir / "department-results"
+    result_path = results_dir / f"{result.department_id}.json"
+    manifest_path = results_dir / f"{result.department_id}.manifest.jsonl"
+    done = previously_handed_off_or_empty(context.archive_root, result.department_id)
+    pending = [entry for entry in archive.entries if entry.original_path not in done]
+    atomic_write_text(
+        manifest_path, "".join(entry.model_dump_json() + "\n" for entry in pending)
+    )
+    atomic_write_json(result_path, result.model_dump(mode="json"))
+    context.index.add_result(result)
+
+    handoff = failure = None
+    if result.status in ELIGIBLE:
+        try:
+            path = write_handoff(
+                context.archive_root,
+                archive.relative,
+                result,
+                archive.entries,
+                [
+                    item.relative_to(context.archive_root).as_posix()
+                    for item in (result_path, manifest_path)
+                ],
+            )
+            handoff = path.relative_to(context.archive_root).as_posix()
+        except HandoffError as exc:
+            failure = str(exc)
+            log.write("handoff_refused", code="verification_failed")
+    log.write("job_finished", status=result.status.value, reason=result.stop_reason)
+    return JobReport(result, handoff, failure)
+
+
+def previously_handed_off_or_empty(root: Path, department_id: str) -> set[str]:
+    try:
+        return previously_handed_off(root, department_id)
+    except HandoffError:
+        return set()  # write_handoff reports the unreadable file as an error.

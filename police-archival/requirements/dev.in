@@ -1,0 +1,6 @@
+# Development and CI. Test tools are ranges because they could not be locked offline.
+-r gateway.in
+-r collector.in
+-r processor.in
+pytest>=8,<10
+ruff>=0.6,<1

@@ -1,0 +1,9 @@
+# Allowlist: nothing enters a build context unless named here.
+*
+!src/
+!requirements/*.txt
+!docker/
+!vendor/codex
+!vendor/claude
+**/__pycache__/
+**/*.pyc

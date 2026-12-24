@@ -1,0 +1,36 @@
+{
+  "seed": 1,
+  "schools": [
+    {
+      "institution_id": "nces:sch:0000001",
+      "name": "Example High (invented)",
+      "stratum": "public_high",
+      "reviewed_on": "2027-01-15",
+      "materials": [
+        {
+          "title": "2026-27 Program of Studies",
+          "urls": [
+            "https://www.example.org/files/program-of-studies-2026-27.pdf",
+            "https://drive.google.com/file/d/EXAMPLE/view"
+          ],
+          "classification": "program_of_studies",
+          "phrases": ["Students must earn 24 credits", "Prerequisite: Algebra I", "Marine Biology"]
+        }
+      ],
+      "judgments": {
+        "doc-0123456789": {"relevant": true, "note": ""},
+        "doc-9876543210": {"relevant": false, "note": "Supply list"}
+      },
+      "manual_interventions": 0
+    },
+    {
+      "institution_id": "nces:pss:A0000001",
+      "name": "Example Academy (invented)",
+      "stratum": "private",
+      "reviewed_on": null,
+      "materials": [],
+      "judgments": {},
+      "manual_interventions": 0
+    }
+  ]
+}

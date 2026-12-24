@@ -1,0 +1,159 @@
+# Police call archive
+
+Preserves calls-for-service, dispatch and released historical CAD records that US police
+departments and municipalities have already published, before the pages that hold them disappear.
+Original files are kept byte for byte, with provenance, checksums, version history and an honest
+account of what is missing. Project background is in
+[police-call-archive-overview.md](police-call-archive-overview.md).
+
+**Status: MVP, tested only against synthetic data.** The containers, ClamAV and the isolation checks have
+been run once on one Mac, with fake websites and a fake model. No real website, LLM provider, model CLI or
+real malware has been involved. Read [docs/deployment.md](docs/deployment.md) before going live.
+
+## Scope
+
+Collected: calls-for-service logs, dispatch logs, released historical CAD records, open-data
+datasets, and combined incident/call logs that contain calls for service.
+
+Not collected: arrest-only logs, case reports, scanner audio, live feeds, news, or anything behind a
+login. The tool does not discover departments, bypass access controls, run browser automation,
+normalize incidents, search for people, compress files or upload to the cloud. Agency redactions are
+preserved as published.
+
+A source that needs JavaScript or an unsupported format is recorded as unsupported, not worked
+around.
+
+## How it works
+
+```
+                 departments.yaml (operator-approved hosts)
+                        |                     |
+ websites <-- HTTPS -- gateway <-- fetch -- collector -- observation --> LLM broker --> provider
+                                             |     |               (holds one key or login)
+                                    scan via |     | jobs / results
+                                       clamd-+     +-- processor (no network, parses documents)
+                                             |
+                                          archive/  -->  handoff/*.json for a future uploader
+```
+
+Each department runs as an independent job with its own state, budgets, timeout and logs:
+
+1. **Revisit** (incremental only): recheck known files with ETag, Last-Modified and SHA-256.
+2. **Seed**: open the configured starting pages and registered collection pages.
+3. **Decide**: the model sees one bounded JSON observation and picks from eight fixed tools.
+4. **Act**: deterministic code validates and performs each choice, then returns to 3.
+
+The model refers to links by id (`L12`), never by URL, so it cannot invent a destination. It cannot
+approve a domain, name a file, or set a date that is not written on the page. The workflow is a small
+explicit state machine in [`agent/workflow.py`](src/police_archive/agent/workflow.py); LangGraph
+would have added a dependency without removing any code. More detail:
+[docs/architecture.md](docs/architecture.md).
+
+## Archive layout
+
+```
+archive/
+  US/<state>/<department-id>/
+    department.json  sources.json  coverage.json
+    <year | year-range | unknown-coverage>/
+      originals/     2023-01-05_calls-for-service-log_<document>_v001.pdf
+      extracted/     ..._v001.text.txt
+      manifest.jsonl one line per preserved version, with all metadata
+  runs/<run-id>/     summary.md  summary.json  department-results/  logs/
+  handoff/<department-id>/<collection-id>.json
+  archive-index.sqlite
+```
+
+Manifests are authoritative. The SQLite index is a convenience that is rebuilt from them. Coverage is
+reported as `partial` or `unknown`, never as complete: the tool can show what it found, not what an
+agency never published.
+
+## Configuration
+
+| File | Purpose |
+| --- | --- |
+| `config/collection.yaml` | LLM selection, workers, budgets, hard limits, storage |
+| `config/departments.yaml` | Departments, seed URLs and approved hosts. Copy the `.example` file |
+| `config/deployment-attestation.yaml` | Operator sign-off required for live mode |
+| `.env` | Image digests, archive location, LLM selection, live switch. No secrets |
+| `secrets/openai_api_key`, `secrets/anthropic_api_key` | For API backends; each goes only to its broker |
+
+- **Limits.** `limits` holds the per-department defaults, and a department can override them up to
+  `hard_limits`. Raise a hard limit deliberately; if you raise `max_download_bytes`, keep the clamd
+  limits in `docker/clamd.conf` above it.
+- **Model.** Choose a provider, a backend and a model with `--llm-*` flags, `ARCHIVE_LLM_*` variables
+  or the `llm` section. There is no default, because the choice decides who is billed. See below.
+- **Hosts** match exactly. `example.org` does not include `www.example.org`.
+- **Dataset exports** that a page offers only through scripts can be listed under `dataset_urls`.
+
+Check your files offline with `police-archive validate-config`.
+
+### Approving a new domain
+
+When an official page links to an unapproved host, it is recorded and never opened. To review:
+
+1. Run `list-pending-sources`, which shows the host, an example link and where it was found.
+2. Confirm yourself that the agency uses that host. The link text and the recorded reason come from
+   the website and the model, so treat them as claims.
+3. Add it under `third_party_hosts` with the official `linked_from` page, then restart the gateway.
+
+### Choosing a model backend
+
+| | OpenAI | Anthropic |
+| --- | --- | --- |
+| `--llm-backend api` | API key, API billing | API key, API billing |
+| `--llm-backend cli` | Codex CLI, ChatGPT plan | Claude Code CLI, Claude plan |
+
+Nothing falls back from one to another. A plan login can still lead to extra charges if your account
+allows paid credits. Setup, limits and troubleshooting are in
+[docs/llm-backends.md](docs/llm-backends.md).
+
+## Running
+
+After completing [docs/deployment.md](docs/deployment.md), start the broker you chose, then collect:
+
+```sh
+docker compose --profile anthropic-api up -d       # or openai-api, openai-cli, anthropic-cli
+LLM="--llm-provider anthropic --llm-backend api --llm-model <model-id>"
+docker compose run --rm collector preflight $LLM   # In zsh, write ${=LLM}
+docker compose run --rm collector collect --live --mode backfill --workers 4 $LLM
+docker compose run --rm collector collect --live --mode incremental --workers 4 $LLM
+docker compose run --rm collector status --run-id <run-id>
+docker compose run --rm collector list-pending-sources
+```
+
+Add `--department <id>` to limit a run. `collect` exits 1 if a department failed, 2 for a usage or
+configuration error, 3 if a safety check refused to start, and 4 if model access stopped the run, for
+example because a plan limit or quota ran out. Archived files are kept, and the next run continues.
+
+Backfill skips files that are already archived. Only incremental mode detects that an agency replaced
+a file at the same URL. Each changed version is kept in full, so a large dataset that is regenerated
+daily will grow the archive by its full size every run. HTML pages with changing boilerplate behave
+the same way. Watch `max_total_bytes`, and collect such sources less often.
+
+## Inspecting results safely
+
+- Start with `runs/<run-id>/summary.md`, then `coverage.json` and `manifest.jsonl`.
+- Prefer files in `extracted/`. A clean malware scan does not make an original safe: open originals
+  in an isolated viewer, not directly on your computer.
+- Original CSV files are unaltered and can contain spreadsheet formulas. View them as text.
+- Everything can contain personal information that the agency published. Restrict access accordingly.
+- Never open files from the quarantine volume. The `.json` beside each one says why it was refused.
+
+## Tests
+
+```sh
+pip install -r requirements/dev.in
+python -m pytest                                  # or: python -m unittest discover -s tests -t .
+```
+
+Tests use fabricated fixtures and block DNS and IP sockets for the whole process. They cover the
+software's decisions; they say nothing about real malware or about a host's isolation.
+
+## Documentation
+
+- [Architecture and decisions](docs/architecture.md)
+- [Security model and remaining risks](docs/security.md)
+- [Deployment and verification](docs/deployment.md)
+- [LLM backends](docs/llm-backends.md) and the shared [LLM configuration contract](docs/llm-contract.md)
+- [Persistence handoff format](docs/handoff-format.md)

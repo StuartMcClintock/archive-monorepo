@@ -1,0 +1,7 @@
+{
+  "forceLoginMethod": "claudeai",
+  "allowedProviders": ["anthropic"],
+  "disableAllHooks": true,
+  "disableClaudeAiConnectors": true,
+  "switchModelsOnFlag": false
+}

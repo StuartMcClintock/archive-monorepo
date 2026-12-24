@@ -1,0 +1,12 @@
+# Copy to config/deployment-attestation.yaml only after completing the checks in
+# docs/deployment.md on this deployment. Live mode requires every item to be true and
+# the date to be within the last 90 days.
+schema_version: 1
+verified_on: 2000-01-01
+verified_by: REPLACE-WITH-YOUR-NAME
+collector_has_no_direct_egress: false
+gateway_cannot_reach_private_networks: false
+processor_has_no_network: false
+no_ports_published: false
+malware_test_file_was_quarantined: false
+llm_cli_broker_is_isolated: null  # Set to true, after its checks, to use --llm-backend cli.

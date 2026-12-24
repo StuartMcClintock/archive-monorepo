@@ -1,0 +1,6 @@
+# Offline processor image. No HTTP client.
+beautifulsoup4==4.14.3
+openpyxl==3.1.5
+pydantic==2.13.4
+pypdf==7.4.2
+pyyaml==6.0.3

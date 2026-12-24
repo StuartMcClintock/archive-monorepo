@@ -1,0 +1,201 @@
+"""Parallel jobs, isolation between departments, locking and real server streaming."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import sqlite3
+import tempfile
+from pathlib import Path
+
+import httpx
+import uvicorn
+
+from police_archive.config import Mode
+from police_archive.fetch.client import FetchError, GatewayClient
+from police_archive.gateway.app import create_app
+from police_archive.gateway.core import GatewayCore
+from police_archive.network.throttle import HostThrottle
+from police_archive.orchestration.runner import RunLockedError, run_collection, run_lock
+from tests.support.fakes import (
+    ALPHAVILLE,
+    BETATOWN,
+    GAMMATON,
+    OfflineCase,
+    Reply,
+    html,
+    no_sleep,
+    pdf,
+)
+
+
+def department(number: int) -> dict[str, object]:
+    host = f"pd{number}.example.org"
+    return ALPHAVILLE | {
+        "id": f"dept-{number}",
+        "seed_urls": [f"https://{host}/logs"],
+        "approved_hosts": [host],
+        "third_party_hosts": [],
+    }
+
+
+class ParallelTests(OfflineCase):
+    departments = [department(number) for number in range(8)]
+
+    def setUp(self) -> None:
+        super().setUp()
+        for n in range(8):
+            links = "".join(
+                f"<a href='/{m}.pdf'>Call Log 2022-{m:02d}</a>" for m in range(1, 13)
+            )
+            self.upstream.replies[f"https://pd{n}.example.org/logs"] = html(links)
+            for m in range(1, 13):
+                # The same bytes across departments are deliberately stored for each of them.
+                self.upstream.replies[f"https://pd{n}.example.org/{m}.pdf"] = pdf(f"SYN {m}")
+
+    async def test_concurrent_jobs_finalize_consistently(self) -> None:
+        active = peak = 0
+        decide = self.model.decide
+
+        async def tracked(observation: str):  # type: ignore[no-untyped-def]
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.005)
+            active -= 1
+            return await decide(observation)
+
+        self.model.decide = tracked
+        summary = await run_collection(
+            self.configuration,
+            self.configuration.departments,
+            Mode.BACKFILL,
+            self.dependencies(),
+            workers=4,
+        )
+        self.assertEqual(peak, 4)
+        self.assertEqual(summary["totals"]["collected"], 96)
+        connection = sqlite3.connect(self.archive / "archive-index.sqlite")
+        self.addCleanup(connection.close)
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM versions").fetchone()[0], 96)
+        for n in range(8):
+            manifest = self.archive / f"US/TX/dept-{n}/2022/manifest.jsonl"
+            self.assertEqual(len(manifest.read_text().splitlines()), 12)
+            self.assertEqual(len(list(self.archive.glob(f"handoff/dept-{n}/*.json"))), 1)
+        self.assertEqual(list(self.archive.rglob(".tmp-*")), [])
+
+    async def test_worker_bounds(self) -> None:
+        for workers in (0, 99):
+            with self.assertRaises(ValueError):
+                await run_collection(
+                    self.configuration, [], Mode.BACKFILL, self.dependencies(), workers
+                )
+
+
+class IsolationTests(OfflineCase):
+    departments = [ALPHAVILLE, BETATOWN, GAMMATON]
+
+    async def test_one_broken_department_does_not_affect_others(self) -> None:
+        folder = self.archive / "US/OH/betatown-pd/2020"
+        folder.mkdir(parents=True)
+        (folder / "manifest.jsonl").write_text("not json\n")
+        self.upstream.replies["https://gammaton.example/pd/dispatch"] = Reply(status=500)
+        summary = await run_collection(
+            self.configuration, self.configuration.departments, Mode.BACKFILL, self.dependencies()
+        )
+        status = {name: item["status"] for name, item in summary["departments"].items()}
+        self.assertEqual(
+            status,
+            {
+                "alphaville-pd": "completed_with_gaps",
+                "betatown-pd": "failed",
+                "gammaton-pd": "failed",
+            },
+        )
+        self.assertIsNone(summary["departments"]["gammaton-pd"]["handoff"])
+
+    async def test_department_timeout_is_a_failure(self) -> None:
+        self.configuration = self.make_configuration(agent_timeout_seconds=0.05)
+
+        async def hang(observation: str) -> None:
+            await asyncio.sleep(5)
+
+        self.model.decide = hang
+        summary = await run_collection(
+            self.configuration,
+            self.configuration.departments[:1],
+            Mode.BACKFILL,
+            self.dependencies(),
+        )
+        self.assertEqual(summary["departments"]["alphaville-pd"]["stop_reason"], "timeout")
+        self.assertEqual(list(self.archive.glob("handoff/*/*")), [])
+
+    async def test_runs_are_exclusive_and_interruption_is_visible(self) -> None:
+        with run_lock(self.staging), self.assertRaises(RunLockedError):
+            await run_collection(self.configuration, [], Mode.BACKFILL, self.dependencies())
+
+        async def interrupt(observation: str) -> None:
+            raise asyncio.CancelledError
+
+        self.model.decide = interrupt
+        with self.assertRaises(asyncio.CancelledError):
+            await run_collection(
+                self.configuration,
+                self.configuration.departments[:1],
+                Mode.BACKFILL,
+                self.dependencies(),
+                run_id="interrupted-run",
+            )
+        summary = json.loads((self.archive / "runs/interrupted-run/summary.json").read_text())
+        self.assertEqual(summary["status"], "running")
+
+
+class RealServerTests(OfflineCase):
+    """The gateway on a real HTTP server, reached over a Unix socket instead of a network."""
+
+    async def test_streams_and_aborts_like_production(self) -> None:
+        url = "https://police.alphaville.example/files/call-log-2023-01-05.pdf"
+        body = b"%PDF-" + b"x" * 200_000
+        core = GatewayCore(self.configuration, self.upstream, HostThrottle(sleep=no_sleep))
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            path = str(Path(directory) / "gw.sock")
+            config = uvicorn.Config(
+                create_app(self.configuration, core),
+                uds=path,
+                log_level="critical",
+                lifespan="off",
+            )
+            server = uvicorn.Server(config)
+            server.capture_signals = contextlib.nullcontext  # type: ignore
+            task = asyncio.create_task(server.serve())
+            while not server.started:
+                await asyncio.sleep(0.01)
+            client = GatewayClient(
+                httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=path), base_url="http://gateway:8080"
+                )
+            )
+            limits = self.configuration.settings.limits
+
+            async def download() -> bytes:
+                async with client.stream("alphaville-pd", url, "document", limits) as (_, chunks):
+                    return b"".join([chunk async for chunk in chunks])
+
+            try:
+                self.upstream.replies[url] = Reply(body)
+                self.assertEqual(await download(), body)
+                # No declared length, so only the aborted transfer itself reveals the truncation.
+                self.upstream.replies[url] = Reply(
+                    body, headers={"content-length": ""}, fail_after=100_000
+                )
+                with self.assertRaises(FetchError) as caught:
+                    await download()
+                self.assertEqual(caught.exception.code, "interrupted")
+                self.assertEqual(
+                    await client.policy_fingerprint(), self.configuration.policy_fingerprint()
+                )
+            finally:
+                await client.aclose()
+                server.should_exit = True
+                await task

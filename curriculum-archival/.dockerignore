@@ -1,0 +1,10 @@
+# Images contain code only: never data, credentials or history.
+*
+!archiver/
+!registry/
+!services/
+!deploy/
+!config/default.toml
+!requirements/
+!tests/
+**/__pycache__/

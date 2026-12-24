@@ -1,0 +1,101 @@
+# Default settings. To change any of them, copy the lines you need into config/local.toml.
+# Paths are inside the agent container; compose.yaml maps them to ./data.
+
+[paths]
+registry = "/data/registry.sqlite"
+archive = "/data/archive"
+quarantine = "/data/quarantine"
+state = "/data/state"
+reports = "/data/reports/collection"
+
+[workers]
+concurrency = 2                  # schools collected at the same time
+
+# Budgets for one school. Reaching any of them ends the run with status "budget_exhausted".
+[limits]
+seconds = 2700
+tokens = 2_000_000               # input + output, over all model calls
+tool_calls = 150
+pages = 150
+download_bytes = 1_000_000_000
+total_retries = 40
+retries_per_request = 2
+# cost_usd = 5.0                 # estimated; only for the api backend, and only for models with prices below
+context_chars = 240_000          # older tool results are shortened beyond this
+max_output_tokens = 16_000       # one answer, including reasoning; the CLIs have no such setting
+survey_pages = 20                # most pages one survey_site call may open
+
+[files]
+max_file_bytes = 104_857_600     # keep at or below the ClamAV and converter limits
+max_page_bytes = 10_485_760
+max_unpacked_bytes = 1_073_741_824
+max_zip_entries = 20_000
+max_compression_ratio = 200
+
+[network]
+# Every request goes through this proxy, which refuses private addresses. There is no direct mode.
+proxy_url = "http://egress-proxy:3128"
+user_agent = "Mozilla/5.0 (compatible; curriculum-archiver/0.1)"
+robots_agent = "curriculum-archiver"
+respect_robots = true
+robots_exempt_hosts = []         # see "Decisions for you" in docs/ARCHITECTURE.md
+timeout_seconds = 45
+seconds_between_requests = 1.0   # per host, shared by all workers
+
+# Documents may be archived from a school's official sites, or from these hosts when an official page links to them.
+hosting_platforms = [
+  "docs.google.com", "drive.google.com", "drive.usercontent.google.com", "googleusercontent.com", "sites.google.com",
+  "dropbox.com", "dropboxusercontent.com", "sharepoint.com", "onedrive.live.com", "1drv.ms",
+  "resources.finalsite.net", "core-docs.s3.amazonaws.com", "core-docs.s3.us-east-1.amazonaws.com", "5il.co", "aptg.co",
+  "files.edl.io", "sharpschool.com", "catapultcms.com", "schoolinsites.com",
+  "go.boarddocs.com", "simbli.eboardsolutions.com", "issuu.com", "canva.com",
+]
+# On these hosts one domain serves many owners, so a site is identified by its path as well.
+shared_hosts = ["sites.google.com", "docs.google.com", "drive.google.com", "facebook.com"]
+
+[services]
+browser_url = "http://browser:8080"
+converter_url = "http://converter:8080"
+openai_cli_url = "http://inference-openai:8080"        # used only with the cli backend
+anthropic_cli_url = "http://inference-anthropic:8080"
+browser_timeout_seconds = 120
+converter_timeout_seconds = 1500
+clamd_host = "clamd"
+clamd_port = 3310
+scan_timeout_seconds = 180
+scan_required = true             # false archives files without a virus scan and says so in their metadata
+
+[search]
+provider = "brave"               # "brave" or "none"
+results = 10
+
+# The model. Provider, backend and model have no default, because a default could cost money that nobody meant to spend.
+# Set them here in config/local.toml, as ARCHIVE_LLM_* variables, or as --llm-* options. See docs/llm-backends.md.
+[llm]
+# provider = "anthropic"         # "openai" or "anthropic"
+# backend = "api"                # "api" (billed to an API key) or "cli" (the provider's CLI with a subscription)
+# model = "claude-sonnet-5-6"
+# effort = "medium"              # low, medium, high, xhigh or max; without it, the model and backend use their own default
+timeout_seconds = 180
+max_retries = 2
+max_concurrency = 1              # model requests at the same time, over all schools
+
+# What is known about models: which efforts each backend accepts, and API prices in dollars per million tokens.
+# Checked against the providers' documentation in December 2026. A model that is not listed works, but without cost estimates.
+[models."claude-sonnet-5-6"]
+provider = "anthropic"
+api_efforts = ["low", "medium", "high", "xhigh", "max"]
+cli_efforts = ["low", "medium", "high", "xhigh", "max"]
+input_usd = 2.0
+cached_input_usd = 0.10
+cache_write_usd = 2.50
+output_usd = 10.0
+
+[models."gpt-6.1-terra"]
+provider = "openai"
+api_efforts = ["low", "medium", "high", "xhigh", "max"]
+cli_efforts = ["low", "medium", "high", "xhigh", "max"]
+input_usd = 1.0
+cached_input_usd = 0.05
+cache_write_usd = 1.25
+output_usd = 5.0

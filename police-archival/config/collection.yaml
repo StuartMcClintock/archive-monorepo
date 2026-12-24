@@ -1,0 +1,75 @@
+# Operator-controlled settings. Mounted read-only into the containers that need it.
+schema_version: 1
+
+# Model access. Flags override ARCHIVE_LLM_* variables, which override this section. Nothing is
+# assumed for provider, backend or model, because the choice decides who is billed. Never put a
+# key or token here. See docs/llm-backends.md.
+llm:
+  # provider: openai           # openai | anthropic
+  # backend: cli               # api (API billing) | cli (subscription login)
+  # model: "<model-id>"
+  # effort: medium             # low | medium | high | xhigh | max. Omit for the default.
+  timeout_seconds: 180
+  max_retries: 2
+  max_concurrency: 1           # Simultaneous model requests in the whole run.
+
+  # Enforced by the broker; not part of the shared contract.
+  max_output_tokens: 16000     # API backends only. Includes reasoning tokens.
+  broker_token_ceiling: 5000000
+  allowed_models: null         # A list restricts what --llm-model may select.
+
+run:
+  workers: 2                   # Departments collected at the same time.
+  max_workers: 8               # Ceiling for --workers.
+  user_agent: "police-archive/0.1"
+
+# Per-department defaults. A department may override any of these within hard_limits.
+limits:
+  max_pages: 40
+  max_files: 100
+  max_revisits: 200
+  max_agent_steps: 60
+  max_page_bytes: 3000000
+  max_download_bytes: 50000000
+  max_department_bytes: 1000000000   # New bytes per department per run.
+  token_budget: 300000
+  agent_timeout_seconds: 1800
+  request_timeout_seconds: 60
+  download_timeout_seconds: 300
+  max_retries: 2
+  max_redirects: 5
+  max_retry_after_seconds: 120
+  min_request_interval_seconds: 2.0  # Per host, across all workers.
+
+# Administrator ceilings. Overrides beyond these are a configuration error.
+# min_request_interval_seconds is a floor: departments may be slower, never faster.
+hard_limits:
+  max_pages: 500
+  max_files: 5000
+  max_revisits: 10000
+  max_agent_steps: 1000
+  max_page_bytes: 10000000
+  max_download_bytes: 250000000
+  max_department_bytes: 20000000000
+  token_budget: 3000000
+  agent_timeout_seconds: 21600
+  request_timeout_seconds: 120
+  download_timeout_seconds: 1800
+  max_retries: 5
+  max_redirects: 10
+  max_retry_after_seconds: 600
+  min_request_interval_seconds: 1.0
+
+# Container paths. The Compose file mounts dedicated project locations here.
+storage:
+  archive_dir: /data/archive
+  quarantine_dir: /data/quarantine
+  staging_dir: /data/staging
+  max_total_bytes: 20000000000
+
+services:
+  gateway_url: http://gateway:8080
+  llm_broker_url: "http://llm-{provider}-{backend}:8081"
+  clamd_socket: /run/clamd/clamd.sock
+  max_definition_age_hours: 72
+  processor_timeout_seconds: 300

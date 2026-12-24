@@ -1,0 +1,265 @@
+# Hardened local deployment. Read docs/deployment.md first: this file describes the intended
+# isolation, and only the checks there show whether your host actually provides it.
+name: police-archive
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]  # Docker's default seccomp profile also applies.
+  ipc: private
+  init: true
+  restart: "no"
+  pids_limit: 128
+  cpus: 1.0
+  mem_limit: 1g
+  memswap_limit: 1g
+  ulimits:
+    core: 0
+    nofile: 1024
+  tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+# One broker per provider and backend. Start exactly the one you select, by its profile name:
+#   docker compose --profile anthropic-api up -d
+# Each holds one key or one login, so no request can fall back to another way of paying.
+x-llm-api: &llm-api
+  <<: *hardening
+  build:
+    context: .
+    dockerfile: docker/gateway.Dockerfile
+    args:
+      PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+  image: police-archive-gateway:local
+  user: "10005:10005"
+  environment:
+    POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+  networks: [llm_internal, llm_egress]
+  volumes:
+    - ./config/collection.yaml:/config/collection.yaml:ro
+
+# The CLI brokers have no route out except the egress proxy for their own provider.
+x-llm-cli: &llm-cli
+  <<: *hardening
+  user: "10006:10006"
+  mem_limit: 2g
+  memswap_limit: 2g
+  tmpfs: ["/tmp:size=512m,mode=1777,noexec,nosuid,nodev"]
+
+x-llm-egress: &llm-egress
+  <<: *hardening
+  build:
+    context: .
+    dockerfile: docker/gateway.Dockerfile
+    args:
+      PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+  image: police-archive-gateway:local
+  user: "10007:10007"
+  mem_limit: 256m
+  memswap_limit: 256m
+
+services:
+  # The only component that can reach source websites.
+  gateway:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: docker/gateway.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+    image: police-archive-gateway:local
+    user: "10004:10004"
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+    networks: [collect_internal, gateway_egress]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+      - ./config/departments.yaml:/config/departments.yaml:ro
+
+  llm-openai-api:
+    <<: *llm-api
+    profiles: [openai-api]
+    command: ["police_archive.llm.broker", "--llm-provider", "openai", "--llm-backend", "api"]
+    secrets: [openai_api_key]
+
+  llm-anthropic-api:
+    <<: *llm-api
+    profiles: [anthropic-api]
+    command: ["police_archive.llm.broker", "--llm-provider", "anthropic", "--llm-backend", "api"]
+    secrets: [anthropic_api_key]
+
+  llm-openai-cli:
+    <<: *llm-cli
+    profiles: [openai-cli]
+    build:
+      context: .
+      dockerfile: docker/llm-cli.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+        CLI_NAME: codex
+        CLI_SHA256: ${CODEX_CLI_SHA256:-}
+    image: police-archive-llm-codex:local
+    command: ["police_archive.llm.broker", "--llm-provider", "openai", "--llm-backend", "cli"]
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+      HTTPS_PROXY: http://llm-openai-egress:8082
+      CODEX_HOME: /auth
+    networks: [llm_internal, openai_cli_internal]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+      - openai_cli_login:/auth
+    depends_on: [llm-openai-egress]
+
+  llm-openai-egress:
+    <<: *llm-egress
+    profiles: [openai-cli]
+    command: ["police_archive.network.egress_proxy", "--llm-provider", "openai"]
+    networks: [openai_cli_internal, llm_egress]
+
+  llm-anthropic-cli:
+    <<: *llm-cli
+    profiles: [anthropic-cli]
+    build:
+      context: .
+      dockerfile: docker/llm-cli.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+        CLI_NAME: claude
+        CLI_SHA256: ${CLAUDE_CLI_SHA256:-}
+    image: police-archive-llm-claude:local
+    command: ["police_archive.llm.broker", "--llm-provider", "anthropic", "--llm-backend", "cli"]
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+      HTTPS_PROXY: http://llm-anthropic-egress:8082
+      CLAUDE_CONFIG_DIR: /auth
+    networks: [llm_internal, anthropic_cli_internal]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+      - anthropic_cli_login:/auth
+    depends_on: [llm-anthropic-egress]
+
+  llm-anthropic-egress:
+    <<: *llm-egress
+    profiles: [anthropic-cli]
+    command: ["police_archive.network.egress_proxy", "--llm-provider", "anthropic"]
+    networks: [anthropic_cli_internal, llm_egress]
+
+  # Started on demand: docker compose run --rm collector ...
+  collector:
+    <<: *hardening
+    profiles: [collect]
+    build:
+      context: .
+      dockerfile: docker/collector.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+    image: police-archive-collector:local
+    user: "10001:10001"
+    cpus: 2.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+      ARCHIVE_LLM_PROVIDER: ${ARCHIVE_LLM_PROVIDER:-}
+      ARCHIVE_LLM_BACKEND: ${ARCHIVE_LLM_BACKEND:-}
+      ARCHIVE_LLM_MODEL: ${ARCHIVE_LLM_MODEL:-}
+      ARCHIVE_LLM_EFFORT: ${ARCHIVE_LLM_EFFORT:-}
+      ARCHIVE_LLM_TIMEOUT_SECONDS: ${ARCHIVE_LLM_TIMEOUT_SECONDS:-}
+      ARCHIVE_LLM_MAX_RETRIES: ${ARCHIVE_LLM_MAX_RETRIES:-}
+      ARCHIVE_LLM_MAX_CONCURRENCY: ${ARCHIVE_LLM_MAX_CONCURRENCY:-}
+    networks: [collect_internal, llm_internal]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+      - ./config/departments.yaml:/config/departments.yaml:ro
+      - ./config/deployment-attestation.yaml:/config/deployment-attestation.yaml:ro
+      - ${ARCHIVE_DIR:-./data/archive}:/data/archive
+      - quarantine:/data/quarantine
+      - staging_jobs:/data/staging/jobs
+      - staging_results:/data/staging/results:ro
+      - clamd_socket:/run/clamd
+    depends_on: [gateway, clamd, processor]  # Start the LLM broker by profile first.
+
+  # Parses untrusted documents. No network, no credentials, no archive access.
+  processor:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: docker/processor.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+    image: police-archive-processor:local
+    user: "10002:10002"
+    mem_limit: 2g
+    memswap_limit: 2g
+    network_mode: none
+    volumes:
+      - quarantine:/data/quarantine:ro
+      - staging_jobs:/data/staging/jobs:ro
+      - staging_results:/data/staging/results
+
+  # Malware scanner. No network; definitions are read-only.
+  clamd:
+    <<: *hardening
+    image: ${CLAMAV_IMAGE:?set CLAMAV_IMAGE to a digest-pinned image}
+    entrypoint: ["clamd", "--foreground", "--config-file=/etc/police-archive/clamd.conf"]
+    user: clamav
+    healthcheck:  # The image's own check looks for a different configuration file.
+      test: ["CMD", "clamdscan", "--config-file=/etc/police-archive/clamd.conf", "--ping=1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 3m
+      start_interval: 5s
+    mem_limit: 4g
+    memswap_limit: 4g
+    tmpfs: ["/tmp:size=1g,mode=1777,noexec,nosuid,nodev"]
+    network_mode: none
+    volumes:
+      - ./docker/clamd.conf:/etc/police-archive/clamd.conf:ro
+      - clamav_definitions:/var/lib/clamav:ro
+      - clamd_socket:/run/clamd
+
+  # Run by hand or from host cron: docker compose run --rm clamav-update
+  clamav-update:
+    <<: *hardening
+    profiles: [maintenance]
+    image: ${CLAMAV_IMAGE:?set CLAMAV_IMAGE to a digest-pinned image}
+    entrypoint: ["freshclam", "--foreground", "--config-file=/etc/police-archive/freshclam.conf"]
+    user: clamav
+    mem_limit: 4g
+    memswap_limit: 4g
+    tmpfs: ["/tmp:size=1g,mode=1777,noexec,nosuid,nodev"]
+    networks: [update_egress]
+    volumes:
+      - ./docker/freshclam.conf:/etc/police-archive/freshclam.conf:ro
+      - clamav_definitions:/var/lib/clamav
+
+# Fixed bridge names, so that docker/egress-firewall.sh can match them.
+networks:
+  # No default route out of the internal networks.
+  collect_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-collect}}
+  llm_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-llm}}
+  openai_cli_internal:
+    {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-openai}}
+  anthropic_cli_internal:
+    {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-claude}}
+  gateway_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-gateway}}
+  llm_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-llm}}
+  update_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-update}}
+
+volumes:
+  quarantine: {}
+  staging_jobs: {}
+  staging_results: {}
+  clamav_definitions: {}
+  # Dedicated CLI logins. Never replace these with your own ~/.codex or ~/.claude.
+  openai_cli_login: {}
+  anthropic_cli_login: {}
+  clamd_socket:
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,mode=1777"}
+
+secrets:
+  openai_api_key:
+    file: ./secrets/openai_api_key
+  anthropic_api_key:
+    file: ./secrets/anthropic_api_key

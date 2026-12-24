@@ -1,0 +1,274 @@
+"""Typed configuration. Files are operator-controlled; nothing here is agent-writable."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import date
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, Any, Literal, Self
+
+import yaml
+from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_validator
+
+from police_archive.llm.contract import LlmFileSettings
+from police_archive.models import Strict
+from police_archive.network.url_policy import PolicyError, host_of, normalize_host, normalize_url
+
+US_STATES = frozenset(
+    "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ "
+    "NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC PR GU VI AS MP".split()
+)
+
+
+class ConfigError(Exception):
+    """Configuration is missing, malformed or violates a hard limit."""
+
+
+def _host(value: str) -> str:
+    try:
+        return normalize_host(value)
+    except PolicyError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _url(value: str) -> str:
+    try:
+        return normalize_url(value)
+    except PolicyError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+Host = Annotated[str, AfterValidator(_host)]
+HttpsUrl = Annotated[str, AfterValidator(_url)]
+
+
+class Mode(StrEnum):
+    BACKFILL = "backfill"
+    INCREMENTAL = "incremental"
+
+
+class Limits(Strict):
+    """Per-department budgets. Conservative defaults; every field has a hard ceiling."""
+
+    max_pages: int = Field(40, ge=1)
+    max_files: int = Field(100, ge=1)
+    max_revisits: int = Field(200, ge=0)
+    max_agent_steps: int = Field(60, ge=1)
+    max_page_bytes: int = Field(3_000_000, ge=1_000)
+    max_download_bytes: int = Field(50_000_000, ge=1_000)
+    max_department_bytes: int = Field(1_000_000_000, ge=1_000)
+    token_budget: int = Field(300_000, ge=1_000)
+    agent_timeout_seconds: float = Field(1800, gt=0)
+    request_timeout_seconds: float = Field(60, gt=0)
+    download_timeout_seconds: float = Field(300, gt=0)
+    max_retries: int = Field(2, ge=0)
+    max_redirects: int = Field(5, ge=0)
+    max_retry_after_seconds: float = Field(120, ge=0)
+    min_request_interval_seconds: float = Field(2.0, ge=0)
+
+
+# For this field a larger value is the more conservative one.
+_FLOOR_FIELDS = frozenset({"min_request_interval_seconds"})
+
+
+class LimitOverrides(Strict):
+    max_pages: int | None = Field(None, ge=1)
+    max_files: int | None = Field(None, ge=1)
+    max_revisits: int | None = Field(None, ge=0)
+    max_agent_steps: int | None = Field(None, ge=1)
+    max_page_bytes: int | None = Field(None, ge=1_000)
+    max_download_bytes: int | None = Field(None, ge=1_000)
+    max_department_bytes: int | None = Field(None, ge=1_000)
+    token_budget: int | None = Field(None, ge=1_000)
+    agent_timeout_seconds: float | None = Field(None, gt=0)
+    request_timeout_seconds: float | None = Field(None, gt=0)
+    download_timeout_seconds: float | None = Field(None, gt=0)
+    max_retries: int | None = Field(None, ge=0)
+    max_redirects: int | None = Field(None, ge=0)
+    max_retry_after_seconds: float | None = Field(None, ge=0)
+    min_request_interval_seconds: float | None = Field(None, ge=0)
+
+
+def _check_within(limits: Limits, hard: Limits, context: str) -> None:
+    for name in Limits.model_fields:
+        value, bound = getattr(limits, name), getattr(hard, name)
+        exceeded = value < bound if name in _FLOOR_FIELDS else value > bound
+        if exceeded:
+            raise ConfigError(f"{context}: {name}={value} violates the hard limit {bound}")
+
+
+class ThirdPartyHost(Strict):
+    """A non-agency host an operator approved after seeing it linked from an official page."""
+
+    host: Host
+    linked_from: HttpsUrl
+
+
+class Department(Strict):
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
+    name: str = Field(min_length=1, max_length=200)
+    city: str = Field(min_length=1, max_length=100)
+    state: str
+    agency_type: str | None = Field(None, max_length=60)
+    time_zone: str | None = Field(None, max_length=60)
+    seed_urls: list[HttpsUrl] = Field(min_length=1)
+    dataset_urls: list[HttpsUrl] = Field(default_factory=list)
+    approved_hosts: list[Host] = Field(min_length=1)
+    third_party_hosts: list[ThirdPartyHost] = Field(default_factory=list)
+    collect_from: date | None = None
+    collect_to: date | None = None
+    limits: LimitOverrides = Field(default_factory=LimitOverrides)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.state not in US_STATES:
+            raise ValueError(f"unknown US state or territory code: {self.state}")
+        official = set(self.approved_hosts)
+        for url in self.seed_urls:
+            if host_of(url) not in official:
+                raise ValueError(f"seed URL host is not in approved_hosts: {host_of(url)}")
+        for entry in self.third_party_hosts:
+            if host_of(entry.linked_from) not in official:
+                raise ValueError(f"linked_from must be on an approved official host: {entry.host}")
+        for url in self.dataset_urls:
+            if host_of(url) not in self.allowed_hosts:
+                raise ValueError(f"dataset URL host is not approved: {host_of(url)}")
+        if self.collect_from and self.collect_to and self.collect_from > self.collect_to:
+            raise ValueError("collect_from is after collect_to")
+        return self
+
+    @property
+    def allowed_hosts(self) -> frozenset[str]:
+        return frozenset(self.approved_hosts) | {entry.host for entry in self.third_party_hosts}
+
+
+class DepartmentsFile(Strict):
+    schema_version: Literal[1]
+    departments: list[Department] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique(self) -> Self:
+        ids = [department.id for department in self.departments]
+        if len(ids) != len(set(ids)):
+            raise ValueError("department ids must be unique")
+        return self
+
+
+class RunSettings(Strict):
+    workers: int = Field(2, ge=1)
+    max_workers: int = Field(8, ge=1, le=64)
+    user_agent: str = Field("police-archive/0.1", pattern=r"^[\x20-\x7e]{3,200}$")
+
+    @model_validator(mode="after")
+    def _bounded(self) -> Self:
+        if self.workers > self.max_workers:
+            raise ValueError("workers exceeds max_workers")
+        return self
+
+
+class StorageSettings(Strict):
+    archive_dir: Path = Path("data/archive")
+    quarantine_dir: Path = Path("data/quarantine")
+    staging_dir: Path = Path("data/staging")
+    max_total_bytes: int = Field(20_000_000_000, ge=1_000)
+
+    @model_validator(mode="after")
+    def _separate(self) -> Self:
+        roots = [self.archive_dir, self.quarantine_dir, self.staging_dir]
+        resolved = [root.absolute() for root in roots]
+        for index, first in enumerate(resolved):
+            for second in resolved[index + 1 :]:
+                if first.is_relative_to(second) or second.is_relative_to(first):
+                    raise ValueError("archive, quarantine and staging must not overlap")
+        return self
+
+
+class ServiceSettings(Strict):
+    """Internal service locations. These are private Docker network names, not web URLs."""
+
+    gateway_url: str = Field("http://gateway:8080", pattern=r"^http://[a-z0-9.-]+:\d+$")
+    # One broker per provider and backend. The placeholders are filled from the LLM selection.
+    llm_broker_url: str = Field(
+        "http://llm-{provider}-{backend}:8081", pattern=r"^http://[a-z0-9.{}-]+:\d+$"
+    )
+    clamd_socket: Path = Path("/run/clamd/clamd.sock")
+    max_definition_age_hours: float = Field(72, gt=0)
+    processor_timeout_seconds: float = Field(300, gt=0)
+
+
+class Settings(Strict):
+    schema_version: Literal[1]
+    llm: LlmFileSettings = Field(default_factory=LlmFileSettings)
+    run: RunSettings = Field(default_factory=RunSettings)
+    limits: Limits = Field(default_factory=Limits)
+    hard_limits: Limits
+    storage: StorageSettings = Field(default_factory=StorageSettings)
+    services: ServiceSettings = Field(default_factory=ServiceSettings)
+
+
+class Configuration(BaseModel):
+    """Both files, cross-validated."""
+
+    settings: Settings
+    departments: list[Department]
+
+    def limits_for(self, department: Department) -> Limits:
+        overrides = department.limits.model_dump(exclude_none=True)
+        merged = Limits(**(self.settings.limits.model_dump() | overrides))
+        _check_within(merged, self.settings.hard_limits, f"department {department.id}")
+        return merged
+
+    def department(self, department_id: str) -> Department | None:
+        return next((d for d in self.departments if d.id == department_id), None)
+
+    def policy_fingerprint(self) -> str:
+        """Hash of everything the gateway enforces, to detect gateway/collector drift."""
+        policy = {
+            d.id: {
+                "hosts": sorted(d.allowed_hosts),
+                "limits": self.limits_for(d).model_dump(mode="json"),
+            }
+            for d in self.departments
+        }
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _load_yaml(path: Path) -> Any:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read configuration {path}: {exc.strerror}") from exc
+    try:
+        return yaml.safe_load(text)  # JSON files are valid input too: YAML is a superset.
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+
+
+def _parse[T: BaseModel](model: type[T], path: Path) -> T:
+    try:
+        return model.model_validate(_load_yaml(path))
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or '(root)'}: {error['msg']}"
+            for error in exc.errors(include_url=False, include_input=False)
+        )
+        raise ConfigError(f"{path}: {problems}") from exc
+
+
+def load_settings(path: Path) -> Settings:
+    settings = _parse(Settings, path)
+    _check_within(settings.limits, settings.hard_limits, "limits")
+    return settings
+
+
+def load_configuration(settings_path: Path, departments_path: Path) -> Configuration:
+    configuration = Configuration(
+        settings=load_settings(settings_path),
+        departments=_parse(DepartmentsFile, departments_path).departments,
+    )
+    for department in configuration.departments:
+        configuration.limits_for(department)
+    return configuration

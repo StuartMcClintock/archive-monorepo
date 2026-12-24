@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+import zipfile
+from datetime import date
+from pathlib import Path
+
+from police_archive.documents.dates import extract_spans, verify_span
+from police_archive.documents.signature import FileFacts, SignatureRejected, identify
+from police_archive.models import ExtractionStatus, FileFormat
+from police_archive.processing.extract import extract, neutralize_cell
+from tests.support.documents import make_encrypted_pdf, make_pdf, make_xlsx
+
+
+class DateTests(unittest.TestCase):
+    def test_reads_common_label_formats(self) -> None:
+        cases = {
+            "Daily Log January 5, 2023": ("2023-01-05", "2023-01-05"),
+            "call-log-2023-01-05.pdf": ("2023-01-05", "2023-01-05"),
+            "Log_20230105_final": ("2023-01-05", "2023-01-05"),
+            "Calls 01/05/2023": ("2023-01-05", "2023-01-05"),
+            "calls 1-5-23.pdf": ("2023-01-05", "2023-01-05"),
+            "Sept. 2021 calls": ("2021-09-01", "2021-09-30"),
+            "calls_2020-02.csv": ("2020-02-01", "2020-02-29"),
+            "2019 Calls for Service": ("2019-01-01", "2019-12-31"),
+            "January 1-7, 2023": ("2023-01-01", "2023-01-07"),
+            "January 30 - February 5, 2023": ("2023-01-30", "2023-02-05"),
+        }
+        for text, (start, end) in cases.items():
+            with self.subTest(text):
+                spans = extract_spans(text)
+                self.assertEqual([(str(s.start), str(s.end)) for s in spans], [(start, end)])
+
+    def test_joined_ranges(self) -> None:
+        for text, end in (
+            ("Calls 2015-2019", date(2019, 12, 31)),
+            ("01/01/2015 to 03/31/2015", date(2015, 3, 31)),
+        ):
+            self.assertIsNotNone(verify_span(date(2015, 1, 1), end, [text]))
+
+    def test_does_not_invent_dates(self) -> None:
+        for text in ("Latest log", "FY2021 calls", "Document 1234567890", "02/30/2023", "Room 2"):
+            with self.subTest(text):
+                self.assertEqual(extract_spans(text), [])
+        self.assertIsNone(verify_span(date(2020, 1, 1), date(2020, 12, 31), ["2021 calls"]))
+
+
+class SignatureTests(unittest.TestCase):
+    def rejects(self, reason: str, head: bytes, name: str, content_type: str | None = None) -> None:
+        with self.subTest(name=name, reason=reason):
+            with self.assertRaises(SignatureRejected) as caught:
+                identify(FileFacts(head, (name,), content_type))
+            self.assertEqual(caught.exception.reason, reason)
+
+    def test_accepts_supported_types(self) -> None:
+        cases = [
+            (make_pdf("x"), "view.aspx", "application/pdf", FileFormat.PDF),
+            (make_pdf("x"), "a.pdf", "application/octet-stream", FileFormat.PDF),
+            (b"a,b\n1,2\n", "a.csv", "application/vnd.ms-excel", FileFormat.CSV),
+            (b'{"a": 1}', "export", "application/json", FileFormat.JSON),
+            (b"plain", "a.txt", "text/plain", FileFormat.TEXT),
+            (b"<!DOCTYPE html><html>", "log", "text/html", FileFormat.HTML),
+            (make_xlsx([[1]]), "a.xlsx", "application/octet-stream", FileFormat.XLSX),
+        ]
+        for head, name, content_type, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(identify(FileFacts(head, (name,), content_type)), expected)
+
+    def test_rejects_everything_else(self) -> None:
+        self.rejects("executable", b"MZ\x90", "calls.pdf", "application/pdf")
+        self.rejects("executable", b"\x7fELF", "calls", None)
+        self.rejects("script", b"#!/bin/sh\n", "calls.txt", "text/plain")
+        self.rejects("dangerous_extension", b"a,b", "calls.csv.exe")
+        self.rejects("dangerous_extension", b"PK\x03\x04", "calls.xlsm")
+        self.rejects("archive", b"PK\x03\x04", "calls.zip")
+        self.rejects("archive", b"PK\x03\x04", "calls", "application/octet-stream")
+        self.rejects("legacy_office_or_encrypted_container", b"\xd0\xcf\x11\xe0", "calls.xls")
+        self.rejects("type_mismatch", b"<html><body>Sign in", "calls.pdf", "text/html")
+        self.rejects("type_mismatch", make_pdf("x"), "calls.pdf", "text/html")
+        self.rejects("type_mismatch", b"not json", "calls.json", "application/json")
+        self.rejects("unknown_type", b"\x00\x01\x02\x03", "calls.bin")
+        self.rejects("unknown_type", b"text with no declared type", "calls")
+        self.rejects("empty_file", b"", "calls.pdf")
+
+    def test_every_claimed_name_counts(self) -> None:
+        with self.assertRaises(SignatureRejected):
+            identify(FileFacts(make_pdf("x"), ("a.pdf", "payload.js"), "application/pdf"))
+
+
+class ExtractionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.out = Path(directory.name) / "out"
+        self.out.mkdir()
+        self.source = Path(directory.name) / "input.bin"
+
+    def run_extract(self, kind: FileFormat, data: bytes):  # type: ignore[no-untyped-def]
+        self.source.write_bytes(data)
+        return extract(kind, self.source, self.out)
+
+    def test_pdf(self) -> None:
+        result = self.run_extract(FileFormat.PDF, make_pdf("SYN-1 ALARM"))
+        self.assertEqual(result.status, ExtractionStatus.EXTRACTED)
+        self.assertIn("SYN-1 ALARM", (self.out / "text.txt").read_text())
+        blank = self.run_extract(FileFormat.PDF, make_pdf(""))
+        self.assertEqual(blank.status, ExtractionStatus.UNSUPPORTED)
+        self.assertIn("ocr", blank.detail or "")
+
+    def test_encrypted_and_malformed_pdf(self) -> None:
+        result = self.run_extract(FileFormat.PDF, make_encrypted_pdf())
+        self.assertEqual(result.status, ExtractionStatus.REJECTED)
+        self.assertEqual(result.detail, "encrypted_pdf")
+        broken = self.run_extract(FileFormat.PDF, b"%PDF-1.4 garbage")
+        self.assertEqual(broken.status, ExtractionStatus.FAILED)
+
+    def test_html_keeps_table_rows_and_drops_scripts(self) -> None:
+        page = b"<html><script>evil()</script><table><tr><td>08:01</td><td>ALARM</td></tr></table>"
+        self.run_extract(FileFormat.HTML, page)
+        text = (self.out / "text.txt").read_text()
+        self.assertIn("08:01\tALARM", text)
+        self.assertNotIn("evil", text)
+
+    def test_xlsx_neutralizes_formula_like_text(self) -> None:
+        data = make_xlsx([["@SUM(A1)", "+1", -3, "plain"]])
+        result = self.run_extract(FileFormat.XLSX, data)
+        text = (self.out / result.outputs[0]).read_text().strip()
+        self.assertEqual(text, "'@SUM(A1),'+1,-3,plain")
+        self.assertEqual(neutralize_cell("  =cmd"), "'  =cmd")
+
+    def test_xlsx_structural_rejections(self) -> None:
+        cases = {
+            "macro_enabled": {"xl/vbaProject.bin": b"x"},
+            "embedded_objects": {"xl/embeddings/oleObject1.bin": b"x"},
+            "unsafe_zip_entry_name": {"../../escape.txt": b"x"},
+        }
+        for reason, entries in cases.items():
+            with self.subTest(reason):
+                result = self.run_extract(FileFormat.XLSX, make_xlsx([[1]], entries))
+                self.assertEqual(result.status, ExtractionStatus.REJECTED)
+                self.assertEqual(result.detail, reason)
+        broken = self.run_extract(FileFormat.XLSX, b"PK\x03\x04 broken")
+        self.assertEqual(broken.detail, "invalid_xlsx_container")
+
+    def test_xlsx_compression_bomb(self) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("xl/workbook.xml", b"0" * 30_000_000)
+        result = self.run_extract(FileFormat.XLSX, buffer.getvalue())
+        self.assertEqual(result.detail, "suspicious_compression")
+
+    def test_native_formats(self) -> None:
+        result = self.run_extract(FileFormat.CSV, "a,b\n1,é\n".encode("cp1252"))
+        self.assertEqual(result.detail, "rows:2;columns:2;encoding:cp1252")
+        self.assertEqual(result.outputs, [])
+        self.assertEqual(
+            self.run_extract(FileFormat.JSON, b"[1, 2]").status, ExtractionStatus.NATIVE
+        )
+        self.assertEqual(self.run_extract(FileFormat.JSON, b"[1,").status, ExtractionStatus.FAILED)
+        nested = self.run_extract(FileFormat.JSON, b"[" * 200_000)
+        self.assertIn(nested.status, (ExtractionStatus.REJECTED, ExtractionStatus.FAILED))
+
+
+if __name__ == "__main__":
+    unittest.main()

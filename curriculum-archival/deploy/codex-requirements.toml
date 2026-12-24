@@ -1,0 +1,19 @@
+# Rules for Codex that its user cannot change. services/inference/clis.py asks for the same things on each call.
+allowed_login_methods = ["chatgpt"]
+cli_auth_credentials_store = "file"
+allowed_sandbox_modes = ["read-only"]
+allowed_web_search_modes = []          # leaves only "disabled"
+
+[features]
+shell_tool = false
+unified_exec = false
+apps = false
+multi_agent = false
+hooks = false
+memories = false
+goals = false
+view_image = false
+remote_plugin = false
+plugins = false
+
+[mcp_servers]                          # an empty list allows none

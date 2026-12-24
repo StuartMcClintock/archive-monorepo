@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "police-archive"
+version = "0.1.0"
+description = "Preserves publicly published US police calls-for-service records."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.13,<5",
+    "httpcore[asyncio]>=1.0.5,<2",
+    "httpx>=0.28,<0.29",
+    "openpyxl>=3.1,<4",
+    "pydantic>=2.9,<3",
+    "pypdf>=7,<8",
+    "pyyaml>=6,<7",
+    "starlette>=1,<2",
+    "uvicorn>=0.40,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "ruff>=0.6,<1"]
+
+[project.scripts]
+police-archive = "police_archive.cli:main"
+police-archive-gateway = "police_archive.gateway.app:main"
+police-archive-llm-broker = "police_archive.llm.broker:main"
+police-archive-llm-egress = "police_archive.network.egress_proxy:main"
+police-archive-processor = "police_archive.processing.service:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]

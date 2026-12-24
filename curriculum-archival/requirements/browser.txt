@@ -1,0 +1,2 @@
+# route_web_socket needs 1.48 or later. Rebuild often: each release brings a newer Chromium with security fixes.
+playwright>=1.50,<2

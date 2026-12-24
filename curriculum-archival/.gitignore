@@ -1,0 +1,22 @@
+# Generated data. data/curated/ is written by hand and is kept.
+/data/raw/
+/data/reports/
+/data/archive/
+/data/quarantine/
+/data/state/
+/data/*.sqlite
+/data/*.sqlite-*
+/data/*.sqlite.new*
+
+# Credentials and local settings
+/secrets/*
+!/secrets/README.md
+.env
+/config/local.toml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.coverage
+.DS_Store

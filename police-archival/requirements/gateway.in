@@ -1,0 +1,6 @@
+# Gateway and LLM broker images.
+httpcore[asyncio]==1.0.9
+pydantic==2.13.4
+pyyaml==6.0.3
+starlette==1.3.1
+uvicorn==0.51.0

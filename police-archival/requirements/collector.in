@@ -1,0 +1,5 @@
+# Collector image. No document parsers beyond static HTML.
+beautifulsoup4==4.14.3
+httpx==0.28.1
+pydantic==2.13.4
+pyyaml==6.0.3

@@ -1,0 +1,227 @@
+# Run only inside the isolated VM. See docs/DEPLOYMENT.md, and docs/SECURITY.md for what this file cannot enforce.
+#
+#              proxy net            egress net
+#   agent ─────────┬──── egress-proxy ───────── public internet, ports 80 and 443
+#     │ │ └─ render ─ browser ─┘          (clamav-update also uses the proxy)
+#     │ └─── convert ─ converter          no route out
+#     └───── scan ──── clamd              no route out
+#
+# Only for the cli model backend, started with --profile cli-openai or --profile cli-anthropic:
+#   agent ─ infer ─ inference-* ─ llm ─ llm-proxy ─ egress      reaches only the provider's own addresses
+
+name: curriculum-archiver
+
+x-locked-down: &locked-down
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: {driver: json-file, options: {max-size: "20m", max-file: "5"}}
+
+x-inference: &inference
+  init: true
+  networks: [infer, llm]
+  depends_on: {llm-proxy: {condition: service_healthy}}
+  tmpfs: ["/tmp:size=512m,mode=1777"]
+  mem_limit: 2g
+  cpus: 2
+  pids_limit: 200
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
+    interval: 15s
+    timeout: 5s
+    retries: 5
+
+services:
+  egress-proxy:
+    <<: *locked-down
+    build: {context: ., dockerfile: deploy/egress-proxy.Dockerfile}
+    networks: [proxy, egress]
+    tmpfs: ["/run:mode=1777", "/tmp", "/var/log/squid:mode=1777", "/var/spool/squid:mode=1777"]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 100
+    healthcheck: {test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3128"], interval: 15s, timeout: 5s, retries: 5}
+
+  browser:
+    <<: *locked-down
+    build: {context: ., dockerfile: deploy/browser.Dockerfile}
+    networks: [proxy, render]
+    # Docker's default profile stops Chromium from building its sandbox. This one permits that and little else.
+    security_opt: ["no-new-privileges:true", "seccomp:./deploy/seccomp-chromium.json"]
+    environment: {PROXY_URL: "http://egress-proxy:3128", HOME: /tmp, JOBS: "2", JOB_SECONDS: "100"}
+    init: true
+    shm_size: 1g
+    tmpfs: ["/tmp:size=1g,mode=1777"]
+    mem_limit: 4g
+    cpus: 2
+    pids_limit: 600
+    healthcheck: &http-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  converter:
+    <<: *locked-down
+    build:
+      context: .
+      dockerfile: deploy/converter.Dockerfile
+      args: {TIKA_VERSION: "${TIKA_VERSION:-3.2.3}", TIKA_SHA512: "${TIKA_SHA512:-}"}
+    networks: [convert]
+    environment: {HOME: /tmp, JOBS: "1", JOB_SECONDS: "600", MAX_FILE_BYTES: "104857600", OCR_LANGUAGES: "eng+spa"}
+    init: true
+    tmpfs: ["/tmp:size=3g,mode=1777"]   # held in memory, so it counts toward mem_limit
+    mem_limit: 8g
+    cpus: 3
+    pids_limit: 300
+    healthcheck: *http-health
+
+  clamav-update:
+    <<: *locked-down
+    image: "${CLAMAV_IMAGE:-clamav/clamav:stable_base}"
+    user: clamav
+    entrypoint: ["freshclam", "--daemon", "--foreground", "--stdout","--config-file=/etc/archiver/freshclam.conf"]
+    networks: [proxy]
+    depends_on: {egress-proxy: {condition: service_healthy}}
+    volumes:
+      - clamav-db:/var/lib/clamav
+      - ./deploy/freshclam.conf:/etc/archiver/freshclam.conf:ro
+    tmpfs: ["/tmp:mode=1777"]
+    mem_limit: 3g
+    pids_limit: 50
+    healthcheck: {test: ["CMD-SHELL", "ls /var/lib/clamav/main.c?d && ls /var/lib/clamav/daily.c?d"], interval: 20s, timeout: 5s, retries: 45}
+
+  clamd:
+    <<: *locked-down
+    image: "${CLAMAV_IMAGE:-clamav/clamav:stable_base}"
+    user: clamav
+    entrypoint: ["clamd", "--foreground", "--config-file=/etc/archiver/clamd.conf"]
+    networks: [scan]
+    depends_on: {clamav-update: {condition: service_healthy}}
+    volumes:
+      - clamav-db:/var/lib/clamav:ro
+      - ./deploy/clamd.conf:/etc/archiver/clamd.conf:ro
+    tmpfs: ["/tmp:size=1g,mode=1777"]
+    mem_limit: 4g
+    cpus: 2
+    pids_limit: 50
+    healthcheck: {test: ["CMD-SHELL", "echo PING | nc 127.0.0.1 3310 | grep -q PONG"], interval: 20s, timeout: 10s, retries: 15}
+
+  # Codex and Claude Code, for running a model on a subscription. They see only text that the agent sends them: no archive, no documents,
+  # no API keys. The browser cannot reach them. Sign in once, as docs/llm-backends.md describes; the sign-in stays in the volume.
+  llm-proxy:
+    <<: *locked-down
+    profiles: [cli-openai, cli-anthropic]
+    build: {context: ., dockerfile: deploy/egress-proxy.Dockerfile, args: {CONFIG: deploy/squid-llm.conf}}
+    networks: [llm, egress]
+    tmpfs: ["/run:mode=1777", "/tmp", "/var/log/squid:mode=1777", "/var/spool/squid:mode=1777"]
+    mem_limit: 256m
+    cpus: 1
+    pids_limit: 100
+    healthcheck: {test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3128"], interval: 15s, timeout: 5s, retries: 5}
+
+  inference-openai:
+    <<: [*locked-down, *inference]
+    profiles: [cli-openai]
+    build: {context: ., dockerfile: deploy/inference.Dockerfile, target: openai, args: {CODEX_VERSION: "${CODEX_VERSION:-}"}}
+    # One request at a time: OpenAI says not to share one sign-in file between jobs that run at once.
+    environment: {PROVIDER: openai, JOBS: "1", LOGIN_FOLDER: /login, CODEX_HOME: /login, HOME: /tmp, PROXY_URL: "http://llm-proxy:3128", HTTPS_PROXY: "http://llm-proxy:3128"}
+    volumes: ["login-openai:/login"]
+
+  inference-anthropic:
+    <<: [*locked-down, *inference]
+    profiles: [cli-anthropic]
+    build: {context: ., dockerfile: deploy/inference.Dockerfile, target: anthropic, args: {CLAUDE_CODE_VERSION: "${CLAUDE_CODE_VERSION:-}"}}
+    environment: {PROVIDER: anthropic, JOBS: "${ANTHROPIC_CLI_JOBS:-1}", LOGIN_FOLDER: /login, CLAUDE_CONFIG_DIR: /login, HOME: /tmp, PROXY_URL: "http://llm-proxy:3128", HTTPS_PROXY: "http://llm-proxy:3128"}
+    volumes: ["login-anthropic:/login"]
+
+  # Started by hand:  docker compose run --rm agent collect <school>
+  agent:
+    <<: *locked-down
+    profiles: [cli]
+    restart: "no"
+    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: agent}
+    user: "${ARCHIVER_UID:-1000}:${ARCHIVER_GID:-1000}"
+    networks: [proxy, render, convert, scan, infer]
+    depends_on:
+      egress-proxy: {condition: service_healthy}
+      browser: {condition: service_healthy}
+      converter: {condition: service_healthy}
+      clamd: {condition: service_healthy}
+    environment:
+      HOME: /tmp
+      HTTPS_PROXY: http://egress-proxy:3128          # for the model providers' libraries
+      ARCHIVER_CONFIG: "${ARCHIVER_CONFIG:-}"
+      ARCHIVE_LLM_PROVIDER: "${ARCHIVE_LLM_PROVIDER:-}"         # empty means not set
+      ARCHIVE_LLM_BACKEND: "${ARCHIVE_LLM_BACKEND:-}"
+      ARCHIVE_LLM_MODEL: "${ARCHIVE_LLM_MODEL:-}"
+      ARCHIVE_LLM_EFFORT: "${ARCHIVE_LLM_EFFORT:-}"
+      ARCHIVE_LLM_TIMEOUT_SECONDS: "${ARCHIVE_LLM_TIMEOUT_SECONDS:-}"
+      ARCHIVE_LLM_MAX_RETRIES: "${ARCHIVE_LLM_MAX_RETRIES:-}"
+      ARCHIVE_LLM_MAX_CONCURRENCY: "${ARCHIVE_LLM_MAX_CONCURRENCY:-}"
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key    # read only with the api backend, and only the chosen provider's
+      OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
+      BRAVE_API_KEY_FILE: /run/secrets/brave_api_key
+      LANGSMITH_TRACING: "false"                     # never send traces to a third party
+      LANGCHAIN_TRACING_V2: "false"
+    secrets: [anthropic_api_key, openai_api_key, brave_api_key]
+    volumes:   # a missing folder is an error here, rather than being created with the wrong owner
+      - {type: bind, source: ./data/registry.sqlite, target: /data/registry.sqlite, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./data/archive, target: /data/archive, bind: {create_host_path: false}}
+      - {type: bind, source: ./data/quarantine, target: /data/quarantine, bind: {create_host_path: false}}
+      - {type: bind, source: ./data/state, target: /data/state, bind: {create_host_path: false}}
+      - {type: bind, source: ./data/reports/collection, target: /data/reports/collection, bind: {create_host_path: false}}
+      - {type: bind, source: ./evaluation, target: /evaluation, bind: {create_host_path: false}}
+      - {type: bind, source: ./config, target: /app/config, read_only: true, bind: {create_host_path: false}}
+    tmpfs: ["/tmp:size=512m,mode=1777"]
+    stop_grace_period: 15m    # lets each school finish its current step and write its manifest
+    mem_limit: 3g
+    cpus: 2
+    pids_limit: 200
+
+  # Builds data/registry.sqlite from NCES files:  docker compose run --rm registry update
+  registry:
+    <<: *locked-down
+    profiles: [cli]
+    restart: "no"
+    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: agent}
+    entrypoint: ["python", "-m", "registry"]
+    user: "${ARCHIVER_UID:-1000}:${ARCHIVER_GID:-1000}"
+    networks: [proxy]
+    depends_on: {egress-proxy: {condition: service_healthy}}
+    environment: {HOME: /tmp, HTTPS_PROXY: "http://egress-proxy:3128", HTTP_PROXY: "http://egress-proxy:3128"}
+    volumes: [{type: bind, source: ./data, target: /app/data, bind: {create_host_path: false}}]
+    tmpfs: ["/tmp:size=1g,mode=1777"]
+    mem_limit: 4g
+
+  # Runs the tests with no network, credentials or data:  docker compose run --rm test
+  test:
+    <<: *locked-down
+    profiles: [cli]
+    restart: "no"
+    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: test}
+    network_mode: none
+    environment: {HOME: /tmp}
+    tmpfs: ["/tmp:size=1g,mode=1777"]
+    mem_limit: 3g
+    pids_limit: 200
+
+networks:
+  proxy: {internal: true}
+  render: {internal: true}
+  convert: {internal: true}
+  scan: {internal: true}
+  infer: {internal: true}
+  llm: {internal: true}
+  egress: {}
+
+volumes:
+  clamav-db: {}
+  login-openai: {}       # hold sign-ins; treat them like passwords, and leave them out of backups
+  login-anthropic: {}
+
+secrets:   # files must exist; leave the ones you do not use empty
+  anthropic_api_key: {file: ./secrets/anthropic_api_key}
+  openai_api_key: {file: ./secrets/openai_api_key}
+  brave_api_key: {file: ./secrets/brave_api_key}

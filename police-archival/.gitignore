@@ -1,0 +1,27 @@
+# Secrets and operator-specific configuration
+.env
+secrets/*
+!secrets/README.md
+config/departments.yaml
+config/deployment-attestation.yaml
+
+# Operator-supplied CLI binaries for the subscription backends
+/vendor/
+
+# Runtime data: archives, quarantine and staging never belong in Git
+/data/
+*.sqlite
+*.sqlite-journal
+
+# Python and tools
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.DS_Store

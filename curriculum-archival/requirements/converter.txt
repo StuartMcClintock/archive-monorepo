@@ -1,0 +1,4 @@
+# torch comes first, from the CPU-only index; see deploy/converter.Dockerfile.
+docling>=2.40,<3
+ocrmypdf>=16,<18
+pypdfium2>=4.30,<6

@@ -1,0 +1,34 @@
+# Synthetic example. Every host here uses a reserved example domain and will never resolve.
+# Copy to config/departments.yaml (git-ignored) and replace with reviewed official sources.
+schema_version: 1
+departments:
+  - id: alphaville-pd
+    name: Alphaville Police Department
+    city: Alphaville
+    state: TX
+    agency_type: municipal_police
+    time_zone: America/Chicago          # Only when known from an official source.
+    seed_urls:
+      - https://police.alphaville.example/records/call-logs
+    approved_hosts:                     # Exact match: no wildcards, no implied subdomains.
+      - police.alphaville.example
+    third_party_hosts:                  # Approved by a person after review, never by the agent.
+      - host: files.docuhost.example
+        linked_from: https://police.alphaville.example/records/call-logs
+    collect_from: 2015-01-01
+
+  - id: betatown-pd
+    name: Betatown Police Department
+    city: Betatown
+    state: OH
+    agency_type: municipal_police
+    seed_urls:
+      - https://www.betatown.example/police/open-data
+    dataset_urls:                       # Documented read-only exports, fetched directly.
+      - https://data.betatown.example/exports/calls-for-service.csv
+    approved_hosts:
+      - www.betatown.example
+      - data.betatown.example
+    limits:
+      max_download_bytes: 150000000
+      min_request_interval_seconds: 5.0

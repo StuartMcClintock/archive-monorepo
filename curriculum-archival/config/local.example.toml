@@ -1,0 +1,19 @@
+# Copy to config/local.toml, which Git ignores. Include only what you want to change.
+# Never put API keys here. They belong in secrets/ (see secrets/README.md).
+
+[workers]
+concurrency = 1
+
+[limits]
+seconds = 1800
+# cost_usd = 3.0                 # estimated, per school; only with backend = "api"
+
+# Uncomment one provider, one backend and one model. Each can also be set with --llm-… or ARCHIVE_LLM_….
+[llm]
+# provider = "anthropic"         # or "openai"
+# backend = "api"                # or "cli"
+# model = "claude-sonnet-5-6"    # or "gpt-6.1-terra"
+# effort = "medium"
+timeout_seconds = 180
+max_retries = 2
+max_concurrency = 1

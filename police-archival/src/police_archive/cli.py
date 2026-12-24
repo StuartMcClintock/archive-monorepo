@@ -1,0 +1,275 @@
+"""Operator command line. Live collection is opt-in and refuses to start on any failed check."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from police_archive.config import (
+    ConfigError,
+    Configuration,
+    Mode,
+    load_configuration,
+    load_settings,
+)
+from police_archive.documents.scanner import ClamdScanner, ScannerError
+from police_archive.fetch.client import FetchError, GatewayClient
+from police_archive.llm.base import LlmError
+from police_archive.llm.client import BrokerClient
+from police_archive.llm.contract import (
+    LlmConfig,
+    LlmConfigError,
+    add_llm_arguments,
+    billing_warnings,
+    llm_arguments,
+    resolve_llm,
+)
+from police_archive.llm.session import RunModel
+from police_archive.models import DepartmentSources
+from police_archive.orchestration.job import Dependencies
+from police_archive.orchestration.runner import RunLockedError, run_collection
+from police_archive.processing.client import ProcessorError, SpoolExtractor
+from police_archive.security.preflight import (
+    SecurityConfigurationError,
+    collector_problems,
+    require_live_opt_in,
+)
+
+DEFAULT_SETTINGS = "config/collection.yaml"
+DEFAULT_DEPARTMENTS = "config/departments.yaml"
+DEFAULT_ATTESTATION = "config/deployment-attestation.yaml"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="police-archive", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(name: str, help_text: str, departments: bool = True) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("--settings", type=Path, default=Path(DEFAULT_SETTINGS))
+        if departments:
+            command.add_argument("--config", type=Path, default=Path(DEFAULT_DEPARTMENTS))
+        return command
+
+    collect = add("collect", "Collect records from the configured departments (live).")
+    collect.add_argument("--mode", type=Mode, choices=list(Mode), required=True)
+    collect.add_argument("--workers", type=int)
+    collect.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    collect.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
+    collect.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
+    add_llm_arguments(collect)
+
+    preflight = add("preflight", "Run every live-mode check without collecting anything.")
+    preflight.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
+    add_llm_arguments(preflight)
+
+    add("validate-config", "Check configuration files offline.")
+    status = add("status", "Show the summary of a run.", departments=False)
+    status.add_argument("--run-id", required=True)
+    add("list-pending-sources", "List external domains awaiting manual approval.")
+    return parser
+
+
+class LiveServices:
+    """Connections to the four isolated services the collector depends on."""
+
+    def __init__(self, configuration: Configuration, llm: LlmConfig) -> None:
+        settings = configuration.settings
+        services = settings.services
+        self._configuration = configuration
+        self.gateway = GatewayClient.connect(services.gateway_url)
+        self.broker = BrokerClient.connect(services.llm_broker_url, llm)
+        self.authentication: str | None = None
+        self.scanner = ClamdScanner(
+            services.clamd_socket, timedelta(hours=services.max_definition_age_hours)
+        )
+        self.extractor = SpoolExtractor(
+            settings.storage.quarantine_dir,
+            settings.storage.staging_dir,
+            services.processor_timeout_seconds,
+        )
+
+    async def problems(self) -> list[str]:
+        problems = []
+        try:
+            if await self.gateway.policy_fingerprint() != self._configuration.policy_fingerprint():
+                problems.append("gateway enforces a different configuration; restart it")
+        except FetchError as exc:
+            problems.append(f"gateway check failed: {exc.code}")
+        try:
+            self.authentication = await self.broker.check()
+        except LlmError as exc:
+            problems.append(f"LLM broker check failed: {exc}")
+        try:
+            await self.scanner.check_ready()
+        except ScannerError as exc:
+            problems.append(f"malware scanner check failed: {exc}")
+        try:
+            self.extractor.check_ready()
+        except ProcessorError as exc:
+            problems.append(f"document processor check failed: {exc}")
+        return problems
+
+    async def aclose(self) -> None:
+        await self.gateway.aclose()
+        await self.broker.aclose()
+
+
+def _show_llm(llm: LlmConfig) -> None:
+    print("LLM configuration for this run:")
+    print(f"  provider: {llm.provider}")
+    print(f"  backend: {llm.backend}")
+    print(f"  model: {llm.model}")
+    print(f"  effort: {llm.effort or 'provider default'}")
+    print(f"  timeout: {llm.timeout_seconds} seconds")
+    print(f"  retries: {llm.max_retries}")
+    print(f"  concurrent requests: {llm.max_concurrency}")
+    for warning in billing_warnings(llm):
+        print(f"  billing warning: {warning}")
+
+
+async def _preflight(
+    configuration: Configuration, attestation: Path, llm: LlmConfig
+) -> LiveServices:
+    """Return connected services, or raise with every problem found."""
+    require_live_opt_in(os.environ)
+    _show_llm(llm)
+    problems = collector_problems(attestation, cli_backend=llm.backend == "cli")
+    if problems:
+        # Do not contact any service from an environment that already failed.
+        raise SecurityConfigurationError(problems)
+    services = LiveServices(configuration, llm)
+    problems = await services.problems()
+    if problems:
+        await services.aclose()
+        raise SecurityConfigurationError(problems)
+    print(f"  authentication: {services.authentication}")
+    return services
+
+
+async def _collect(args: argparse.Namespace) -> int:
+    if not args.live:
+        raise SecurityConfigurationError(["live collection requires the --live flag"])
+    require_live_opt_in(os.environ)
+    configuration = load_configuration(args.settings, args.config)
+    departments = configuration.departments
+    if args.department:
+        unknown = set(args.department) - {department.id for department in departments}
+        if unknown:
+            raise ConfigError(f"unknown department id: {', '.join(sorted(unknown))}")
+        departments = [item for item in departments if item.id in args.department]
+    llm = resolve_llm(llm_arguments(args), os.environ, configuration.settings.llm)
+    services = await _preflight(configuration, args.attestation, llm)
+    model = RunModel(
+        services.broker,
+        llm,
+        authentication=services.authentication,
+        max_retry_after=configuration.settings.limits.max_retry_after_seconds,
+    )
+    try:
+        summary = await run_collection(
+            configuration,
+            departments,
+            args.mode,
+            Dependencies(services.gateway, model, services.scanner, services.extractor),
+            args.workers,
+        )
+    finally:
+        await services.aclose()
+    print(f"run {summary['run_id']} finished")
+    print(json.dumps(summary["totals"], indent=2))
+    if halted := summary["llm"]["halted_by"]:
+        print(f"model access stopped the run early: {halted}", file=sys.stderr)
+        print("archived files are kept; fix the cause and run again to continue", file=sys.stderr)
+        return 4
+    return 1 if any(d["status"] == "failed" for d in summary["departments"].values()) else 0
+
+
+async def _check(args: argparse.Namespace) -> int:
+    configuration = load_configuration(args.settings, args.config)
+    llm = resolve_llm(llm_arguments(args), os.environ, configuration.settings.llm)
+    services = await _preflight(configuration, args.attestation, llm)
+    await services.aclose()
+    print("all preflight checks passed")
+    return 0
+
+
+def _validate(args: argparse.Namespace) -> int:
+    configuration = load_configuration(args.settings, args.config)
+    print(f"valid: {len(configuration.departments)} department(s)")
+    try:
+        llm = resolve_llm({}, os.environ, configuration.settings.llm)
+        print(f"LLM: {llm.provider}, {llm.backend}, {llm.model}, effort {llm.effort or 'default'}")
+    except LlmConfigError as exc:
+        print(f"note: collect needs LLM flags as things stand. {exc}")
+    return 0
+
+
+def _status(args: argparse.Namespace) -> int:
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", args.run_id):
+        raise ConfigError("invalid run id")
+    archive = load_settings(args.settings).storage.archive_dir
+    path = archive / "runs" / args.run_id / "summary.json"
+    try:
+        summary: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"no readable summary for run {args.run_id}") from exc
+    if summary["status"] == "running":
+        print("This run has not finished. If no collector is running, it was interrupted;")
+        print("start another run to recover. Files it finalized are kept.")
+    print(json.dumps(summary, indent=2, ensure_ascii=True))
+    return 0
+
+
+def _pending(args: argparse.Namespace) -> int:
+    configuration = load_configuration(args.settings, args.config)
+    archive = configuration.settings.storage.archive_dir
+    rows = 0
+    for path in sorted(archive.glob("US/*/*/sources.json")):
+        sources = DepartmentSources.model_validate_json(path.read_text(encoding="utf-8"))
+        department = configuration.department(sources.department_id)
+        approved = department.allowed_hosts if department else frozenset()
+        for pending in sources.pending_domains.values():
+            if pending.host not in approved:
+                rows += 1
+                print(f"{sources.department_id}\t{pending.host}")
+                print(f"  example:  {pending.example_url}")
+                print(f"  found on: {pending.found_on}")
+                print(f"  reason:   {pending.reason}")
+    print(f"{rows} domain(s) awaiting review. Approve by editing the departments file.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        match args.command:
+            case "collect":
+                return asyncio.run(_collect(args))
+            case "preflight":
+                return asyncio.run(_check(args))
+            case "validate-config":
+                return _validate(args)
+            case "status":
+                return _status(args)
+            case _:
+                return _pending(args)
+    except SecurityConfigurationError as exc:
+        print("refused to start:", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 3
+    except (ConfigError, RunLockedError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

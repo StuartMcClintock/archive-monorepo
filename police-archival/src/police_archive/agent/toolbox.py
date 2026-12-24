@@ -1,0 +1,223 @@
+"""Executes validated tool calls. Every check here holds regardless of what the model intended."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel
+
+from police_archive.agent import tools
+from police_archive.agent.relevance import out_of_scope
+from police_archive.agent.state import ARCHIVED, NEW, UNAPPROVED, AgentState, LinkRecord
+from police_archive.documents.dates import verify_span
+from police_archive.fetch.client import Fetched, FetchError
+from police_archive.fetch.html import parse_page
+from police_archive.fetch.retry import with_retries
+from police_archive.models import Classification, OutcomeStatus, ResourceOutcome
+from police_archive.network.url_policy import host_of
+from police_archive.orchestration.acquire import AcquireRequest, Acquirer
+from police_archive.util import clean_metadata
+
+_HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+
+class Toolbox:
+    def __init__(self, state: AgentState, acquirer: Acquirer) -> None:
+        self._state = state
+        self._acquirer = acquirer
+        self._archive = acquirer.archive
+        self.finished = False
+
+    async def execute(self, name: str, arguments: Any) -> dict[str, Any]:
+        """Run one call and return a short, machine-generated result."""
+        try:
+            call = tools.parse_call(name, arguments)
+        except tools.InvalidToolCall as exc:
+            self._acquirer.log.write("tool_refused", code=str(exc))
+            return {"tool": name[:64], "ok": False, "result": str(exc)}
+        ok, result = await self._dispatch(call)
+        target = getattr(call, "link_id", None) or getattr(call, "page_id", None)
+        self._acquirer.log.write("tool", tool=name, target=target, code=result)
+        return {"tool": name, "target": target, "ok": ok, "result": result}
+
+    async def _dispatch(self, call: BaseModel) -> tuple[bool, str]:
+        if isinstance(call, tools.FinishCollection):
+            self.finished = True
+            return True, "finished"
+        if isinstance(call, tools.ListLinks):
+            if call.page_id not in self._state.pages:
+                return False, "unknown_page_id"
+            self._state.focus, self._state.focus_offset = call.page_id, call.offset
+            return True, "shown_as_current_page"
+
+        link = self._state.links.get(getattr(call, "link_id", ""))
+        if link is None:
+            return False, "unknown_link_id"
+        if isinstance(call, tools.RequestDomainApproval):
+            return self._request_approval(link, call.reason)
+        if link.status == UNAPPROVED:
+            return False, "host_not_approved"
+        if isinstance(call, tools.CheckArchive):
+            versions = self._archive.versions_of(link.url)
+            return True, f"archived_versions:{len(versions)}"
+        if isinstance(call, tools.RegisterSource):
+            self._archive.register_page(link.url, clean_metadata(link.link.text))
+            return True, "registered"
+        if isinstance(call, tools.ReportUnsupported):
+            return self._report_unsupported(link, call.reason)
+        if isinstance(call, tools.FetchPage):
+            return await self.fetch_page(link)
+        if isinstance(call, tools.DownloadDocument):
+            return await self._download(link, call)
+        return False, "unknown_tool"
+
+    async def fetch_page(self, link: LinkRecord) -> tuple[bool, str]:
+        state = self._state
+        if any(page.link_id == link.id for page in state.pages.values()):
+            return False, "already_fetched"
+        if link.link.kind != "page_or_unknown":
+            return False, "not_a_page_use_download_document"
+        if state.pages_used >= state.limits.max_pages:
+            return False, "page_budget_exhausted"
+        state.pages_used += 1
+        try:
+            fetched, data = await with_retries(
+                lambda: self._read_page(link.url), state.limits, self._acquirer.sleep
+            )
+        except FetchError as exc:
+            found_on = self._found_on(link)
+            outcome = self._acquirer.record_fetch_failure(
+                link.url, exc, link.link.text, discovered_on=found_on
+            )
+            link.status = outcome.status.value
+            return False, f"{outcome.status.value}:{outcome.code}"
+        declared = (fetched.content_type or "").split(";", 1)[0].strip().lower()
+        if declared not in _HTML_TYPES:
+            return False, "not_a_page_use_download_document"
+        parsed = parse_page(data, fetched.final_url, fetched.content_type)
+        page = state.add_page(link, fetched.final_url, parsed, self._archive.sources.documents)
+        if link.status == NEW:
+            link.status = "opened"
+        self._note_archived(page.link_ids)
+        self._acquirer.log.write("page", url=fetched.final_url, count=len(page.link_ids))
+        if parsed.requires_javascript and link.id in state.source_ids:
+            self._report_unsupported(link, "requires_javascript")
+        return True, f"page:{page.id}"
+
+    async def _read_page(self, url: str) -> tuple[Fetched, bytes]:
+        data = bytearray()
+        async with self._acquirer.fetcher.stream(
+            self._state.department.id, url, "page", self._state.limits
+        ) as (fetched, chunks):
+            async for chunk in chunks:
+                data += chunk
+        return fetched, bytes(data)
+
+    def _note_archived(self, link_ids: list[str]) -> None:
+        """Count resources archived by an earlier run once, without fetching them again."""
+        for link_id in link_ids:
+            link = self._state.links[link_id]
+            if link.status == ARCHIVED and link.url not in self._acquirer.outcomes:
+                known = self._archive.sources.documents[link.url]
+                self._acquirer.add_outcome(
+                    ResourceOutcome(
+                        status=OutcomeStatus.UNCHANGED,
+                        source_url=link.url,
+                        label=clean_metadata(link.link.text),
+                        classification=known.classification,
+                        version_id=known.current_version_id,
+                        code="already_archived_not_rechecked",
+                    )
+                )
+
+    async def _download(
+        self, link: LinkRecord, call: tools.DownloadDocument
+    ) -> tuple[bool, str]:
+        state = self._state
+        if link.status not in (NEW, "opened"):
+            return False, f"already_handled:{link.status}"
+        if reason := out_of_scope(link.link.text, link.filename, link.link.heading):
+            link.status = "out_of_scope"
+            return False, f"out_of_scope:{reason}"
+        if link.link.kind == "unsupported_file":
+            return self._report_unsupported(link, f"file_type:{link.link.extension}")
+
+        request = AcquireRequest(
+            url=link.url,
+            classification=Classification(call.classification),
+            label=link.link.text,
+            discovered_on=self._found_on(link),
+        )
+        notes = self._apply_dates(request, link, call)
+        department = state.department
+        if request.coverage and (
+            (department.collect_from and request.coverage.end < department.collect_from)
+            or (department.collect_to and request.coverage.start > department.collect_to)
+        ):
+            link.status = "outside_wanted_dates"
+            return False, "outside_wanted_dates"
+        if state.files_used >= state.limits.max_files:
+            return False, "file_budget_exhausted"
+        state.files_used += 1
+        outcome = await self._acquirer.acquire(request)
+        link.status = outcome.status.value
+        ok = outcome.status in (OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED)
+        return ok, ";".join([f"{outcome.status.value}:{outcome.code}", *notes])
+
+    def _apply_dates(
+        self, request: AcquireRequest, link: LinkRecord, call: tools.DownloadDocument
+    ) -> list[str]:
+        """Keep only dates that can be read back out of the page's own words."""
+        text, heading = link.link.text, link.link.heading or ""
+        evidence = [text, link.filename, link.link.row or "", f"{text} {heading}"]
+        notes = []
+        if call.coverage_start and call.coverage_end:
+            verified = verify_span(call.coverage_start, call.coverage_end, evidence)
+            if verified:
+                request.coverage, request.date_evidence = verified
+            else:
+                notes.append("coverage_dates_not_found_in_evidence")
+        elif call.coverage_start or call.coverage_end:
+            notes.append("coverage_needs_both_dates")
+        if call.publication_date:
+            published = verify_span(call.publication_date, call.publication_date, evidence)
+            if published:
+                request.publication_date = call.publication_date
+                request.date_evidence = request.date_evidence or published[1]
+            else:
+                notes.append("publication_date_not_found_in_evidence")
+        return notes
+
+    def _request_approval(self, link: LinkRecord, reason: str) -> tuple[bool, str]:
+        if host_of(link.url) in self._state.department.allowed_hosts:
+            return False, "host_already_approved"
+        self._archive.record_pending_domain(
+            link.url, self._found_on(link), clean_metadata(reason) or "unspecified"
+        )
+        self._acquirer.add_outcome(
+            ResourceOutcome(
+                status=OutcomeStatus.PENDING_DOMAIN_APPROVAL,
+                source_url=link.url,
+                label=clean_metadata(link.link.text),
+                code="host_not_approved",
+            )
+        )
+        link.status = OutcomeStatus.PENDING_DOMAIN_APPROVAL.value
+        return True, "recorded_for_manual_review"
+
+    def _report_unsupported(self, link: LinkRecord, reason: str) -> tuple[bool, str]:
+        self._acquirer.add_outcome(
+            ResourceOutcome(
+                status=OutcomeStatus.UNSUPPORTED,
+                source_url=link.url,
+                label=clean_metadata(link.link.text),
+                code="unsupported_source",
+                detail=clean_metadata(reason),
+            )
+        )
+        link.status = OutcomeStatus.UNSUPPORTED.value
+        return True, "recorded_as_unsupported"
+
+    def _found_on(self, link: LinkRecord) -> str | None:
+        page = self._state.pages.get(link.page_id) if link.page_id else None
+        return page.url if page else None

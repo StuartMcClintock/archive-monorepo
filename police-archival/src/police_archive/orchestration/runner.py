@@ -1,0 +1,234 @@
+"""Runs departments through a bounded local worker pool and writes the run summary."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import os
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from police_archive.config import Configuration, Department, Mode
+from police_archive.models import DepartmentResult, OutcomeStatus
+from police_archive.orchestration.job import Dependencies, JobContext, JobReport, run_department
+from police_archive.storage.index import ArchiveIndex
+from police_archive.storage.quarantine import ByteBudget, Quarantine, directory_bytes
+from police_archive.util import atomic_write_json, atomic_write_text, iso, new_run_id
+
+INDEX_NAME = "archive-index.sqlite"
+
+
+class RunLockedError(Exception):
+    """Another run is using this archive."""
+
+
+@contextmanager
+def run_lock(staging_dir: Path) -> Iterator[None]:
+    """One run at a time per archive. The kernel releases the lock if the process dies.
+
+    The lock lives in jobs/ because that is a collector-writable volume in the container layout;
+    staging itself is part of the read-only root filesystem there.
+    """
+    directory = staging_dir / "jobs"
+    directory.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(directory / "run.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RunLockedError("another collection run holds the archive lock") from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+async def run_collection(
+    configuration: Configuration,
+    departments: list[Department],
+    mode: Mode,
+    dependencies: Dependencies,
+    workers: int | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Collect every department and return the run summary."""
+    settings = configuration.settings
+    count = workers if workers is not None else settings.run.workers
+    if not 1 <= count <= settings.run.max_workers:
+        raise ValueError(f"workers must be between 1 and {settings.run.max_workers}")
+    storage = settings.storage
+    run_id = run_id or new_run_id()
+    with run_lock(storage.staging_dir):
+        quarantine = Quarantine(storage.quarantine_dir)
+        quarantine.discard_interrupted()
+        root = storage.archive_dir
+        run_dir = root / "runs" / run_id
+        run_dir.mkdir(parents=True)
+        used = directory_bytes(root) + directory_bytes(storage.quarantine_dir)
+        started = iso()
+        header = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "mode": mode.value,
+            "workers": count,
+            "started_at": started,
+            "departments_requested": [department.id for department in departments],
+        }
+        # Stays in place if the process dies, so status can report an unfinished run.
+        atomic_write_json(run_dir / "summary.json", header | {"status": "running"})
+        index = ArchiveIndex(root / INDEX_NAME)
+        try:
+            context = JobContext(
+                configuration=configuration,
+                dependencies=dependencies,
+                mode=mode,
+                run_id=run_id,
+                archive_root=root,
+                run_dir=run_dir,
+                index=index,
+                quarantine=quarantine,
+                storage=ByteBudget(storage.max_total_bytes, used),
+            )
+            reports = await _run_pool(context, departments, count)
+        finally:
+            index.close()
+        summary = header | _summarize(reports) | {"llm": dependencies.model.report()}
+        atomic_write_text(run_dir / "summary.md", render_markdown(summary))
+        atomic_write_json(run_dir / "summary.json", summary)
+        return summary
+
+
+async def _run_pool(
+    context: JobContext, departments: list[Department], workers: int
+) -> list[tuple[str, JobReport | str]]:
+    slots = asyncio.Semaphore(workers)
+
+    async def guarded(department: Department) -> tuple[str, JobReport | str]:
+        async with slots:
+            try:
+                return department.id, await run_department(context, department)
+            except Exception as exc:  # Setup or finalization failed, for example a bad manifest.
+                return department.id, type(exc).__name__
+
+    return list(await asyncio.gather(*(guarded(department) for department in departments)))
+
+
+def _summarize(reports: list[tuple[str, JobReport | str]]) -> dict[str, Any]:
+    totals: Counter[str] = Counter()
+    departments: dict[str, Any] = {}
+    for department_id, report in reports:
+        if isinstance(report, str):
+            departments[department_id] = {
+                "status": "failed",
+                "stop_reason": "finalization_error",
+                "error": report,
+                "counts": {},
+                "observed_periods": [],
+                "coverage_status": "unknown",
+                "known_gaps": ["the department job did not finalize"],
+                "pending_domains": [],
+                "handoff": None,
+            }
+            continue
+        result: DepartmentResult = report.result
+        totals.update(result.counts)
+        departments[department_id] = result.model_dump(
+            mode="json",
+            include={
+                "status", "stop_reason", "error", "counts", "observed_periods",
+                "coverage_status", "known_gaps", "pending_domains", "usage",
+            },
+        ) | {"handoff": report.handoff, "handoff_error": report.handoff_error}
+    return {
+        "status": "finished",
+        "finished_at": iso(),
+        "totals": {
+            name: totals.get(name, 0)
+            for name in ("relevant_discovered", *(item.value for item in OutcomeStatus))
+        },
+        "departments": departments,
+    }
+
+
+def _escape(text: object) -> str:
+    """Labels come from websites: keep them from forming links, images or HTML in a viewer."""
+    escaped = str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for char in "\\`*_[]()!|":
+        escaped = escaped.replace(char, "\\" + char)
+    return escaped
+
+
+def _render_llm(llm: dict[str, Any]) -> list[str]:
+    def shown(value: object) -> str:
+        return "not reported" if value is None else str(value)
+
+    usage = {name: item["reported_total"] for name, item in llm["usage"].items()}
+    actual = ", ".join(_escape(name) for name in llm["actual_models"]) or "none"
+    estimate = llm["cost"]["api_equivalent_estimate_usd"]
+    lines = [
+        "",
+        "## Model",
+        "",
+        f"- Provider and backend: {llm['provider']}, {llm['backend']}",
+        f"- Requested model: {_escape(llm['requested_model'])}; actual: {actual}",
+        f"- Reasoning effort: {llm['effort']}",
+        f"- Requests: {llm['requests']} ({llm['successful_requests']} successful, "
+        f"{llm['failed_requests']} failed, {llm['retries']} retries) in "
+        f"{llm['request_seconds']} seconds",
+        f"- Tokens: {shown(usage['input_tokens'])} input "
+        f"({shown(usage['cached_input_tokens'])} cached), "
+        f"{shown(usage['output_tokens'])} output "
+        f"({shown(usage['reasoning_tokens'])} reasoning)",
+        f"- Billing: {llm['cost']['billing'].replace('_', ' ')}; actual charge not reported",
+    ]
+    if estimate is not None:
+        lines.append(f"- The same tokens at API prices, as estimated by the CLI: ${estimate}")
+    if llm["halted_by"]:
+        lines.append(f"- Model access stopped for the whole run: {llm['halted_by']}")
+    return lines
+
+
+def render_markdown(summary: dict[str, Any]) -> str:
+    lines = [
+        f"# Collection run {summary['run_id']}",
+        "",
+        f"- Mode: {summary['mode']}",
+        f"- Started: {summary['started_at']}",
+        f"- Finished: {summary['finished_at']}",
+        "",
+        "Coverage is reported as observed. It is never a claim that an agency's records are "
+        "complete.",
+        "",
+        "| Outcome | Count |",
+        "| --- | ---: |",
+    ]
+    lines += [f"| {name.replace('_', ' ')} | {n} |" for name, n in summary["totals"].items()]
+    lines += _render_llm(summary["llm"])
+    for department_id, item in summary["departments"].items():
+        lines += ["", f"## {department_id}", "", f"- Status: {item['status']}"]
+        lines.append(f"- Stopped because: {item['stop_reason']}")
+        if item.get("error"):
+            lines.append(f"- Error: {_escape(item['error'])}")
+        shown = [f"{n} {name.replace('_', ' ')}" for name, n in item["counts"].items() if n]
+        lines.append(f"- Resources: {', '.join(shown) or 'none'}")
+        periods = [f"{span['start']} to {span['end']}" for span in item["observed_periods"]]
+        lines.append(f"- Observed coverage: {'; '.join(periods) or 'unknown'}")
+        lines.append(f"- Handoff: {item['handoff'] or 'not ready'}")
+        for title, values in (
+            ("Known gaps", [_escape(gap) for gap in item["known_gaps"]]),
+            (
+                "Domains awaiting manual approval",
+                [
+                    f"{pending['host']} (seen on {_escape(pending['found_on'])})"
+                    for pending in item["pending_domains"]
+                ],
+            ),
+        ):
+            if values:
+                lines += ["", f"{title}:", ""]
+                lines += [f"- {value}" for value in values[:50]]
+                if len(values) > 50:
+                    lines.append(f"- and {len(values) - 50} more in the department result file")
+    return "\n".join(lines) + "\n"
