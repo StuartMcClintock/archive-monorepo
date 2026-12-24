@@ -1,5 +1,6 @@
 # Runs one provider's CLI for a subscription. Choose the provider with the build target.
-ARG NODE_IMAGE=node:22-bookworm-slim
+# From ../images/pins.conf, through compose.yaml. No default, so that nothing is built on an unpinned image.
+ARG NODE_IMAGE
 FROM ${NODE_IMAGE} AS base
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1

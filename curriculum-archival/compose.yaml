@@ -11,6 +11,13 @@
 
 name: curriculum-archiver
 
+# External images are pinned by digest in ../images/pins.conf, for both projects. The digest is a separate variable, and "@sha256:" is written
+# here, so no setting can select an image without one.
+x-python: &python {PYTHON_IMAGE: "${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}"}
+x-debian: &debian {DEBIAN_IMAGE: "${DEBIAN_IMAGE:?see ../images/README.md}@sha256:${DEBIAN_SHA256:?see ../images/README.md}"}
+x-node: &node {NODE_IMAGE: "${NODE_IMAGE:?see ../images/README.md}@sha256:${NODE_SHA256:?see ../images/README.md}"}
+x-clamav: &clamav "${CLAMAV_IMAGE:?see ../images/README.md}@sha256:${CLAMAV_SHA256:?see ../images/README.md}"
+
 x-locked-down: &locked-down
   read_only: true
   cap_drop: [ALL]
@@ -35,7 +42,7 @@ x-inference: &inference
 services:
   egress-proxy:
     <<: *locked-down
-    build: {context: ., dockerfile: deploy/egress-proxy.Dockerfile}
+    build: {context: ., dockerfile: deploy/egress-proxy.Dockerfile, args: *debian}
     networks: [proxy, egress]
     tmpfs: ["/run:mode=1777", "/tmp", "/var/log/squid:mode=1777", "/var/spool/squid:mode=1777"]
     mem_limit: 512m
@@ -45,7 +52,7 @@ services:
 
   browser:
     <<: *locked-down
-    build: {context: ., dockerfile: deploy/browser.Dockerfile}
+    build: {context: ., dockerfile: deploy/browser.Dockerfile, args: *python}
     networks: [proxy, render]
     # Docker's default profile stops Chromium from building its sandbox. This one permits that and little else.
     security_opt: ["no-new-privileges:true", "seccomp:./deploy/seccomp-chromium.json"]
@@ -67,7 +74,7 @@ services:
     build:
       context: .
       dockerfile: deploy/converter.Dockerfile
-      args: {TIKA_VERSION: "${TIKA_VERSION:-3.2.3}", TIKA_SHA512: "${TIKA_SHA512:-}"}
+      args: {<<: *python, TIKA_VERSION: "${TIKA_VERSION:-3.2.3}", TIKA_SHA512: "${TIKA_SHA512:-}"}
     networks: [convert]
     environment: {HOME: /tmp, JOBS: "1", JOB_SECONDS: "600", MAX_FILE_BYTES: "104857600", OCR_LANGUAGES: "eng+spa"}
     init: true
@@ -79,7 +86,7 @@ services:
 
   clamav-update:
     <<: *locked-down
-    image: "${CLAMAV_IMAGE:-clamav/clamav:stable_base}"
+    image: *clamav
     user: clamav
     entrypoint: ["freshclam", "--daemon", "--foreground", "--stdout","--config-file=/etc/archiver/freshclam.conf"]
     networks: [proxy]
@@ -94,7 +101,7 @@ services:
 
   clamd:
     <<: *locked-down
-    image: "${CLAMAV_IMAGE:-clamav/clamav:stable_base}"
+    image: *clamav
     user: clamav
     entrypoint: ["clamd", "--foreground", "--config-file=/etc/archiver/clamd.conf"]
     networks: [scan]
@@ -106,14 +113,15 @@ services:
     mem_limit: 4g
     cpus: 2
     pids_limit: 50
-    healthcheck: {test: ["CMD-SHELL", "echo PING | nc 127.0.0.1 3310 | grep -q PONG"], interval: 20s, timeout: 10s, retries: 15}
+    # clamdscan is part of ClamAV, so this works in the AMD64 and the ARM64 image. nc need not be in both.
+    healthcheck: {test: ["CMD", "clamdscan", "--config-file=/etc/archiver/clamd.conf", "--ping=1"], interval: 20s, timeout: 10s, retries: 15}
 
   # Codex and Claude Code, for running a model on a subscription. They see only text that the agent sends them: no archive, no documents,
   # no API keys. The browser cannot reach them. Sign in once, as docs/llm-backends.md describes; the sign-in stays in the volume.
   llm-proxy:
     <<: *locked-down
     profiles: [cli-openai, cli-anthropic]
-    build: {context: ., dockerfile: deploy/egress-proxy.Dockerfile, args: {CONFIG: deploy/squid-llm.conf}}
+    build: {context: ., dockerfile: deploy/egress-proxy.Dockerfile, args: {<<: *debian, CONFIG: deploy/squid-llm.conf}}
     networks: [llm, egress]
     tmpfs: ["/run:mode=1777", "/tmp", "/var/log/squid:mode=1777", "/var/spool/squid:mode=1777"]
     mem_limit: 256m
@@ -124,7 +132,7 @@ services:
   inference-openai:
     <<: [*locked-down, *inference]
     profiles: [cli-openai]
-    build: {context: ., dockerfile: deploy/inference.Dockerfile, target: openai, args: {CODEX_VERSION: "${CODEX_VERSION:-}"}}
+    build: {context: ., dockerfile: deploy/inference.Dockerfile, target: openai, args: {<<: *node, CODEX_VERSION: "${CODEX_VERSION:-}"}}
     # One request at a time: OpenAI says not to share one sign-in file between jobs that run at once.
     environment: {PROVIDER: openai, JOBS: "1", LOGIN_FOLDER: /login, CODEX_HOME: /login, HOME: /tmp, PROXY_URL: "http://llm-proxy:3128", HTTPS_PROXY: "http://llm-proxy:3128"}
     volumes: ["login-openai:/login"]
@@ -132,7 +140,7 @@ services:
   inference-anthropic:
     <<: [*locked-down, *inference]
     profiles: [cli-anthropic]
-    build: {context: ., dockerfile: deploy/inference.Dockerfile, target: anthropic, args: {CLAUDE_CODE_VERSION: "${CLAUDE_CODE_VERSION:-}"}}
+    build: {context: ., dockerfile: deploy/inference.Dockerfile, target: anthropic, args: {<<: *node, CLAUDE_CODE_VERSION: "${CLAUDE_CODE_VERSION:-}"}}
     environment: {PROVIDER: anthropic, JOBS: "${ANTHROPIC_CLI_JOBS:-1}", LOGIN_FOLDER: /login, CLAUDE_CONFIG_DIR: /login, HOME: /tmp, PROXY_URL: "http://llm-proxy:3128", HTTPS_PROXY: "http://llm-proxy:3128"}
     volumes: ["login-anthropic:/login"]
 
@@ -141,7 +149,7 @@ services:
     <<: *locked-down
     profiles: [cli]
     restart: "no"
-    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: agent}
+    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: agent, args: *python}
     user: "${ARCHIVER_UID:-1000}:${ARCHIVER_GID:-1000}"
     networks: [proxy, render, convert, scan, infer]
     depends_on:
@@ -185,7 +193,7 @@ services:
     <<: *locked-down
     profiles: [cli]
     restart: "no"
-    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: agent}
+    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: agent, args: *python}
     entrypoint: ["python", "-m", "registry"]
     user: "${ARCHIVER_UID:-1000}:${ARCHIVER_GID:-1000}"
     networks: [proxy]
@@ -200,7 +208,7 @@ services:
     <<: *locked-down
     profiles: [cli]
     restart: "no"
-    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: test}
+    build: {context: ., dockerfile: deploy/agent.Dockerfile, target: test, args: *python}
     network_mode: none
     environment: {HOME: /tmp}
     tmpfs: ["/tmp:size=1g,mode=1777"]

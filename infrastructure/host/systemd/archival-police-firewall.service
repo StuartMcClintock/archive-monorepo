@@ -1,0 +1,14 @@
+# The police project's own rules, which it asks for at every boot after Docker (police-archival/docs/deployment.md, step 3).
+[Unit]
+Description=Egress rules of police-archival
+After=docker.service
+Requires=docker.service
+ConditionPathExists=/opt/archival/current/police/police-archival/docker/egress-firewall.sh
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /opt/archival/current/police/police-archival/docker/egress-firewall.sh
+
+[Install]
+WantedBy=multi-user.target

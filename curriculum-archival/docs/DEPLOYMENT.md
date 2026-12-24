@@ -3,6 +3,8 @@
 Everything here happens **inside the isolated VM**. No step has been tried yet, so expect to fix small things, most likely library versions, the browser
 sandbox and file permissions.
 
+To use the EC2 instance in [`infrastructure/`](../../infrastructure/README.md) as the VM, follow that guide for steps 1 to 4. It has 2 CPUs and 8 GB of memory, so it applies lower limits.
+
 ## 1. Prepare the VM
 
 - Linux on x86-64 or ARM, 8 CPUs, 32 GB of memory and 200 GB of disk is a comfortable start. Container limits add up to about 25 GB.
@@ -10,7 +12,7 @@ sandbox and file permissions.
 - The firewall and isolation described in `SECURITY.md`
 - A normal user to own the files. Membership in the `docker` group is equivalent to root, so use this VM for nothing else.
 
-Copy the repository in without `data/raw/`, `data/archive/`, `data/state/`, `.env`, or `secrets/`. Including `data/registry.sqlite` (about 600 MB) saves
+Copy the whole repository in, because the image pins are in `images/` at the top, but without `data/raw/`, `data/archive/`, `data/state/`, `.env`, or `secrets/`. Including `data/registry.sqlite` (about 600 MB) saves
 building it again.
 
 ## 2. Configure
@@ -28,7 +30,10 @@ the `cli` backend, follow `llm-backends.md` after step 4.
 
 ## 3. Build and run the tests
 
+Docker images are pinned by digest in [`images/pins.conf`](../../images/README.md). Run the first line again in every new terminal. Without it, `docker compose` stops and names the missing variable.
+
 ```
+eval "$(python3 ../images/pins.py env --shell)"
 docker compose config --quiet
 docker compose build
 docker compose build agent registry test
@@ -114,8 +119,7 @@ schools as interrupted.
 After the tests and a first collection succeed, record exactly what worked:
 
 - Python packages: run `pip freeze` in each image, or generate hashes with `pip-compile --generate-hashes`, and install with `--require-hashes`.
-- Images: replace tags with digests from `docker image inspect --format '{{index .RepoDigests 0}}' <image>`, through `CLAMAV_IMAGE` in `.env` and the
-  `PYTHON_IMAGE` and `DEBIAN_IMAGE` arguments in the Dockerfiles.
+- Images: already pinned in `images/pins.conf`. Its [guide](../../images/README.md#review-and-update) describes the monthly review.
 - Tika: set `TIKA_SHA512` in `.env`.
 
 Commit these files. Repeat for each monthly rebuild.

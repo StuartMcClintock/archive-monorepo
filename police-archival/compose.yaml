@@ -2,6 +2,9 @@
 # isolation, and only the checks there show whether your host actually provides it.
 name: police-archive
 
+# External images are pinned by digest in ../images/pins.conf, for both projects. The digest is a separate
+# variable, and "@sha256:" is written here, so no setting can select an image without one.
+
 x-hardening: &hardening
   read_only: true
   cap_drop: [ALL]
@@ -30,7 +33,7 @@ x-llm-api: &llm-api
     context: .
     dockerfile: docker/gateway.Dockerfile
     args:
-      PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+      PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
   image: police-archive-gateway:local
   user: "10005:10005"
   environment:
@@ -53,7 +56,7 @@ x-llm-egress: &llm-egress
     context: .
     dockerfile: docker/gateway.Dockerfile
     args:
-      PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+      PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
   image: police-archive-gateway:local
   user: "10007:10007"
   mem_limit: 256m
@@ -67,7 +70,7 @@ services:
       context: .
       dockerfile: docker/gateway.Dockerfile
       args:
-        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
     image: police-archive-gateway:local
     user: "10004:10004"
     environment:
@@ -96,7 +99,7 @@ services:
       context: .
       dockerfile: docker/llm-cli.Dockerfile
       args:
-        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
         CLI_NAME: codex
         CLI_SHA256: ${CODEX_CLI_SHA256:-}
     image: police-archive-llm-codex:local
@@ -124,7 +127,7 @@ services:
       context: .
       dockerfile: docker/llm-cli.Dockerfile
       args:
-        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
         CLI_NAME: claude
         CLI_SHA256: ${CLAUDE_CLI_SHA256:-}
     image: police-archive-llm-claude:local
@@ -153,7 +156,7 @@ services:
       context: .
       dockerfile: docker/collector.Dockerfile
       args:
-        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
     image: police-archive-collector:local
     user: "10001:10001"
     cpus: 2.0
@@ -187,7 +190,7 @@ services:
       context: .
       dockerfile: docker/processor.Dockerfile
       args:
-        PYTHON_IMAGE: ${PYTHON_IMAGE:?set PYTHON_IMAGE to a digest-pinned image}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
     image: police-archive-processor:local
     user: "10002:10002"
     mem_limit: 2g
@@ -201,7 +204,7 @@ services:
   # Malware scanner. No network; definitions are read-only.
   clamd:
     <<: *hardening
-    image: ${CLAMAV_IMAGE:?set CLAMAV_IMAGE to a digest-pinned image}
+    image: ${CLAMAV_IMAGE:?see ../images/README.md}@sha256:${CLAMAV_SHA256:?see ../images/README.md}
     entrypoint: ["clamd", "--foreground", "--config-file=/etc/police-archive/clamd.conf"]
     user: clamav
     healthcheck:  # The image's own check looks for a different configuration file.
@@ -223,7 +226,7 @@ services:
   clamav-update:
     <<: *hardening
     profiles: [maintenance]
-    image: ${CLAMAV_IMAGE:?set CLAMAV_IMAGE to a digest-pinned image}
+    image: ${CLAMAV_IMAGE:?see ../images/README.md}@sha256:${CLAMAV_SHA256:?see ../images/README.md}
     entrypoint: ["freshclam", "--foreground", "--config-file=/etc/police-archive/freshclam.conf"]
     user: clamav
     mem_limit: 4g

@@ -4,12 +4,15 @@ Steps 2 to 4 were run once, on 2026-12-23, on an Apple silicon Mac with Colima, 
 brokers with a real CLI. No provider or website was contacted. Your result can differ. Do each step on the machine that will collect, and stop if a
 result differs. Compose settings show intent; these checks show whether your host delivers it.
 
+To use the EC2 instance in [`infrastructure/`](../../infrastructure/README.md), follow that guide for steps 1 to 3, then continue with step 4.
+
 ## 1. Prepare
 
 1. Choose a host. A dedicated VM is preferable to a personal computer. On Linux, prefer
    [rootless Docker](https://docs.docker.com/engine/security/rootless/). On a Mac,
    use Colima as described below. Docker Desktop makes it hard to add firewall rules inside its VM.
-2. `cp .env.example .env` and set `PYTHON_IMAGE` and `CLAMAV_IMAGE` to digests you have reviewed.
+2. `cp .env.example .env`. Check that every image in [`../images/pins.conf`](../../images/README.md) has a digest:
+   `python3 ../images/pins.py check`.
 3. `cp config/departments.example.yaml config/departments.yaml` and list a few departments. Check each
    site's terms and robots.txt yourself.
 4. Choose a provider, backend and model, and set up its key or login as described in
@@ -37,7 +40,10 @@ project folder, update the paths in `~/.colima/police-archive/colima.yaml`.
 
 ## 2. Build and load definitions
 
+Run the first line again in every new terminal. Without it, `docker compose` stops and names the missing variable.
+
 ```sh
+eval "$(python3 ../images/pins.py env --shell)"
 docker compose --profile collect --profile anthropic-api build     # Use your LLM profile.
 docker compose run --rm clamav-update
 ```

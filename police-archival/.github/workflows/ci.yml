@@ -29,5 +29,8 @@ jobs:
       - name: Validate the Compose file without building or starting anything
         run: docker compose --profile '*' config --quiet
         env:
-          PYTHON_IMAGE: example.invalid/python@sha256:0
-          CLAMAV_IMAGE: example.invalid/clamav@sha256:0
+          # Invented values: this checks the file's syntax and fetches no image.
+          PYTHON_IMAGE: example.invalid/python
+          PYTHON_SHA256: "0000000000000000000000000000000000000000000000000000000000000000"
+          CLAMAV_IMAGE: example.invalid/clamav
+          CLAMAV_SHA256: "0000000000000000000000000000000000000000000000000000000000000000"

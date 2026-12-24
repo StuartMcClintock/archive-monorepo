@@ -1,0 +1,78 @@
+# Settings for the EC2 host, added on top of curriculum-archival/compose.yaml by /usr/local/sbin/archival. Nothing here loosens that file.
+#
+#  - Limits for 2 vCPUs and 8 GiB. Docker refuses to start a container that asks for more CPUs than the host has, and the
+#    converter's normal limit is 3. These values are guesses until someone measures them (infrastructure/README.md, "Measure").
+#  - Data on the archive volume. A missing folder is an error, so nothing is written to the system disk if the volume is not mounted.
+#  - Nothing starts by itself after a reboot, which "unless-stopped" could do.
+#
+# Relative paths start at curriculum-archival/ in the deployed release. To change a limit, set its variable in
+# /etc/archival/curriculum/compose.env on the instance.
+
+services:
+  egress-proxy:
+    restart: "on-failure:5"
+
+  browser:
+    restart: "on-failure:5"
+    environment: {JOBS: "${BROWSER_JOBS:-1}"}
+    mem_limit: ${BROWSER_MEMORY:-2g}
+    cpus: ${BROWSER_CPUS:-1.5}
+
+  converter:
+    restart: "on-failure:5"
+    mem_limit: ${CONVERTER_MEMORY:-4g}
+    cpus: ${CONVERTER_CPUS:-1.5}
+
+  clamav-update:
+    restart: "on-failure:5"
+    mem_limit: ${CLAMAV_UPDATE_MEMORY:-2g}
+    cpus: 1
+
+  clamd:
+    restart: "on-failure:5"
+    mem_limit: ${CLAMD_MEMORY:-3g}
+    cpus: ${CLAMD_CPUS:-1}
+
+  llm-proxy:
+    restart: "on-failure:5"
+
+  inference-openai:
+    restart: "on-failure:5"
+    mem_limit: 1g
+    cpus: 1
+
+  inference-anthropic:
+    restart: "on-failure:5"
+    mem_limit: 1g
+    cpus: 1
+
+  agent:
+    mem_limit: ${AGENT_MEMORY:-1536m}
+    cpus: ${AGENT_CPUS:-1}
+    environment:
+      ARCHIVER_CONFIG: /app/operator/local.toml
+    volumes:
+      - {type: bind, source: /srv/archival/curriculum/data/registry.sqlite, target: /data/registry.sqlite, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/curriculum/data/archive, target: /data/archive, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/curriculum/data/quarantine, target: /data/quarantine, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/curriculum/data/state, target: /data/state, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/curriculum/data/reports/collection, target: /data/reports/collection, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/curriculum/evaluation, target: /evaluation, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/curriculum/config, target: /app/operator, read_only: true, bind: {create_host_path: false}}
+
+  registry:
+    mem_limit: ${REGISTRY_MEMORY:-3g}
+    cpus: 1.5
+    pids_limit: 200
+    volumes:
+      - {type: bind, source: /srv/archival/curriculum/data, target: /app/data, bind: {create_host_path: false}}
+      # Tracked in Git, so it comes from the release and not from the archive volume.
+      - {type: bind, source: ./data/curated, target: /app/data/curated, read_only: true, bind: {create_host_path: false}}
+
+  test:
+    cpus: 1.5
+
+secrets:   # on the system disk, which is deleted with the instance and is not part of the archive volume
+  anthropic_api_key: {file: /etc/archival/curriculum/secrets/anthropic_api_key}
+  openai_api_key: {file: /etc/archival/curriculum/secrets/openai_api_key}
+  brave_api_key: {file: /etc/archival/curriculum/secrets/brave_api_key}

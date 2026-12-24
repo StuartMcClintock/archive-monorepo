@@ -75,7 +75,8 @@ agency never published.
 | `config/collection.yaml` | LLM selection, workers, budgets, hard limits, storage |
 | `config/departments.yaml` | Departments, seed URLs and approved hosts. Copy the `.example` file |
 | `config/deployment-attestation.yaml` | Operator sign-off required for live mode |
-| `.env` | Image digests, archive location, LLM selection, live switch. No secrets |
+| `.env` | Archive location, LLM selection, live switch. No secrets |
+| [`../images/pins.conf`](../images/README.md) | Docker images by digest, shared with the curriculum project |
 | `secrets/openai_api_key`, `secrets/anthropic_api_key` | For API backends; each goes only to its broker |
 
 - **Limits.** `limits` holds the per-department defaults, and a department can override them up to
@@ -113,6 +114,7 @@ allows paid credits. Setup, limits and troubleshooting are in
 After completing [docs/deployment.md](docs/deployment.md), start the broker you chose, then collect:
 
 ```sh
+eval "$(python3 ../images/pins.py env --shell)"   # Once per terminal: the pinned images
 docker compose --profile anthropic-api up -d       # or openai-api, openai-cli, anthropic-cli
 LLM="--llm-provider anthropic --llm-backend api --llm-model <model-id>"
 docker compose run --rm collector preflight $LLM   # In zsh, write ${=LLM}

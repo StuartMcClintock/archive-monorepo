@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Stands in for the AWS CLI in test_commands.py. Contains no code that could reach AWS.
+
+FAKE_AWS_ANSWERS is a JSON file: {"service operation": [answer, …]}. Answers are used in order, and the last one repeats. An answer is the
+JSON to print, or {"error": "text"} to fail. A request without an answer fails with code 97, so nothing is ever assumed to have worked.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+answers = Path(os.environ["FAKE_AWS_ANSWERS"])
+words = sys.argv[1:]
+if words == ["--version"]:
+    print("aws-cli/2.44.8 Fake/0 (test double)")
+    sys.exit(0)
+
+position = 0
+while position < len(words) and words[position].startswith("--"):
+    position += 2 if words[position] in ("--profile", "--region", "--output") else 1
+name = " ".join(words[position:position + 2])
+
+request = {"name": name, "arguments": words}
+for word in words:
+    if word.startswith("file://"):
+        request["input"] = json.loads(Path(word[len("file://"):]).read_text())
+log = answers.with_suffix(".log")
+earlier = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+with log.open("a") as stream:
+    stream.write(json.dumps(request) + "\n")
+
+available = json.loads(answers.read_text()).get(name)
+if not available:
+    print(f"fake aws: no answer prepared for {name!r}", file=sys.stderr)
+    sys.exit(97)
+answer = available[min(sum(item["name"] == name for item in earlier), len(available) - 1)]
+if isinstance(answer, dict) and set(answer) == {"error"}:
+    print(answer["error"], file=sys.stderr)
+    sys.exit(254)
+print(json.dumps(answer))

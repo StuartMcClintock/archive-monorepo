@@ -1,0 +1,11 @@
+{
+  "bip": "172.29.0.1/24",
+  "cgroup-parent": "archival.slice",
+  "default-address-pools": [{"base": "172.30.0.0/16", "size": 24}],
+  "icc": false,
+  "live-restore": false,
+  "log-driver": "json-file",
+  "log-opts": {"max-size": "10m", "max-file": "3"},
+  "no-new-privileges": true,
+  "userland-proxy": false
+}

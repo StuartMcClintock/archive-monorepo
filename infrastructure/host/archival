@@ -1,0 +1,621 @@
+#!/usr/bin/python3 -I
+"""Runs the archival applications on this EC2 host. Installed by bootstrap.sh. Needs root: sudo archival <command>
+
+Nothing here starts a collection except "archival collect", which you type yourself on the instance.
+"""
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, "/usr/local/lib/archival")
+from host_core import (PROJECTS, Refused, check_members, compose_problems, container_problems, current_limit, extend, external_images, parse_duration,  # noqa: E402
+                       parse_settings, printable, readiness)
+
+CONFIG = Path("/etc/archival")
+DATA = Path("/srv/archival")
+RELEASES = Path("/opt/archival/releases")
+CURRENT = Path("/opt/archival/current")
+STATE = Path("/var/lib/archival/state")
+INCOMING = Path("/var/lib/archival/incoming")
+LOGS = Path("/var/log/archival")
+DEADLINE = Path("/run/archival/deadline")
+CLEAN = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8", "COMPOSE_PARALLEL_LIMIT": "1"}
+MIB = 1024 * 1024
+OWNERS = {"curriculum": 10100, "police": 10005}   # who may read the project's secret files
+
+
+# ---------------------------------------------------------------- basics
+def run(*command, check=True, show=False, log=None, timeout=None):
+    """Run a program with a clean environment. Returns its output, unless it is shown or goes to a log file."""
+    if log:
+        with open(log, "a") as stream:
+            done = subprocess.run(command, env=CLEAN, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
+    else:
+        done = subprocess.run(command, env=CLEAN, stdin=None if show else subprocess.DEVNULL, capture_output=not show, text=True, timeout=timeout)
+    if check and done.returncode:
+        detail = f"see {log}" if log else (printable(done.stderr).strip()[-1500:] if not show else "")
+        raise Refused(f"{' '.join(command[:4])}… failed with code {done.returncode}. {detail}")
+    return done
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def read_state(name):
+    try:
+        return json.loads((STATE / f"{name}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(name, **values):
+    temporary = STATE / f"{name}.json.new"
+    temporary.write_text(json.dumps({**values, "at": now()}) + "\n")
+    temporary.replace(STATE / f"{name}.json")
+
+
+def settings():
+    return parse_settings((CONFIG / "host.env").read_text())
+
+
+def uptime():
+    return int(float(Path("/proc/uptime").read_text().split()[0]))
+
+
+def release_of(project):
+    """The commit in use, or None."""
+    link = CURRENT / project
+    return link.resolve().name if link.is_symlink() and link.exists() else None
+
+
+def current_release(project):
+    if not release_of(project):
+        raise Refused(f"{project} is not deployed. On your Mac: ./infra deploy {project}")
+    return (CURRENT / project).resolve()
+
+
+def need_volume():
+    if not os.path.ismount(DATA):
+        raise Refused(f"the archive volume is not mounted at {DATA}")
+
+
+def compose(project, *arguments, release=None, **options):
+    release = release or current_release(project)
+    folder = release / PROJECTS[project]["folder"]
+    return run("docker", "compose", "--project-directory", str(folder),
+               "--env-file", str(CONFIG / project / "compose.env"), "--env-file", str(release / "images.env"),
+               "--file", str(folder / "compose.yaml"), "--file", str(release / "infrastructure/compose" / f"{project}.yaml"), *arguments, **options)
+
+
+def containers(project=None, jobs=False):
+    """Running containers, as `docker ps` describes them."""
+    filters = ["--filter", f"label=com.docker.compose.project={PROJECTS[project]['compose_name']}"] if project else []
+    found = [json.loads(line) for line in run("docker", "ps", "--no-trunc", "--format", "{{json .}}", *filters).stdout.splitlines()]
+    if not jobs:
+        return found
+    services = {(p["compose_name"], p["job_service"]) for p in PROJECTS.values()}
+
+    def label(item, name):
+        return dict(part.partition("=")[::2] for part in item["Labels"].split(",")).get(f"com.docker.compose.{name}")
+    return [item for item in found if (label(item, "project"), label(item, "service")) in services]
+
+
+def check_policy(project, release):
+    """Returns the merged configuration, if it is as designed."""
+    config = json.loads(compose(project, "--profile", "*", "config", "--format", "json", release=release).stdout)
+    problems = compose_problems(project, config, str(release), os.cpu_count())
+    if problems:
+        raise Refused("the Compose configuration does not keep the designed isolation:\n  - " + "\n  - ".join(problems))
+    return config
+
+
+# ---------------------------------------------------------------- deployment
+def install_release(args):
+    """Unpack a release that ./infra deploy has sent, and check it. Runs no application."""
+    need_volume()
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit) or not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+        raise Refused("invalid commit or checksum")
+    project, incoming = args.project, INCOMING / args.sha256
+    if containers(project):
+        raise Refused(f"{project} is running. End it first: ./infra down {project}")
+    parts = sorted(incoming.glob("*.part"))
+    if len(parts) != args.parts:
+        raise Refused(f"{len(parts)} of {args.parts} parts arrived. Deploy again")
+    archive = incoming / "release.tar.gz"
+    with open(archive, "wb") as stream:
+        subprocess.run(["base64", "--decode"], env=CLEAN, input=b"".join(part.read_bytes() for part in parts), stdout=stream, check=True)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != args.sha256:
+        raise Refused("the checksum of the release does not match. Nothing was installed")
+
+    target = RELEASES / project / args.commit
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        check_members([(m.name, "file" if m.isreg() else "dir" if m.isdir() else "other") for m in members], project)
+        unpacked = target.with_name(target.name + ".new")
+        shutil.rmtree(unpacked, ignore_errors=True)
+        unpacked.mkdir(parents=True, mode=0o755)
+        for member in members:
+            member.uid = member.gid = 0
+            member.uname = member.gname = "root"
+            member.mode = 0o755 if member.isdir() or member.mode & 0o100 else 0o644
+        tar.extractall(unpacked, members=members, filter="data")
+    # Fails if a digest is missing, before anything is replaced. Kept in the release, so that each release always runs with its own pins.
+    pins = run(sys.executable, "-I", str(unpacked / "images/pins.py"), "env", "--platform", "amd64").stdout
+    (unpacked / "images.env").write_text(pins)
+    # Operator files and archives live elsewhere, so replacing a release cannot touch them. The files that you added for a CLI backend
+    # are the one exception.
+    vendor = target / PROJECTS[project]["folder"] / "vendor"
+    if vendor.is_dir():
+        shutil.copytree(vendor, unpacked / PROJECTS[project]["folder"] / "vendor")
+    shutil.rmtree(target, ignore_errors=True)
+    unpacked.rename(target)
+    shutil.rmtree(incoming)
+
+    if project == "police":
+        _police_examples(target)
+    check_policy(project, target)
+    link = CURRENT / f"{project}.new"
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    link.replace(CURRENT / project)
+    # Every deployment has to be built, tested, verified and authorized again, even if the commit is the same.
+    for name in ("built", "tested", "verified", "authorized"):
+        (STATE / f"{name}-{project}.json").unlink(missing_ok=True)
+    write_state(f"release-{project}", commit=args.commit, sha256=args.sha256)
+    print(f"{project} {args.commit[:12]} is installed. Its containers are not built or started yet")
+
+
+def _police_examples(release):
+    """First deployment only: a synthetic department, and an attestation in which nothing is confirmed."""
+    examples = release / "police-archival/config"
+    for name, target in (("departments", DATA / "police/config/departments.yaml"),
+                         ("deployment-attestation", CONFIG / "police/deployment-attestation.yaml")):
+        if not target.exists():
+            shutil.copyfile(examples / f"{name}.example.yaml", target)
+            target.chmod(0o644)
+
+
+def fetch_images(images):
+    """Fetch pinned images, and refuse one for another processor: a digest can name the ARM64 variant only."""
+    for image in images:
+        run("docker", "pull", "--quiet", image)
+        architecture = run("docker", "image", "inspect", "--format", "{{.Architecture}}", image).stdout.strip()
+        if architecture != "amd64":
+            raise Refused(f"{image} is for {architecture}, not amd64. Look up the digest of the whole tag (images/README.md)")
+
+
+def build(args):
+    """Build the images. This downloads packages, and can take long for curriculum."""
+    need_volume()
+    project, release = args.project, current_release(args.project)
+    config = check_policy(project, release)
+    enough_space()
+    log = LOGS / f"build-{project}.log"
+    log.write_text(f"{now()} {release.name}\n")
+    print(f"building {project} {release.name[:12]}. Details: {log}", flush=True)
+    services = PROJECTS[project]["build"] + (args.service or [])
+    unknown = sorted(set(services) - set(config["services"]))
+    if unknown:
+        raise Refused(f"{project} has no service named {', '.join(unknown)}")
+    # Only what these services need: the images for CLI backends, for example, are fetched when you build those.
+    fetch_images(sorted({image for name in (*services, *PROJECTS[project]["pull"]) for image in external_images(config["services"][name])}))
+    compose(project, "--profile", "*", "build", *services, log=log)
+    compose(project, "--profile", "*", "pull", *PROJECTS[project]["pull"], log=log)
+    write_state(f"built-{project}", commit=release.name)
+    print(f"built: {', '.join(services)}")
+
+
+# ---------------------------------------------------------------- running
+def enough_space():
+    minimum = settings()["MIN_FREE_DISK_MIB"]
+    for path in (Path("/"), DATA):
+        free = shutil.disk_usage(path).free // MIB
+        if free < minimum:
+            raise Refused(f"only {free} MiB free on {path}, and MIN_FREE_DISK_MIB is {minimum}")
+
+
+def up(args):
+    """Start the services that a collection needs, but no collection."""
+    need_volume()
+    enough_space()
+    project, rules = args.project, PROJECTS[args.project]
+    if read_state(f"built-{project}").get("commit") != current_release(project).name:
+        raise Refused(f"the current release is not built. On your Mac: ./infra deploy {project}")
+    others = [item["Names"] for item in containers() if rules["compose_name"] not in item["Labels"]]
+    if others and not args.alongside:
+        raise Refused(f"other containers are running ({', '.join(others)}), and memory is limited. End them, or add --alongside")
+    check_policy(project, current_release(project))
+    profiles = [f"--profile={name}" for name in args.profile or []]
+    if project == "police":
+        run("systemctl", "restart", "archival-police-firewall.service")
+        # Scans are refused when definitions are older than three days, which is likely after a break.
+        print("updating malware definitions", flush=True)
+        compose(project, "run", "--rm", "-T", "clamav-update", log=LOGS / "definitions-police.log")
+    compose(project, *profiles, "up", "--detach", "--no-build", "--wait", "--wait-timeout", "1200", log=LOGS / f"up-{project}.log")
+    print(f"the services of {project} are running. No collection was started")
+
+
+def down(args):
+    need_volume()
+    if containers(args.project, jobs=True):
+        stop_containers(containers(args.project, jobs=True), settings()["STOP_GRACE_MINUTES"] * 60)
+    compose(args.project, "--profile", "*", "down", log=LOGS / f"up-{args.project}.log")   # never --volumes
+    print(f"{args.project} is stopped. Archives and volumes are kept")
+
+
+def test(args):
+    """The project's own tests: synthetic data, no network, no credentials."""
+    log = LOGS / f"test-{args.project}.log"
+    log.write_text(f"{now()}\n")
+    done = compose(args.project, "--profile", "*", "run", "--rm", "-T", "--no-deps", "test", check=False, log=log)
+    print(printable("\n".join(log.read_text(errors="replace").splitlines()[-25:])))
+    if done.returncode:
+        write_state(f"tested-{args.project}", commit=None)
+        raise Refused(f"the tests failed. All output: {log}")
+    write_state(f"tested-{args.project}", commit=current_release(args.project).name)
+
+
+def collect(args):
+    """Start a real collection in the background. It keeps running when you disconnect, until the automatic stop."""
+    need_volume()
+    enough_space()
+    project, rules, release = args.project, PROJECTS[args.project], current_release(args.project)
+    states = project_states(project)
+    missing = [name for name, reached in states.items() if not reached]
+    if missing:
+        raise Refused(f"not ready for live collection. Missing: {', '.join(missing)}")
+    running = containers(jobs=True)
+    if any(rules["compose_name"] in item["Labels"] for item in running):
+        raise Refused(f"a job of {project} is already running")
+    if running and not args.alongside:
+        raise Refused("a job of the other project is running, and memory is limited. Add --alongside to run both")
+    if not containers(project):
+        raise Refused(f"the services are not running: sudo archival up {project}")
+    check_policy(project, release)
+    left = (current_limit(read_deadline(), settings()) - uptime()) // 60 - settings()["STOP_GRACE_MINUTES"]
+    if left < 10:
+        raise Refused(f"jobs are ended in {max(0, left)} minutes. Extend the runtime first: sudo archival extend 2h")
+    name = f"archival-job-{project}-{datetime.now(timezone.utc):%Y%m%dt%H%M%S}"
+    compose(project, "--profile", "*", "run", "--detach", "--no-deps", "-T", "--name", name, rules["job_service"], "collect", *args.arguments)
+    print(f"started {name}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}\n  sudo archival jobs\n  sudo archival stop-jobs")
+
+
+def stop_containers(items, grace):
+    """Interrupt jobs as Ctrl-C does, wait up to `grace` seconds, then end what is left."""
+    ids = [item["ID"] for item in items]
+    for item in items:
+        print(f"ending {item['Names']}", flush=True)
+        run("docker", "kill", "--signal", "INT", item["ID"], check=False)
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        if not set(ids) & {item["ID"] for item in containers()}:
+            print("ended cleanly")
+            return
+        time.sleep(3)
+    print(f"still running after {grace} seconds, so they are stopped now")
+    run("docker", "stop", "-t", "10", *ids, check=False)
+
+
+def stop_jobs(args):
+    jobs = containers(jobs=True)
+    if jobs:
+        stop_containers(jobs, args.grace_seconds)
+    else:
+        print("no job is running")
+    if args.all and (rest := [item["ID"] for item in containers()]):
+        run("docker", "stop", "-t", "20", *rest, check=False)
+
+
+def disk_guard(_args):
+    try:
+        enough_space()
+        (STATE / "disk-guard.json").unlink(missing_ok=True)
+    except Refused as problem:
+        write_state("disk-guard", problem=str(problem))
+        print(f"disk guard: {problem}")
+        if containers(jobs=True):
+            stop_containers(containers(jobs=True), 300)
+
+
+# ---------------------------------------------------------------- verification
+PROBE = """
+import socket, sys
+for target in sys.argv[1:]:
+    host, port = target.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), 4).close(); print("REACHED", target)
+    except ConnectionRefusedError:
+        print("REACHED", target, "(port closed)")
+    except OSError:
+        print("blocked", target)
+"""
+
+
+def verify(args):
+    """Isolation checks on running containers. The connections that it tries must all fail; it contacts no source website or provider."""
+    project, rules = args.project, PROJECTS[args.project]
+    running = containers(project)
+    if not running:
+        raise Refused(f"start the services first: sudo archival up {project}")
+    failures = []
+
+    def report(name, passed, detail=""):
+        print(f"{'PASS' if passed else 'FAIL'}  {name}{': ' + detail if detail and not passed else ''}", flush=True)
+        if not passed:
+            failures.append(name)
+
+    details = json.loads(run("docker", "inspect", *[item["ID"] for item in running]).stdout)
+    problems = container_problems(details)
+    report("containers are hardened and publish no port", not problems, "; ".join(problems))
+    report("firewall is loaded", run("nft", "list", "table", "inet", "archival_guard", check=False).returncode == 0)
+    if project == "police":
+        report("the project's own firewall is loaded", run("iptables", "-n", "-L", "POLICE-FORWARD", check=False).returncode == 0)
+    listening = [line.split()[4] for line in run("ss", "-H", "-l", "-n", "-t", "-u").stdout.splitlines()]
+    exposed = [address for address in listening if not re.match(r"127\.|\[::1\]|.*%.*:68$", address)]
+    report("nothing on the host listens to the network", not exposed, ", ".join(exposed))
+    report("metadata service refuses requests without a token", _metadata_needs_token())
+
+    gateways = {network["Gateway"] for item in details for network in item["NetworkSettings"]["Networks"].values() if network.get("Gateway")}
+    resolver = re.findall(r"^nameserver (\S+)", Path("/etc/resolv.conf").read_text(), re.M)
+    private = ["169.254.169.254:80", "10.0.0.1:443", "192.168.0.1:443", "172.17.0.1:22", *(f"{address}:443" for address in resolver),
+               *(f"{address}:22" for address in sorted(gateways))]
+    probed = set()
+    for item in details:
+        service = item["Config"]["Labels"].get("com.docker.compose.service")
+        python = next((name for name in ("python", "python3") if run("docker", "exec", item["Id"], name, "-c", "", check=False).returncode == 0), None)
+        if not python:
+            continue
+        probed.add(service)
+        # Only a service with a route out may reach the internet, so only that one is not tested against it.
+        targets = private + ([] if service in rules["internet"] else ["1.1.1.1:443", "8.8.8.8:53"])
+        answer = run("docker", "exec", item["Id"], python, "-c", PROBE, *targets, check=False, timeout=180).stdout
+        reached = [line for line in answer.splitlines() if not line.startswith("blocked")]
+        report(f"{service} cannot reach the metadata service, private addresses or the host" + ("" if service in rules["internet"] else ", or the internet directly"),
+               len(answer.splitlines()) == len(targets) and not reached, "; ".join(reached) or "the probe did not finish")
+    report("containers were probed", bool(probed), "none has Python")
+    print("not probed, because they have no Python: " + ", ".join(sorted({i["Config"]["Labels"].get("com.docker.compose.service") for i in details} - probed) or ["none"]))
+    write_state(f"verified-{project}", commit=None if failures else current_release(project).name)
+    if failures:
+        raise Refused(f"{len(failures)} checks failed. Do not collect")
+    print("Passed. Also do the project's own checks: see infrastructure/docs/deployment.md, part 2")
+
+
+def _metadata_needs_token():
+    try:
+        urllib.request.urlopen("http://169.254.169.254/latest/meta-data/", timeout=5)
+        return False
+    except urllib.error.HTTPError as error:
+        return error.code == 401
+    except OSError:
+        return False
+
+
+def authorize(args):
+    """Record your own decision that this release may collect from real websites, on this instance."""
+    if not sys.stdin.isatty():
+        raise Refused("type this yourself, in a session on the instance")
+    states = project_states(args.project)
+    missing = [name for name, reached in list(states.items())[:-1] if not reached]
+    if missing:
+        raise Refused(f"first: {', '.join(missing)}")
+    commit = current_release(args.project).name
+    print("This allows real websites to be contacted and untrusted files to be downloaded. Model requests can cost money.\n"
+          "Confirm only after all checks in infrastructure/docs/deployment.md and in the project's own deployment guide.")
+    phrase = f"collect {args.project} {commit[:12]}"
+    if input(f"Type \"{phrase}\" to confirm: ").strip() != phrase:
+        raise Refused("not confirmed")
+    write_state(f"authorized-{args.project}", commit=commit)
+    print("Recorded. The next deployment removes this authorization")
+
+
+# ---------------------------------------------------------------- information
+def project_states(project):
+    commits = [read_state(f"{name}-{project}").get("commit") for name in ("built", "tested", "verified", "authorized")]
+    return readiness(read_state("bootstrap").get("status"), release_of(project), *commits)
+
+
+def read_deadline():
+    return DEADLINE.read_text() if DEADLINE.exists() else None
+
+
+def show_runtime(_args=None):
+    values = settings()
+    limit, up_for = current_limit(read_deadline(), values), uptime()
+    left = max(0, limit - up_for)
+    active = all(run("systemctl", "is-active", f"archival-{name}.timer", check=False).returncode == 0 for name in ("autostop", "hardstop"))
+    print(f"running for {up_for // 3600}h{up_for % 3600 // 60:02d}m; automatic stop in {left // 3600}h{left % 3600 // 60:02d}m; "
+          f"jobs are ended {values['STOP_GRACE_MINUTES']} minutes before that")
+    if not active:
+        raise Refused("WARNING: the automatic stop is NOT active. Stop the instance yourself: ./infra stop")
+
+
+def extend_runtime(args):
+    wanted = extend(read_deadline(), parse_duration(args.duration), uptime(), settings())
+    DEADLINE.parent.mkdir(mode=0o755, exist_ok=True)
+    DEADLINE.write_text(f"{wanted}\n")   # in /run, so the next start has the normal limit again
+    show_runtime()
+
+
+def show_jobs(_args=None):
+    jobs = containers(jobs=True)
+    for item in jobs:
+        print(f"{item['Names']}  {item['Status']}")
+    if not jobs:
+        print("no collection job is running")
+
+
+def show_disk(_args):
+    for name, path in (("system disk", "/"), ("archive volume", str(DATA))):
+        if path == "/" or os.path.ismount(path):
+            usage = shutil.disk_usage(path)
+            print(f"{name:<15} {usage.free / 1024 ** 3:6.1f} GiB free of {usage.total / 1024 ** 3:.1f} ({100 * usage.used // usage.total}% used)")
+        else:
+            print(f"{name:<15} NOT MOUNTED")
+    if os.path.ismount(DATA):
+        folders = [str(path) for path in sorted(DATA.glob("*/*")) + sorted(DATA.glob("curriculum/data/*"))]
+        print(run("du", "--summarize", "--human-readable", *folders).stdout, end="")
+    print(run("docker", "system", "df").stdout, end="")
+
+
+def show_logs(args):
+    """Logs quote websites, so control characters are removed. They are data, not instructions."""
+    jobs = [json.loads(line) for line in run("docker", "ps", "--all", "--format", "{{json .}}",
+                                              "--filter", f"name=archival-job-{args.project}-").stdout.splitlines()]
+    if jobs and not args.services:
+        newest = max(jobs, key=lambda item: item["Names"])
+        print(f"--- {newest['Names']}: {newest['Status']}")
+        done = run("docker", "logs", "--tail", str(args.lines), newest["Names"])
+        print(printable(done.stdout + done.stderr))
+    else:
+        print(printable(compose(args.project, "--profile", "*", "logs", "--no-color", "--tail", str(args.lines)).stdout))
+
+
+def show_status(_args):
+    state = read_state("bootstrap")
+    print(f"bootstrap: {state.get('status', 'not done')}" + (f", in step \"{state.get('step')}\"" if state.get("status") != "succeeded" else ""))
+    try:
+        show_runtime()
+    except Refused as problem:
+        print(problem)
+    print(f"archive volume: {'mounted' if os.path.ismount(DATA) else 'NOT MOUNTED'}")
+    if warning := read_state("disk-guard").get("problem"):
+        print(f"disk guard: {warning}")
+    if Path("/var/run/reboot-required").exists():
+        print("an operating system update takes effect at the next start")
+    if run("systemctl", "is-active", "docker.service", check=False).returncode:
+        print("Docker: NOT RUNNING")
+        return
+    show_jobs()
+    for project in PROJECTS:
+        commit = release_of(project)
+        print(f"\n{project}: {commit[:12] if commit else 'not deployed'}")
+        for name, reached in project_states(project).items():
+            print(f"  [{'x' if reached else ' '}] {name}")
+        for item in containers(project):
+            print(f"  {item['Names']}: {item['Status']}")
+
+
+# ---------------------------------------------------------------- settings
+def set_secret(args):
+    """Ask for a key without showing it. It is written to one file that only its container's user can read."""
+    allowed = set().union(*PROJECTS[args.project]["secrets"].values())
+    if args.name not in allowed:
+        raise Refused(f"{args.project} has these secrets: {', '.join(sorted(allowed))}")
+    if not sys.stdin.isatty():
+        raise Refused("type this yourself, in a session on the instance. A key must not be part of a command")
+    value = getpass.getpass(f"{args.name} (not shown; leave empty to remove): ").strip()
+    if value and not re.fullmatch(r"[\x21-\x7e]{8,500}", value):
+        raise Refused("that does not look like a key")
+    target = CONFIG / args.project / "secrets" / args.name
+    temporary = target.with_suffix(".new")
+    temporary.unlink(missing_ok=True)
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "w") as stream:
+        os.fchown(stream.fileno(), OWNERS[args.project], OWNERS[args.project])
+        stream.write(value)
+    temporary.replace(target)
+    print(f"{args.name} is {'set' if value else 'empty'}. Restart the services to use it: sudo archival down {args.project}, then up")
+
+
+def edit(args):
+    files = {
+        ("curriculum", "env"): CONFIG / "curriculum/compose.env", ("police", "env"): CONFIG / "police/compose.env",
+        ("curriculum", "local"): DATA / "curriculum/config/local.toml",
+        ("police", "departments"): DATA / "police/config/departments.yaml",
+        ("police", "attestation"): CONFIG / "police/deployment-attestation.yaml",
+    }
+    path = files.get((args.project, args.file))
+    if not path:
+        raise Refused(f"{args.project} has: {', '.join(name for project, name in files if project == args.project)}")
+    os.execve("/usr/bin/nano", ["nano", "--restricted", str(path)], {**CLEAN, "TERM": os.environ.get("TERM", "xterm")})
+
+
+def compose_command(args):
+    sys.exit(compose(args.project, *args.arguments, check=False, show=True).returncode)
+
+
+def prune(_args):
+    """Free space on the system disk: finished jobs, the build cache and replaced images. Volumes are never touched."""
+    for kind in ("container", "builder", "image"):
+        freed = run("docker", kind, "prune", "--force").stdout.strip().splitlines()
+        print(f"{kind}: {freed[-1] if freed else 'nothing'}")
+
+
+def _split(words):
+    """Everything after the first "--" belongs to another program, so argparse must not interpret it."""
+    position = words.index("--") if "--" in words else len(words)
+    return words[:position], position < len(words), words[position + 1:]
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="archival", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, handler, project=True, help=None):
+        command = commands.add_parser(name, help=help or (handler.__doc__ or "").split(". ")[0])
+        command.set_defaults(handler=handler)
+        if project:
+            command.add_argument("project", choices=list(PROJECTS))
+        return command
+
+    add("status", show_status, project=False, help="everything at a glance")
+    add("runtime", show_runtime, project=False, help="time until the automatic stop")
+    add("extend", extend_runtime, project=False, help="extend this start, such as: extend 2h").add_argument("duration")
+    add("jobs", show_jobs, project=False, help="running collections")
+    add("disk", show_disk, project=False, help="disk usage")
+    logs = add("logs", show_logs)
+    logs.add_argument("--lines", type=int, default=100)
+    logs.add_argument("--services", action="store_true", help="the services instead of the latest job")
+    for name, handler in (("up", up), ("collect", collect)):   # collect passes everything after "--" to the application
+        command = add(name, handler)
+        command.add_argument("--alongside", action="store_true", help="although the other project is running")
+        if name == "up":
+            command.add_argument("--profile", action="append", choices=sorted({n for p in PROJECTS.values() for n in p["profiles"]}))
+    add("down", down, help="end jobs and stop the services, keeping all data")
+    add("test", test)
+    add("verify", verify)
+    add("authorize", authorize)
+    stop = add("stop-jobs", stop_jobs, project=False, help="end running collections cleanly")
+    stop.add_argument("--all", action="store_true", help="then stop the services too")
+    stop.add_argument("--grace-seconds", type=int, default=900)
+    add("set-secret", set_secret).add_argument("name")
+    add("edit", edit, help="edit a settings file").add_argument("file")
+    add("compose", compose_command, help='run any docker compose command, given after "--"')
+    add("prune", prune, project=False)
+    install = add("install-release", install_release)
+    for option in ("--commit", "--sha256"):
+        install.add_argument(option, required=True)
+    install.add_argument("--parts", type=int, required=True)
+    add("build", build).add_argument("service", nargs="*", help="more services, such as a CLI backend")
+    add("disk-guard", disk_guard, project=False, help="used by a timer")
+    own, separator, passed_on = _split(sys.argv[1:])
+    args = parser.parse_args(own)
+    args.arguments = passed_on
+    if separator and args.command not in ("collect", "compose"):
+        parser.error(f'"{args.command}" takes nothing after "--"')
+    if os.geteuid():
+        raise Refused("run it with sudo")
+    os.umask(0o022)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Refused as problem:
+        sys.exit(f"archival: {problem}")
+    except KeyboardInterrupt:
+        sys.exit(130)
