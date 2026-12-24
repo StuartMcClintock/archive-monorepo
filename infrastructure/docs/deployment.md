@@ -60,6 +60,9 @@ alternatives would be an open port or stored credentials. Ask whoever manages th
 
 Use no key and no real source until this is done. `[auto]` items are part of `./infra verify <project>`, which needs `./infra up <project>` first. Do the others by hand.
 
+Police only, before `up`: **E** `sudo archival edit police env`, and set `POLICE_ARCHIVE_LIVE=I-AM-AUTHORIZED-TO-COLLECT`. Its gateway refuses to start without it. The
+attestation and `archival authorize` still block every collection.
+
 **Network**
 
 - [ ] `[auto]` Nothing on the host listens to the network, and no container publishes a port
