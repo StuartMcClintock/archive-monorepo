@@ -79,6 +79,10 @@ agency never published.
 | [`../images/pins.conf`](../images/README.md) | Docker images by digest, shared with the curriculum project |
 | `secrets/openai_api_key`, `secrets/anthropic_api_key` | For API backends; each goes only to its broker |
 
+- **No limits.** `run.no_limits` is on, so pages, files, revisits, turns, tokens and time per
+  department are unlimited, whatever the settings below say. Add `--limits` to a `collect` command to
+  apply them, or set it to `false`. Download sizes, storage, request pacing and
+  `llm.broker_token_ceiling` always apply.
 - **Limits.** `limits` holds the per-department defaults, and a department can override them up to
   `hard_limits`. Raise a hard limit deliberately; if you raise `max_download_bytes`, keep the clamd
   limits in `docker/clamd.conf` above it.

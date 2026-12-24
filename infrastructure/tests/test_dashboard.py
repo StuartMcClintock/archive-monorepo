@@ -48,7 +48,8 @@ def build(base):
             add(f"Calls for service {year}-{number:02}", b"%PDF " + bytes([month]) * (90_000 + month * 700), dates=(f"{year}-{number:02}-01", f"{year}-{number:02}-{last}"),
                 texts=[("text.txt", f"Call log\n{year}-{number:02}-03 14:20 TRAFFIC STOP Castro St\n")])
     add(EVIL, b"<html>", "html", texts=[("text.txt", EVIL * 3)])
-    add("Scanned log", b"%PDF scan" * 900, state="unsupported", extraction_detail="no_text_layer")
+    add("Scanned log", b"%PDF scan" * 900, state="unsupported", extraction_detail="no_text_layer", coverage_certainty="uncertain", coverage_guess={"start": "2026-10-01", "end": "2026-10-31"},
+        coverage_clues=["path: " + EVIL], found_through=["Quarter 4", EVIL])
     add("Summary table", b"PK" * 9000, "xlsx", texts=[("sheet-01.csv", f'Date,Type\n2026-01-02,"{EVIL.replace(chr(34), "")}"\n')])
     run = archive / "runs" / PULL
     for name in ("department-results", "logs"):
@@ -153,6 +154,15 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("August 2026: 15 of 31 days, 1 file", text)
         self.assertNotIn("pending_domain_approval (host)", text)   # it is in the table of what was not saved
         self.assertNotIn("October 2026", text)   # nothing covers it, so the month is empty
+
+    def test_how_certain_a_period_is(self):
+        scan = self.entries[-2]["version_id"]
+        text = self.page(f"/file?id={scan}")
+        for expected in ("perhaps 2026-10-01 to 2026-10-31", "uncertain", "path: &lt;script&gt;", "Quarter 4 &lsaquo; &lt;script&gt;"):
+            self.assertIn(expected, text)
+        self.assertIn("1 file has an uncertain period", self.page(f"/pull?id={PULL}"))
+        self.assertIn(scan, self.page("/files?certainty=uncertain"))
+        self.assertNotIn(scan, self.page("/files?month=2026-10"))   # a guess does not count
 
     def test_filters_and_search(self):
         def count(address):

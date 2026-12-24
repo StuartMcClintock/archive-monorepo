@@ -106,6 +106,17 @@ class AgentState:
         self.focus, self.focus_offset = record.id, None
         return record
 
+    def path_to(self, link: LinkRecord) -> list[str]:
+        """What the opened pages on the way to a link are called, the nearest first."""
+        names: list[str] = []
+        seen: set[str] = set()
+        while link.page_id and link.page_id not in seen:
+            seen.add(link.page_id)
+            page = self.pages[link.page_id]
+            link = self.links[page.link_id]
+            names += [link.link.text, link.link.row or "", link.link.heading or "", page.page.title]
+        return list(dict.fromkeys(name for name in names if name))[:20]
+
     def unhandled(self, page: PageRecord) -> list[LinkRecord]:
         return [
             self.links[link_id] for link_id in page.link_ids if self.links[link_id].status == NEW

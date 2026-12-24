@@ -68,9 +68,22 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
 - **Retries, concurrency and totals live in one place** (`llm/session.py`), shared by all departments. A
   failure that no other request could avoid stops model access for the whole run.
 - **The collector asks clamd directly.** A compromised parser cannot forge a clean verdict.
-- **Dates need evidence.** A proposed period is kept only if a deterministic parser reads the same
-  dates in the link text, filename, row or heading. That text is stored as `date_evidence`.
-  Ambiguous numeric dates are read in US order. Fiscal years stay unknown.
+- **Periods come from several clues, weighed by fixed rules** (`documents/period.py`): the link's own
+  words, the names of the pages opened to reach it, a period stated near the top of the document, and
+  the dates of its entries. The model suggests a period and says why, but a suggestion alone is only
+  ever a guess. The document's text is read by the collector and never sent to the model.
+
+  | `coverage_certainty` | Meaning |
+  | --- | --- |
+  | `confirmed` | A full period is stated, and the dates of the entries agree |
+  | `likely` | Combined from several clues, or only stated, or only observed in the entries |
+  | `uncertain` | Weak or contradictory clues. Stored as `coverage_guess`, never counted as covered |
+  | `unknown` | No usable date |
+
+  `coverage_clues` lists what was read, and `found_through` the path. "Confirmed" means that a website
+  and its document agree, not that the records are complete. Ambiguous numeric dates are read in US
+  order. Fiscal years stay unknown. `police-archive periods [--dry-run]` works out the periods of
+  archived files again, offline; the files keep their names and folders, because handoffs refer to them.
 - **Immutable handoff files.** Files that later runs rewrite, such as `sources.json`, are excluded
   so that checksums stay valid.
 
