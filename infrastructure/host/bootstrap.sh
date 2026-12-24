@@ -131,7 +131,7 @@ for name in anthropic_api_key openai_api_key brave_api_key; do secret /etc/archi
 for name in anthropic_api_key openai_api_key; do secret /etc/archival/police/secrets/$name 10005; done
 
 step "install the archival command"
-install -m 0644 "$here/host_core.py" /usr/local/lib/archival/host_core.py
+install -m 0644 "$here/host_core.py" "$here/archive_data.py" /usr/local/lib/archival/
 install -m 0755 "$here/archival" /usr/local/sbin/archival
 systemctl enable --now archival-disk-guard.timer
 systemctl enable archival-police-firewall.service
