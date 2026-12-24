@@ -127,7 +127,7 @@ class SingleDepartmentTests(RunCase):
         self.assertIn("actual charge not reported", text)
 
     async def test_unreported_usage_still_counts_against_the_budget(self) -> None:
-        self.configuration = self.make_configuration(token_budget=10_000)
+        self.configuration = self.make_configuration(token_budget=5_000)
         self.model.choose = lambda seen: []
 
         async def silent(observation: str) -> Decision:

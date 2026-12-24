@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from police_archive.agent.relevance import looks_relevant
-from police_archive.config import Department, Limits, Mode
+from police_archive.config import UNLIMITED, Department, Limits, Mode
 from police_archive.fetch.html import ParsedLink, ParsedPage, url_filename
 from police_archive.network.url_policy import host_of
 
@@ -39,6 +39,10 @@ class LinkRecord:
         return url_filename(self.link.url)
 
 
+def _remaining(limit: int, used: int) -> int | str:
+    return "unlimited" if limit == UNLIMITED else limit - used
+
+
 @dataclass
 class PageRecord:
     id: str
@@ -58,6 +62,7 @@ class AgentState:
     source_ids: list[str] = field(default_factory=list)
     focus: str | None = None
     focus_offset: int | None = None
+    viewed: set[tuple[str, int]] = field(default_factory=set)
     recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=30))
     pages_used: int = 0
     files_used: int = 0
@@ -144,9 +149,9 @@ class AgentState:
                 "to": department.collect_to.isoformat() if department.collect_to else None,
             },
             "remaining": {
-                "turns": self.limits.max_agent_steps - self.steps_used,
-                "pages": self.limits.max_pages - self.pages_used,
-                "files": self.limits.max_files - self.files_used,
+                "turns": _remaining(self.limits.max_agent_steps, self.steps_used),
+                "pages": _remaining(self.limits.max_pages, self.pages_used),
+                "files": _remaining(self.limits.max_files, self.files_used),
             },
             "outcomes_so_far": dict(sorted(outcome_counts.items())),
             "starting_points": [_describe(self.links[item]) for item in self.source_ids[:40]],

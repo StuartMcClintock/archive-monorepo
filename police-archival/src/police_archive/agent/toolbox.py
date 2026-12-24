@@ -11,11 +11,11 @@ from police_archive.agent.relevance import out_of_scope
 from police_archive.agent.state import ARCHIVED, NEW, UNAPPROVED, AgentState, LinkRecord
 from police_archive.documents.dates import verify_span
 from police_archive.fetch.client import Fetched, FetchError
-from police_archive.fetch.html import parse_page
+from police_archive.fetch.html import ParsedPage, parse_page
 from police_archive.fetch.retry import with_retries
 from police_archive.models import Classification, OutcomeStatus, ResourceOutcome
 from police_archive.network.url_policy import host_of
-from police_archive.orchestration.acquire import AcquireRequest, Acquirer
+from police_archive.orchestration.acquire import AcquireRequest, Acquirer, UnopenedPage
 from police_archive.util import clean_metadata
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
@@ -48,6 +48,8 @@ class Toolbox:
             if call.page_id not in self._state.pages:
                 return False, "unknown_page_id"
             self._state.focus, self._state.focus_offset = call.page_id, call.offset
+            if call.offset < max(1, len(self._state.pages[call.page_id].link_ids)):
+                self._state.viewed.add((call.page_id, call.offset))
             return True, "shown_as_current_page"
 
         link = self._state.links.get(getattr(call, "link_id", ""))
@@ -94,15 +96,30 @@ class Toolbox:
         declared = (fetched.content_type or "").split(";", 1)[0].strip().lower()
         if declared not in _HTML_TYPES:
             return False, "not_a_page_use_download_document"
+        page_id, parsed = self._add_page(link, fetched, data)
+        if parsed.requires_javascript and link.id in state.source_ids:
+            self._report_unsupported(link, "requires_javascript")
+        return True, f"page:{page_id}"
+
+    def _add_page(
+        self, link: LinkRecord, fetched: Fetched, data: bytes
+    ) -> tuple[str, ParsedPage]:
+        state = self._state
         parsed = parse_page(data, fetched.final_url, fetched.content_type)
         page = state.add_page(link, fetched.final_url, parsed, self._archive.sources.documents)
         if link.status == NEW:
             link.status = "opened"
         self._note_archived(page.link_ids)
         self._acquirer.log.write("page", url=fetched.final_url, count=len(page.link_ids))
-        if parsed.requires_javascript and link.id in state.source_ids:
-            self._report_unsupported(link, "requires_javascript")
-        return True, f"page:{page.id}"
+        return page.id, parsed
+
+    def progress(self) -> tuple[int, ...]:
+        """Grows only when a turn finds something new, so repeated calls do not count."""
+        sources = self._archive.sources
+        return (
+            len(self._state.pages), len(self._state.viewed), len(self._acquirer.outcomes),
+            len(sources.collection_pages), len(sources.pending_domains),
+        )
 
     async def _read_page(self, url: str) -> tuple[Fetched, bytes]:
         data = bytearray()
@@ -147,6 +164,9 @@ class Toolbox:
             classification=Classification(call.classification),
             label=link.link.text,
             discovered_on=self._found_on(link),
+            unopened=link.link.kind == "page_or_unknown"
+            and link.id not in state.source_ids
+            and all(page.link_id != link.id for page in state.pages.values()),
         )
         notes = self._apply_dates(request, link, call)
         department = state.department
@@ -159,7 +179,14 @@ class Toolbox:
         if state.files_used >= state.limits.max_files:
             return False, "file_budget_exhausted"
         state.files_used += 1
-        outcome = await self._acquirer.acquire(request)
+        try:
+            outcome = await self._acquirer.acquire(request)
+        except UnopenedPage as page:
+            # It counts as a page. Its links are now visible, without a second request for it.
+            state.files_used -= 1
+            state.pages_used += 1
+            page_id, _ = self._add_page(link, page.fetched, page.data)
+            return True, f"not_a_file_opened_as_page:{page_id}"
         link.status = outcome.status.value
         ok = outcome.status in (OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED)
         return ok, ";".join([f"{outcome.status.value}:{outcome.code}", *notes])
