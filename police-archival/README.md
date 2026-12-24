@@ -16,8 +16,8 @@ Collected: calls-for-service logs, dispatch logs, released historical CAD record
 datasets, and combined incident/call logs that contain calls for service.
 
 Not collected: arrest-only logs, case reports, scanner audio, live feeds, news, or anything behind a
-login. The collector does not discover departments, bypass access controls,
-normalize incidents, search for people, compress files or upload to the cloud. Agency redactions are
+login. The collector does not discover departments, bypass access
+controls, normalize incidents, search for people, compress files or upload to the cloud. Agency redactions are
 preserved as published.
 
 A source that needs JavaScript or an unsupported format is recorded as unsupported, not worked
@@ -28,6 +28,10 @@ around.
 [`registry/`](registry/README.md) is a local database of 19,645 US law enforcement agencies, built from FBI,
 Census Bureau and .gov data, with an official website for many of them. It prints entries to review for
 `departments.yaml`. It needs only Python 3.9 or later, and the collector never uses it.
+
+Two more agents can prepare a collection. The **finder** searches the web for missing websites, and the
+**scout** maps which records a department publishes, and where. Both only propose, and you decide:
+[docs/discovery.md](docs/discovery.md).
 
 ```sh
 python3 -m registry update                       # once: download the sources and build
@@ -73,6 +77,7 @@ archive/
       manifest.jsonl one line per preserved version, with all metadata
   runs/<run-id>/     summary.md  summary.json  department-results/  logs/
   handoff/<department-id>/<collection-id>.json
+  maps/              what the scout saw on each website
   archive-index.sqlite
 ```
 
@@ -90,6 +95,7 @@ agency never published.
 | `.env` | Archive location, LLM selection, live switch. No secrets |
 | [`../images/pins.conf`](../images/README.md) | Docker images by digest, shared with the curriculum project |
 | `secrets/openai_api_key`, `secrets/anthropic_api_key` | For API backends; each goes only to its broker |
+| `secrets/brave_api_key` | Only for the finder; goes only to its lookup service |
 
 - **Limits.** `limits` holds the per-department defaults, and a department can override them up to
   `hard_limits`. Raise a hard limit deliberately; if you raise `max_download_bytes`, keep the clamd
@@ -167,6 +173,7 @@ software's decisions; they say nothing about real malware or about a host's isol
 ## Documentation
 
 - [Agency registry](registry/README.md)
+- [Finding websites and mapping records](docs/discovery.md)
 - [Architecture and decisions](docs/architecture.md)
 - [Security model and remaining risks](docs/security.md)
 - [Deployment and verification](docs/deployment.md)

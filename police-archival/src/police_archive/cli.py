@@ -15,12 +15,16 @@ from typing import Any
 from police_archive.config import (
     ConfigError,
     Configuration,
+    Department,
     Mode,
     load_configuration,
     load_settings,
 )
 from police_archive.documents.scanner import ClamdScanner, ScannerError
 from police_archive.fetch.client import FetchError, GatewayClient
+from police_archive.finder.client import LookupClient
+from police_archive.finder.models import Proposal
+from police_archive.finder.runner import load_agencies, run_finder, tried_before
 from police_archive.llm.base import LlmError
 from police_archive.llm.client import BrokerClient
 from police_archive.llm.contract import (
@@ -31,11 +35,14 @@ from police_archive.llm.contract import (
     llm_arguments,
     resolve_llm,
 )
+from police_archive.llm.roles import AgentName
 from police_archive.llm.session import RunModel
 from police_archive.models import DepartmentSources
 from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.runner import RunLockedError, run_collection
 from police_archive.processing.client import ProcessorError, SpoolExtractor
+from police_archive.scout.models import DepartmentMap
+from police_archive.scout.runner import MAPS, run_scout
 from police_archive.security.preflight import (
     SecurityConfigurationError,
     collector_problems,
@@ -72,6 +79,24 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
     add_llm_arguments(collect)
 
+    scout = add("scout", "Map where departments publish records (live). No downloads.")
+    scout.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    scout.add_argument("--workers", type=int)
+    scout.add_argument("--again", action="store_true", help="Include departments with a map.")
+    scout.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
+    scout.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
+    add_llm_arguments(scout)
+
+    find = add(
+        "find-websites", "Search for the websites of the agencies in agencies.json (live).",
+        departments=False,
+    )
+    find.add_argument("--limit", type=int, help="Stop after this many agencies.")
+    find.add_argument("--again", action="store_true", help="Include agencies tried before.")
+    find.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
+    find.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
+    add_llm_arguments(find)
+
     preflight = add("preflight", "Run every live-mode check without collecting anything.")
     preflight.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
     add_llm_arguments(preflight)
@@ -84,14 +109,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 class LiveServices:
-    """Connections to the four isolated services the collector depends on."""
+    """Connections to the four isolated services the collector depends on. The scout needs two."""
 
-    def __init__(self, configuration: Configuration, llm: LlmConfig) -> None:
+    def __init__(
+        self, configuration: Configuration, llm: LlmConfig, agent: AgentName = "collector"
+    ) -> None:
+        self._agent = agent
         settings = configuration.settings
         services = settings.services
         self._configuration = configuration
         self.gateway = GatewayClient.connect(services.gateway_url)
-        self.broker = BrokerClient.connect(services.llm_broker_url, llm)
+        self.broker = BrokerClient.connect(services.llm_broker_url, llm, agent)
         self.authentication: str | None = None
         self.scanner = ClamdScanner(
             services.clamd_socket, timedelta(hours=services.max_definition_age_hours)
@@ -113,6 +141,8 @@ class LiveServices:
             self.authentication = await self.broker.check()
         except LlmError as exc:
             problems.append(f"LLM broker check failed: {exc}")
+        if self._agent != "collector":
+            return problems
         try:
             await self.scanner.check_ready()
         except ScannerError as exc:
@@ -141,17 +171,24 @@ def _show_llm(llm: LlmConfig) -> None:
         print(f"  billing warning: {warning}")
 
 
-async def _preflight(
-    configuration: Configuration, attestation: Path, llm: LlmConfig
-) -> LiveServices:
-    """Return connected services, or raise with every problem found."""
+def _check_environment(attestation: Path, llm: LlmConfig) -> None:
     require_live_opt_in(os.environ)
     _show_llm(llm)
     problems = collector_problems(attestation, cli_backend=llm.backend == "cli")
     if problems:
         # Do not contact any service from an environment that already failed.
         raise SecurityConfigurationError(problems)
-    services = LiveServices(configuration, llm)
+
+
+async def _preflight(
+    configuration: Configuration,
+    attestation: Path,
+    llm: LlmConfig,
+    agent: AgentName = "collector",
+) -> LiveServices:
+    """Return connected services, or raise with every problem found."""
+    _check_environment(attestation, llm)
+    services = LiveServices(configuration, llm, agent)
     problems = await services.problems()
     if problems:
         await services.aclose()
@@ -160,17 +197,22 @@ async def _preflight(
     return services
 
 
+def _selected(configuration: Configuration, wanted: list[str] | None) -> list[Department]:
+    departments = configuration.departments
+    if not wanted:
+        return departments
+    unknown = set(wanted) - {department.id for department in departments}
+    if unknown:
+        raise ConfigError(f"unknown department id: {', '.join(sorted(unknown))}")
+    return [item for item in departments if item.id in wanted]
+
+
 async def _collect(args: argparse.Namespace) -> int:
     if not args.live:
         raise SecurityConfigurationError(["live collection requires the --live flag"])
     require_live_opt_in(os.environ)
     configuration = load_configuration(args.settings, args.config)
-    departments = configuration.departments
-    if args.department:
-        unknown = set(args.department) - {department.id for department in departments}
-        if unknown:
-            raise ConfigError(f"unknown department id: {', '.join(sorted(unknown))}")
-        departments = [item for item in departments if item.id in args.department]
+    departments = _selected(configuration, args.department)
     llm = resolve_llm(llm_arguments(args), os.environ, configuration.settings.llm)
     services = await _preflight(configuration, args.attestation, llm)
     no_limits = configuration.settings.run.no_limits if args.limits is None else not args.limits
@@ -199,6 +241,97 @@ async def _collect(args: argparse.Namespace) -> int:
         print("archived files are kept; fix the cause and run again to continue", file=sys.stderr)
         return 4
     return 1 if any(d["status"] == "failed" for d in summary["departments"].values()) else 0
+
+
+async def _scout(args: argparse.Namespace) -> int:
+    if not args.live:
+        raise SecurityConfigurationError(["a live survey requires the --live flag"])
+    require_live_opt_in(os.environ)
+    configuration = load_configuration(args.settings, args.config)
+    departments = _selected(configuration, args.department)
+    llm = resolve_llm(llm_arguments(args), os.environ, configuration.settings.llm)
+    services = await _preflight(configuration, args.attestation, llm, "scout")
+    model = RunModel(
+        services.broker,
+        llm,
+        authentication=services.authentication,
+        max_retry_after=configuration.settings.limits.max_retry_after_seconds,
+    )
+
+    def report(found: DepartmentMap) -> None:
+        kinds = ", ".join(sorted({item.kind for item in found.documents})) or "no records seen"
+        print(f"{found.department_id}: {found.status} ({found.stop_reason}); {kinds}", flush=True)
+
+    try:
+        maps = await run_scout(
+            configuration, departments, services.gateway, model,
+            workers=args.workers, again=args.again, report=report,
+        )
+    finally:
+        await services.aclose()
+    archive = configuration.settings.storage.archive_dir
+    tokens = sum(found.tokens for found in maps)
+    print(f"{len(maps)} of {len(departments)} department(s) surveyed, {tokens} tokens")
+    print(f"maps are in {archive / MAPS}. Review them with the registry: registry/README.md")
+    return _halted(model)
+
+
+async def _find_websites(args: argparse.Namespace) -> int:
+    if not args.live:
+        raise SecurityConfigurationError(["a live search requires the --live flag"])
+    require_live_opt_in(os.environ)
+    settings = load_settings(args.settings)
+    folder = settings.finder.folder
+    agencies = load_agencies(folder / "agencies.json")
+    settled = set() if args.again else tried_before(folder / "results")
+    agencies = [agency for agency in agencies if agency.ori not in settled][: args.limit]
+    if not agencies:
+        print("every agency in the list was tried before; use --again to repeat")
+        return 0
+    llm = resolve_llm(llm_arguments(args), os.environ, settings.llm)
+    _check_environment(args.attestation, llm)
+    broker = BrokerClient.connect(settings.services.llm_broker_url, llm, "finder")
+    lookup = LookupClient.connect(settings.services.lookup_url)
+    problems = []
+    try:
+        try:
+            authentication = await broker.check()
+        except LlmError as exc:
+            problems.append(f"LLM broker check failed: {exc}")
+        try:
+            await lookup.check()
+        except FetchError as exc:
+            problems.append(f"lookup service check failed: {exc.code}")
+        if problems:
+            raise SecurityConfigurationError(problems)
+        model = RunModel(
+            broker,
+            llm,
+            authentication=authentication,
+            max_retry_after=settings.limits.max_retry_after_seconds,
+        )
+        path, results = await run_finder(
+            settings, agencies, lookup, model, folder / "results",
+            report=lambda item: print(
+                f"{item.ori}: {item.url if isinstance(item, Proposal) else 'not found'}", flush=True
+            ),
+        )
+    finally:
+        await broker.aclose()
+        await lookup.aclose()
+    print(f"{len(results.proposals)} proposed, {len(results.not_found)} not found")
+    print(f"results are in {path}. Add them to the registry, which checks them again")
+    if results.stopped_by:
+        print(f"stopped early: {results.stopped_by}", file=sys.stderr)
+        return 4
+    return 0
+
+
+def _halted(model: RunModel) -> int:
+    if model.halted is None:
+        return 0
+    print(f"model access stopped the run early: {model.halted.label}", file=sys.stderr)
+    return 4
 
 
 async def _check(args: argparse.Namespace) -> int:
@@ -260,6 +393,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         match args.command:
+            case "scout":
+                return asyncio.run(_scout(args))
+            case "find-websites":
+                return asyncio.run(_find_websites(args))
             case "collect":
                 return asyncio.run(_collect(args))
             case "preflight":

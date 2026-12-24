@@ -1,17 +1,17 @@
 """Build data/registry.sqlite from the downloaded files, and read it."""
 
-import csv
 import json
 import os
 import re
 import sqlite3
 from pathlib import Path
 
-from registry import check, match, sources
+from registry import check, findings, match, sources
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ.get("POLICE_REGISTRY_DIR", ROOT / "data" / "registry"))
-CURATED = Path(__file__).with_name("curated_websites.csv")
+FINDINGS = Path(__file__).with_name("findings.csv")
+MAPS = DATA / "maps"  # What the scout left for each agency, by ORI.
 
 CHECKS = "website_checks.json"
 # Check results, best first. "unconfirmed" answers, but its title does not name the place.
@@ -39,25 +39,20 @@ CREATE TABLE website (
   checked_on TEXT, title TEXT,
   PRIMARY KEY (ori, rank)
 );
+CREATE TABLE finding (           -- registry/findings.csv: see findings.py
+  ori TEXT NOT NULL REFERENCES agency, url TEXT NOT NULL, host TEXT NOT NULL, use TEXT NOT NULL,
+  status TEXT NOT NULL, evidence_url TEXT NOT NULL, found_by TEXT NOT NULL, checked_on TEXT,
+  note TEXT
+);
+CREATE INDEX finding_ori ON finding (ori);
 CREATE VIEW agencies AS
-  SELECT a.*, w.url AS website, w.source AS website_source, w.certainty AS website_certainty,
+  SELECT a.*, (SELECT url FROM finding f WHERE f.ori = a.ori AND f.use = 'police_page'
+    AND f.status = 'approved') AS police_page,
+    w.url AS website, w.source AS website_source, w.certainty AS website_certainty,
     w.check_status AS website_check
   FROM agency a LEFT JOIN website w ON w.ori = a.ori AND w.rank = 1
     AND w.check_status NOT IN ('elsewhere', 'unreachable');
 """
-
-
-def read_curated(path):
-    """Websites that a person or an agent found, with the page that proves each one."""
-    curated = {}
-    with open(path, encoding="utf-8", newline="") as stream:
-        for number, row in enumerate(csv.DictReader(stream), 2):
-            site = match.website(row["url"])
-            if not site or not match.website(row["evidence_url"]) or not row["found_by"]:
-                raise sources.SourceError(
-                    f"{path.name} line {number}: needs a usable url, evidence_url and found_by")
-            curated.setdefault(row["ori"], []).append((site, row))
-    return curated
 
 
 def _ranked(sites, checks):
@@ -99,16 +94,16 @@ def check_websites(folder=DATA, state=None, limit=200, again=False, log=print):
     build(folder, log=log)
 
 
-def build(folder=DATA, curated_path=CURATED, refresh=False, log=print):
+def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print):
     """Rebuild the database. The old one is replaced only if everything succeeds."""
     records = sources.download(folder / "raw", refresh, log)
     agencies = sources.read_agencies(folder / "raw")
     units = sources.read_governments(folder / "raw")
     domains = sources.read_domains(folder / "raw")
-    curated = read_curated(curated_path)
-    unknown = set(curated) - set(agencies)
+    found = findings.read(findings_path)
+    unknown = {row["ori"] for row in found} - set(agencies)
     if unknown:
-        raise sources.SourceError(f"{curated_path.name}: unknown ORI {', '.join(sorted(unknown))}")
+        raise sources.SourceError(f"{findings_path.name}: unknown ORI {', '.join(sorted(unknown))}")
 
     checks = json.loads((folder / CHECKS).read_text()) if (folder / CHECKS).exists() else {}
 
@@ -120,6 +115,12 @@ def build(folder=DATA, curated_path=CURATED, refresh=False, log=print):
             database.executescript(SCHEMA)
             database.executemany(
                 "INSERT INTO source VALUES (:file, :url, :retrieved_at, :sha256)", records)
+            database.executemany(
+                "INSERT INTO finding VALUES (:ori, :url, :host, :use, :status, :evidence_url, "
+                ":found_by, :checked_on, :note)", found)
+            decided = {}
+            for row in found:
+                decided.setdefault(row["ori"], []).append(row)
             for agency, certainty, unit, note, sites in match.link(agencies, units, domains):
                 unit = unit or {}
                 database.execute(
@@ -129,10 +130,15 @@ def build(folder=DATA, curated_path=CURATED, refresh=False, log=print):
                      agency.get("longitude"), certainty, note, unit.get("CENSUS_ID_PID6"),
                      unit.get("UNIT_NAME"), unit.get("CITY"), int(unit.get("POPULATION") or 0)
                      or None))
-                sites = [{"url": url, "host": host, "source": "curated", "certainty": "curated",
-                          "evidence": row["evidence_url"], "checked_on": row["checked_on"],
-                          "check_status": "confirmed"}
-                         for (url, host), row in curated.get(agency["ori"], [])] + sites
+                mine = [row for row in decided.get(agency["ori"], ()) if row["use"] == "website"]
+                refused = {row["host"].removeprefix("www.") for row in mine
+                           if row["status"] == "rejected"}
+                # Proposals are left out: until somebody approves one, it is not a website.
+                sites = [{"url": row["url"], "host": row["host"], "source": "curated",
+                          "certainty": "curated", "evidence": row["evidence_url"],
+                          "checked_on": row["checked_on"], "check_status": "confirmed"}
+                         for row in mine if row["status"] == "approved"] + [
+                    site for site in sites if site["host"].removeprefix("www.") not in refused]
                 for rank, site in enumerate(_ranked(sites, checks), 1):
                     database.execute(
                         "INSERT INTO website VALUES (:ori, :rank, :url, :host, :listed_url, "
@@ -180,6 +186,28 @@ class Registry:
         sites = self.rows("SELECT * FROM website WHERE ori = ? ORDER BY rank", [ori.upper()])
         return found[0], sites
 
+    def findings(self, ori=None, status=None, state=None):
+        return self.rows(
+            "SELECT f.*, a.name, a.state FROM finding f JOIN agency a USING (ori) "
+            "WHERE (?1 IS NULL OR f.ori = ?1) AND (?2 IS NULL OR f.status = ?2) "
+            "AND (?3 IS NULL OR a.state = ?3) "
+            "ORDER BY a.population DESC NULLS LAST, f.ori, f.use DESC", [ori, status, state])
+
+    def missing(self, state=None, limit=50):
+        """The largest city and county agencies without a usable website or an open proposal."""
+        rows = self.rows(
+            "SELECT * FROM agencies a WHERE type IN ('City', 'County') AND website IS NULL "
+            "AND (?1 IS NULL OR state = ?1) AND NOT EXISTS (SELECT 1 FROM finding f "
+            "WHERE f.ori = a.ori AND f.use = 'website' AND f.status = 'proposed') "
+            "ORDER BY population DESC NULLS LAST, ori LIMIT ?2", [state, limit])
+        return {"schema_version": 1, "agencies": [
+            {"ori": row["ori"], "name": row["name"], "type": row["type"],
+             "place": match.split_kind(match.place_of(row["name"]))[0],
+             "counties": row["counties"], "state": row["state"],
+             "rejected_hosts": [found["host"] for found in self.findings(row["ori"], "rejected")
+                                if found["use"] == "website"]}
+            for row in rows]}
+
     def coverage(self):
         return self.rows(
             "SELECT type, count(*) AS agencies, count(website) AS with_website, "
@@ -189,8 +217,11 @@ class Registry:
             "FROM agencies GROUP BY type ORDER BY agencies DESC")
 
 
-def draft(agency, sites):
-    """An entry for config/departments.yaml, for a person to review. JSON strings are valid YAML."""
+def draft(agency, sites, found=()):
+    """An entry for config/departments.yaml, for a person to review. JSON strings are valid YAML.
+
+    `found` are the agency's findings. Only approved ones are used.
+    """
     usable = [site for site in sites if site["check_status"] in USABLE]
     if not usable:
         raise sources.SourceError(f"{agency['ori']} has no usable website")
@@ -205,7 +236,13 @@ def draft(agency, sites):
         bare = site["host"].removeprefix("www.")
         # Only a plain domain has a www twin: not "police.example.gov".
         hosts += [site["host"]] + ([bare, "www." + bare] if bare.count(".") == 1 else [])
-    hosts = list(dict.fromkeys(hosts))
+    approved = {use: [row for row in found if row["use"] == use and row["status"] == "approved"]
+                for use in findings.USES}
+    pages = approved["records_page"] + approved["police_page"]
+    hosts = list(dict.fromkeys(hosts + [page["host"] for page in pages]))
+    outside = [row for row in approved["outside_host"] if row["host"] not in hosts
+               and match.website(row["evidence_url"])[1] in hosts]
+    seeds = list(dict.fromkeys(row["url"] for row in [*pages, *sites]))
     kind = {"City": "municipal_police", "County": "county_agency"}.get(agency["type"], "other")
     city = agency["city"] or agency["name"]
     lines = [f"  # Registry match: {agency['match']}, {agency['government'] or 'no government'}."]
@@ -219,6 +256,11 @@ def draft(agency, sites):
               f"    city: {json.dumps(city.title())}",
               f"    state: {json.dumps(agency['state'])}",
               f"    agency_type: {kind}", "    seed_urls:"]
-    lines += [f"      - {json.dumps(site['url'])}" for site in sites]
+    lines += [f"      - {json.dumps(url)}" for url in seeds]
     lines += ["    approved_hosts:"] + [f"      - {json.dumps(host)}" for host in hosts]
+    if outside:
+        lines.append("    third_party_hosts:")
+    for row in outside:
+        lines += [f"      - host: {json.dumps(row['host'])}",
+                  f"        linked_from: {json.dumps(match.website(row['evidence_url'])[0])}"]
     return "\n".join(lines)

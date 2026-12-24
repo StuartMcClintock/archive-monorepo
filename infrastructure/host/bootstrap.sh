@@ -119,6 +119,8 @@ chmod 0700 $data
 install -d -m 0750 -o $curriculum_id -g $curriculum_id $data/curriculum $data/curriculum/evaluation $data/curriculum/data $data/curriculum/data/{archive,quarantine,state,raw,curated,reports,reports/collection}
 install -d -m 0755 -o root -g root $data/curriculum/config $data/police $data/police/config
 install -d -m 0755 -o 10001 -g 10001 $data/police/archive $data/police/quarantine   # the collector's user
+install -d -m 0755 -o root -g root $data/police/finder   # holds agencies.json, which only you edit
+install -d -m 0755 -o 10010 -g 10010 $data/police/finder/results   # the finder's user
 install -d -m 0755 $data/police/previous   # what "archival data" sets aside
 install -d -m 0755 /opt/archival/releases /opt/archival/current
 for project in curriculum police; do
@@ -129,7 +131,7 @@ done
 # Compose needs the files to exist. They are empty until ./infra connect and "archival set-secret".
 secret() { [[ -e $1 ]] || install -m 0400 -o "$2" -g "$2" /dev/null "$1"; }
 for name in anthropic_api_key openai_api_key brave_api_key; do secret /etc/archival/curriculum/secrets/$name $curriculum_id; done
-for name in anthropic_api_key openai_api_key; do secret /etc/archival/police/secrets/$name 10005; done
+for name in anthropic_api_key openai_api_key brave_api_key; do secret /etc/archival/police/secrets/$name 10005; done
 
 step "install the archival command"
 install -m 0644 "$here/host_core.py" "$here/archive_data.py" "$here/dashboard.py" /usr/local/lib/archival/

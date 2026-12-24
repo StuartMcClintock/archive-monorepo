@@ -102,8 +102,8 @@ An organization can also cap effort in Claude Code. The application cannot see t
 ## Isolation
 
 Each combination has its own broker container, which holds one key or login. Provider and backend are
-fixed when it starts. The collector can send an observation, a model ID, an effort level and a timeout,
-and the broker supplies the rest. Set `llm.allowed_models` to restrict the model IDs too.
+fixed when it starts. A caller can send an observation, a model ID, an effort level, a timeout and which of the
+three agents is asking, and the broker supplies the rest. Set `llm.allowed_models` to restrict the model IDs too.
 
 A CLI is a coding agent, so it gets extra restrictions:
 

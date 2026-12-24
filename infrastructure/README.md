@@ -158,6 +158,9 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | M | `./infra down <project>` | Ends its jobs and services. Keeps data |
 | M | `./infra stop` | Ends jobs cleanly, then stops the instance |
 | E | `sudo archival collect <project> -- <options>` | **Real collection**, in the background |
+| E | `sudo archival scout police -- <options>` | Maps where departments publish records, in the background. Contacts real websites |
+| E | `sudo archival find police -- <options>` | Searches the web for missing department websites, in the background |
+| E | `sudo archival findings police [name]` | Lists what these two left, or prints one file |
 | E | `sudo archival stop-jobs` | Ends collections cleanly |
 | E | `sudo archival --help` | Everything else |
 

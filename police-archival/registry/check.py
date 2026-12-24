@@ -12,7 +12,7 @@ import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-from registry import match
+from registry import match, sources
 
 AGENT = "Mozilla/5.0 (compatible; link-check)"
 _PLACEHOLDER = re.compile("maintenance|coming soon|for sale|not found|^index of", re.I)
@@ -64,6 +64,28 @@ def check(url, places, fetch=fetch):
         # A redirect can add a session or search query, which is no place to start from.
         return {**result, "status": state, "final_url": site[0].split("?")[0], "title": title}
     return result
+
+
+def names_state(text, state):
+    """The state's name, or its code where an address would have it: "Reno, TX" or "TX 75462"."""
+    if re.search(rf",\s*{state}\b|\b{state}\.?\s+\d{{5}}\b", text):
+        return True
+    before = "(?<!west )" if state == "VA" else ""
+    return re.search(rf"{before}\b{sources.STATES[state]}\b", text, re.I) is not None
+
+
+def verify(url, places, state, fetch=fetch):
+    """As `check`, and whether the page names the state, because towns share names."""
+    pages = []
+
+    def keep(address):
+        pages.append(fetch(address))
+        return pages[-1]
+
+    result = check(url, places, keep)
+    body = re.sub(r"(?is)<(script|style)\b.*?</\1", " ", pages[-1][2] if pages else "")
+    text = html.unescape(re.sub(r"<[^>]*>", " ", body))
+    return {**result, "names_state": names_state(text, state)}
 
 
 def run(rows, path, log=print):

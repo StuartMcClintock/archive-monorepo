@@ -38,7 +38,7 @@ x-llm-api: &llm-api
   user: "10005:10005"
   environment:
     POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
-  networks: [llm_internal, llm_egress]
+  networks: [llm_internal, finder_llm_internal, llm_egress]
   volumes:
     - ./config/collection.yaml:/config/collection.yaml:ro
 
@@ -140,7 +140,7 @@ services:
       POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
       HTTPS_PROXY: http://llm-openai-egress:8082
       CODEX_HOME: /auth
-    networks: [llm_internal, openai_cli_internal]
+    networks: [llm_internal, finder_llm_internal, openai_cli_internal]
     volumes:
       - ./config/collection.yaml:/config/collection.yaml:ro
       - openai_cli_login:/auth
@@ -168,7 +168,7 @@ services:
       POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
       HTTPS_PROXY: http://llm-anthropic-egress:8082
       CLAUDE_CONFIG_DIR: /auth
-    networks: [llm_internal, anthropic_cli_internal]
+    networks: [llm_internal, finder_llm_internal, anthropic_cli_internal]
     volumes:
       - ./config/collection.yaml:/config/collection.yaml:ro
       - anthropic_cli_login:/auth
@@ -214,6 +214,61 @@ services:
       - staging_results:/data/staging/results:ro
       - clamd_socket:/run/clamd
     depends_on: [gateway, clamd, processor]  # Start the LLM broker by profile first.
+
+  # Searches the web for missing websites: docker compose run --rm finder ... It shares no network with the
+  # collector or the gateway, sees neither the archive nor the approved list, and can only write proposals.
+  finder:
+    <<: *hardening
+    profiles: [find]
+    build:
+      context: .
+      dockerfile: docker/collector.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
+    image: police-archive-collector:local
+    user: "10010:10010"
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+      ARCHIVE_LLM_PROVIDER: ${ARCHIVE_LLM_PROVIDER:-}
+      ARCHIVE_LLM_BACKEND: ${ARCHIVE_LLM_BACKEND:-}
+      ARCHIVE_LLM_MODEL: ${ARCHIVE_LLM_MODEL:-}
+      ARCHIVE_LLM_EFFORT: ${ARCHIVE_LLM_EFFORT:-}
+      ARCHIVE_LLM_TIMEOUT_SECONDS: ${ARCHIVE_LLM_TIMEOUT_SECONDS:-}
+      ARCHIVE_LLM_MAX_RETRIES: ${ARCHIVE_LLM_MAX_RETRIES:-}
+      ARCHIVE_LLM_MAX_CONCURRENCY: ${ARCHIVE_LLM_MAX_CONCURRENCY:-}
+    networks: [finder_llm_internal, lookup_internal]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+      - ./config/deployment-attestation.yaml:/config/deployment-attestation.yaml:ro
+      - ${FINDER_DIR:-./data/finder}:/data/finder
+    depends_on: {lookup: {condition: service_healthy}}  # Start the LLM broker by profile first.
+
+  # The finder's only way out. Holds the search key, and opens only addresses that a search returned.
+  lookup:
+    <<: *hardening
+    profiles: [find]
+    build:
+      context: .
+      dockerfile: docker/gateway.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
+    image: police-archive-gateway:local
+    user: "10005:10005"
+    command: ["police_archive.lookup.service"]
+    mem_limit: 512m
+    memswap_limit: 512m
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+    networks: [lookup_internal, lookup_egress]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+    secrets: [brave_api_key]
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8084/healthz', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      start_period: 1m
+      start_interval: 2s
 
   # Parses untrusted documents. No network, no credentials, no archive access.
   processor:
@@ -275,12 +330,17 @@ networks:
   collect_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-collect}}
   browse_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-browse}}
   llm_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-llm}}
+  # Separate from llm_internal, so that the finder and the collector cannot reach each other.
+  finder_llm_internal:
+    {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-findllm}}
+  lookup_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-lookup}}
   openai_cli_internal:
     {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-openai}}
   anthropic_cli_internal:
     {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-claude}}
   gateway_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-gateway}}
   llm_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-llm}}
+  lookup_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-lookup}}
   update_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-update}}
 
 volumes:
@@ -299,3 +359,5 @@ secrets:
     file: ./secrets/openai_api_key
   anthropic_api_key:
     file: ./secrets/anthropic_api_key
+  brave_api_key:
+    file: ./secrets/brave_api_key

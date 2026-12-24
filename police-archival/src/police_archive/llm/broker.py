@@ -1,9 +1,9 @@
 """LLM broker: one process per provider and backend, holding only that login or key.
 
-Provider and backend are fixed when the broker starts. The collector can send an observation, a
-model id, an effort level and a timeout, and nothing else. The broker supplies the prompt, tool
-list, executable, arguments and destination, so a compromised collector cannot use the credential
-for anything but choosing archive actions.
+Provider and backend are fixed when the broker starts. A caller can send an observation, a model
+id, an effort level, a timeout and which of the known agents is asking, and nothing else. The broker
+supplies the prompt, tool list, executable, arguments and destination, so a compromised caller
+cannot use the credential for anything but choosing the actions of these agents.
 """
 
 from __future__ import annotations

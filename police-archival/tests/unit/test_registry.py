@@ -15,7 +15,9 @@ import openpyxl
 import yaml
 
 from police_archive.config import DepartmentsFile
-from registry import build, check, match, sources
+from police_archive.finder.models import AgencyList
+from police_archive.scout.models import DepartmentMap, FoundDocuments, OutsideHost
+from registry import build, check, findings, match, sources
 
 COLUMNS = ["CENSUS_ID_PID6", "UNIT_NAME", "UNIT_TYPE", "CITY", "STATE", "WEB_ADDRESS",
            "POLITICAL_CODE_DESCRIPTION", "POPULATION", "COUNTY_AREA_NAME", "ACTIVE"]
@@ -168,15 +170,14 @@ class BuildTests(unittest.TestCase):
         for name, url in sources.files():
             (raw / f"{name}.source.json").write_text(json.dumps(
                 {"file": name, "url": url, "retrieved_at": "2026-01-01", "sha256": "0"}))
-        self.curated = self.folder / "curated.csv"
-        self.write_curated()
+        self.findings = self.folder / "findings.csv"
+        self.write_findings()
 
-    def write_curated(self, *lines: str) -> None:
-        header = "ori,url,evidence_url,found_by,checked_on,note"
-        self.curated.write_text("\n".join([header, *lines]) + "\n")
+    def write_findings(self, *lines: str) -> None:
+        self.findings.write_text("\n".join([",".join(findings.FIELDS), *lines]) + "\n")
 
     def registry(self) -> build.Registry:
-        build.build(self.folder, self.curated, log=lambda _: None)
+        build.build(self.folder, self.findings, log=lambda _: None)
         registry = build.Registry(self.folder)
         self.addCleanup(registry.close)
         return registry
@@ -212,15 +213,6 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(sources.SourceError, "no usable website"):
             build.draft(*registry.get("OH0220100"))
 
-    def test_curated_website_comes_first_and_needs_evidence(self) -> None:
-        self.write_curated("OH0220100,https://pd.example.org/,https://oh.gov/a,person,2026-01-01,")
-        self.assertEqual(self.registry().search("Huron")[0]["website"], "https://pd.example.org/")
-        for line, message in [("OH0220100,https://pd.example.org/,,person,,", "line 2"),
-                              ("XX,https://a.example/,https://oh.gov/,person,,", "unknown ORI")]:
-            self.write_curated(line)
-            with self.assertRaisesRegex(sources.SourceError, message):
-                self.registry()
-
     def test_failed_build_keeps_the_old_database(self) -> None:
         self.registry()
         before = (self.folder / "registry.sqlite").read_bytes()
@@ -232,3 +224,150 @@ class BuildTests(unittest.TestCase):
     def test_contact_emails_are_not_stored(self) -> None:
         self.registry()
         self.assertNotIn(b"person@example", (self.folder / "registry.sqlite").read_bytes())
+
+    def test_only_approved_findings_count_and_all_need_evidence(self) -> None:
+        site = "OH0220100,https://pd.example.org/,website,{},https://oh.gov/a,person,2026-01-01,"
+        for status, first in [("approved", "https://pd.example.org/"),
+                              ("proposed", "https://huronpolice.gov/"),
+                              ("rejected", "https://huronpolice.gov/")]:
+            self.write_findings(site.format(status))
+            registry = self.registry()
+            self.assertEqual(registry.search("Huron")[0]["website"], first, status)
+            drafted = build.draft(*registry.get("OH0220100"), registry.findings("OH0220100"))
+            self.assertEqual("pd.example.org" in drafted, status == "approved")
+        for line, message in [
+            ("OH0220100,https://pd.example.org/,website,approved,,person,,", "line 2"),
+            ("OH0220100,https://pd.example.org/,website,maybe,https://oh.gov/,person,,", "line 2"),
+            ("XX,https://a.example/,website,approved,https://oh.gov/,person,,", "unknown ORI"),
+        ]:
+            self.write_findings(line)
+            with self.assertRaisesRegex(sources.SourceError, message):
+                self.registry()
+
+    def test_a_rejected_website_disappears_even_if_an_official_source_lists_it(self) -> None:
+        self.registry()
+        rows = findings.read(self.findings)
+        findings.decide(rows, "OH0220100", ["https://huronpolice.gov/"], "rejected")
+        findings.write(self.findings, rows)
+        self.assertEqual(self.registry().search("Huron")[0]["website"],
+                         "https://www.huron.example.us/")
+
+    def test_agencies_for_the_finder(self) -> None:
+        gone = {"checked_on": "2026-01-01", "title": "", "final_url": None,
+                "status": "unreachable"}
+        (self.folder / build.CHECKS).write_text(json.dumps(dict.fromkeys(
+            ["https://huronpolice.gov/", "https://huronzoo.gov/",
+             "https://www.huron.example.us/"], gone)))
+        row = "OH0220100,https://pd.example.org/,website,{},https://oh.gov/a,person,2026-01-01,"
+        self.write_findings(row.format("rejected"))
+        listed = AgencyList.model_validate(self.registry().missing())
+        self.assertEqual([(a.ori, a.place, a.rejected_hosts) for a in listed.agencies],
+                         [("OH0220100", "HURON", ["pd.example.org"])])
+        self.write_findings(row.format("proposed"))  # Waits for a person, not for the finder.
+        self.assertEqual(self.registry().missing()["agencies"], [])
+
+    def test_from_a_scouts_map_to_a_draft(self) -> None:
+        site, vendor = "https://huronpolice.gov", "https://files.vendor.example/huron"
+        found = DepartmentMap(
+            department_id="huron-pd-oh0220100", name="Huron", state="OH", run_id="r",
+            scouted_at="2026-01-01T00:00:00Z", model="m", status="mapped", stop_reason="finished",
+            police_page=f"{site}/about",
+            documents=[
+                FoundDocuments(kind="calls_for_service", page_url=f"{site}/logs", page_title="L",
+                               keeps_only_recent=True),
+                FoundDocuments(kind="use_of_force", page_url=f"{site}/force", page_title="F"),
+            ],
+            outside_hosts=[OutsideHost(host="files.vendor.example", example_url=vendor,
+                                       linked_from=f"{site}/logs", label="=cmd()", kind=None)],
+        )
+        path = self.folder / "map.json"
+        path.write_text(found.model_dump_json())
+        rows: list[Any] = []
+        maps = self.folder / "maps"
+        self.assertEqual(findings.add_map(path, rows, {"OH0220100"}, maps), ("OH0220100", 3))
+        self.assertEqual(findings.add_map(path, rows, {"OH0220100"}, maps), ("OH0220100", 0))
+        with self.assertRaisesRegex(sources.SourceError, "--ori"):
+            findings.add_map(path, rows, {"OH9999999"}, maps)
+        self.assertEqual({row["status"] for row in rows}, {"proposed"})
+        self.assertIn("KEEPS ONLY RECENT", findings.summarize(found.model_dump(mode="json"))[0])
+
+        def seeds() -> Any:
+            findings.write(self.findings, rows)
+            registry = self.registry()
+            text = build.draft(*registry.get("OH0220100"), registry.findings("OH0220100"))
+            return DepartmentsFile.model_validate(
+                {"schema_version": 1, "departments": yaml.safe_load(text)}).departments[0]
+
+        self.assertNotIn(f"{site}/logs", seeds().seed_urls)
+        # Approving everything leaves out the outside host, which has to be named.
+        findings.decide(rows, "OH0220100", [], "approved")
+        entry = seeds()
+        self.assertEqual(entry.seed_urls[:3], [f"{site}/logs", f"{site}/about", f"{site}/"])
+        self.assertEqual(entry.third_party_hosts, [])
+        findings.decide(rows, "OH0220100", [vendor], "approved")
+        self.assertEqual([host.host for host in seeds().third_party_hosts],
+                         ["files.vendor.example"])
+        self.assertEqual(self.registry().search("Huron")[0]["police_page"], f"{site}/about")
+
+    def test_one_police_page_at_a_time(self) -> None:
+        rows: list[Any] = []
+        for page in ("https://huron.example.us/old", "https://huron.example.us/new"):
+            findings._add(rows, "OH0220100", page, "police_page", "proposed", page, "scout", "")
+            findings.decide(rows, "OH0220100", [page], "approved")
+        self.assertEqual([row["status"] for row in rows], ["replaced", "approved"])
+
+
+class ProposalTests(unittest.TestCase):
+    """What the registry does with the finder's results, whatever those claim."""
+
+    GOV = "https://www.huronohio.gov/"
+    PAGE = "<title>City of Huron</title><p>Huron, OH 44839</p>"
+
+    def add(self, url: str = GOV, page: Any = PAGE, status: int = 200, final: str = "",
+            domains: Any = None, others: Any = ()) -> Any:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "results.json"
+            path.write_text(json.dumps({"schema_version": 1, "model": "m", "proposals": [
+                {"ori": "1", "url": url, "evidence_url": url + "about", "title": "t",
+                 "basis": "=trust me", "names_place": True, "names_state": True}]}))
+            agencies = [{"ori": ori, "name": name, "type": "City", "state": "OH",
+                         "match": "none"} for ori, name in
+                        [("1", "Huron Police Department"), *others]]
+            owners = [domain("huronohio.gov", "City of Huron")] if domains is None else domains
+            rows: list[Any] = []
+            counts = findings.add_proposals(
+                path, rows, agencies, owners, log=lambda _: None,
+                fetch=lambda address: (status, final or url, page))
+        self.assertEqual(sum(counts.values()), 1)
+        return rows[0]["status"] if rows else "dropped"
+
+    def test_a_registered_gov_domain_that_checks_out_is_approved(self) -> None:
+        self.assertEqual(self.add(), "approved")
+
+    def test_everything_less_certain_waits_for_a_person(self) -> None:
+        for name, case in {
+            "not .gov": {"url": "https://huron.example.us/"},
+            "not registered": {"domains": []},
+            "another owner": {"domains": [domain("huronohio.gov", "City of Sandusky")]},
+            "another state": {"domains": [domain("huronohio.gov", "City of Huron", state="SD")]},
+            "a county": {"domains": [domain("huronohio.gov", "Huron County", "County")]},
+            "a court": {"domains": [domain("huronohio.gov", "Huron Municipal Court")]},
+            "no state on the page": {"page": "<title>City of Huron</title>"},
+            "a placeholder": {"page": "<title>Huron: coming soon</title>Huron, OH 44839"},
+            "refused": {"status": 403, "page": ""},
+            "a namesake": {"others": [("2", "Huron City Police Department")]},
+        }.items():
+            self.assertEqual(self.add(**case), "proposed", name)
+
+    def test_websites_that_fail_the_check_are_dropped(self) -> None:
+        self.assertEqual(self.add(status=404), "dropped")
+        self.assertEqual(self.add(url="https://huron.example.us/", page="<title>Casino</title>",
+                                  final="https://casino.example.com/"), "dropped")
+
+    def test_state_names(self) -> None:
+        for text, state, expected in [("Reno, TX", "TX", True), ("Reno, Nevada", "TX", False),
+                                      ("West Virginia", "VA", False), ("in or out", "OR", False)]:
+            self.assertIs(check.names_state(text, state), expected, text)
+
+    def test_text_from_websites_is_made_harmless(self) -> None:
+        self.assertEqual(findings.clean("=HYPERLINK(1)\x1b[2J\n x"), "HYPERLINK(1) [2J x")

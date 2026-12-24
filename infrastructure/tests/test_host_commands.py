@@ -30,6 +30,7 @@ class HostCommandTests(unittest.TestCase):
         with mock.patch("sys.dont_write_bytecode", True), mock.patch("sys.path", list(__import__("sys").path)):
             self.host = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
             loader.exec_module(self.host)
+        self.real_containers = self.host.containers
         for name in ("CONFIG", "DATA", "RELEASES", "CURRENT", "STATE", "INCOMING", "LOGS"):
             path = self.root / name.lower()
             path.mkdir()
@@ -97,6 +98,61 @@ class HostCommandTests(unittest.TestCase):
                 self.up()
             self.build()
             self.assertEqual(self.up(), ["--profile=openai-cli"])
+
+    def job(self, function, project="police", running=()):
+        """The services count as running, and `running` are the jobs beside them."""
+        ready = dict.fromkeys(("built", "tested", "verified", "authorized"), True)
+        with mock.patch.multiple(self.host, project_states=lambda project: ready, uptime=lambda: 0, read_deadline=lambda: None,
+                                 current_release=lambda project: Path("/release"), containers=lambda *a, jobs=False: list(running) if jobs else [{"Names": "gateway"}],
+                                 settings=lambda: {"MAX_RUNTIME_MINUTES": 120, "MAX_EXTENDED_RUNTIME_MINUTES": 240, "STOP_GRACE_MINUTES": 5}):
+            self.composed.clear()
+            self.call(function, project=project, alongside=False, arguments=["--live"])
+        return [argument for argument in self.composed[-1] if not str(argument).startswith("archival-job-")]
+
+    def test_each_job_runs_in_its_own_container(self):
+        start = ["--profile", "*", "run", "--detach"]
+        self.assertEqual(self.job(self.host.collect), [*start, "--no-deps", "-T", "--name", "collector", "collect", "--live"])
+        self.assertEqual(self.job(self.host.scout), [*start, "--no-deps", "-T", "--name", "collector", "scout", "--live"])
+        with self.assertRaisesRegex(Refused, "no list of agencies"):
+            self.job(self.host.find)
+        (self.host.DATA / "police/finder/results").mkdir(parents=True)
+        (self.host.DATA / "police/finder/agencies.json").write_text("{}")
+        (self.host.CONFIG / "police/secrets").mkdir()
+        key = self.host.CONFIG / "police/secrets/brave_api_key"
+        key.touch()
+        with self.assertRaisesRegex(Refused, "no search key"):
+            self.job(self.host.find)
+        key.write_text("synthetic")
+        self.assertEqual(self.job(self.host.find), [*start, "-T", "--name", "finder", "find-websites", "--live"])
+        for function in (self.host.scout, self.host.find):
+            with self.assertRaisesRegex(Refused, "only police"):
+                self.job(function, project="curriculum")
+            with self.assertRaisesRegex(Refused, "already running"):
+                self.job(function, running=[{"Labels": "com.docker.compose.project=police-archive"}])
+
+    def test_the_finder_counts_as_a_job(self):
+        def listed(*command, **options):
+            labels = "com.docker.compose.project=police-archive,com.docker.compose.service="
+            rows = [f'{{"Names": "{name}", "Labels": "{labels}{name}"}}' for name in ("gateway", "lookup", "finder", "collector")]
+            return mock.Mock(stdout="\n".join(rows))
+        with mock.patch.object(self.host, "run", listed):
+            self.assertEqual([item["Names"] for item in self.real_containers(jobs=True)], ["finder", "collector"])
+
+    def test_findings_are_printed_without_control_characters(self):
+        self.assertIn("nothing yet", self.call(self.host.findings, project="police", name=None))
+        maps = self.host.DATA / "police/archive/maps"
+        maps.mkdir(parents=True)
+        (maps / "a-pd-tx1.json").write_text('{"title": "\\u001b[2J\u2603"}')
+        self.assertEqual(self.call(self.host.findings, project="police", name=None).strip(), "a-pd-tx1")
+        shown = self.call(self.host.findings, project="police", name="a-pd-tx1")
+        self.assertIn("\\u001b[2J\\u2603", shown)
+        self.assertTrue(shown.isascii())
+        (self.root / "elsewhere.json").write_text("{}")
+        (maps / "linked.json").symlink_to(self.root / "elsewhere.json")
+        with self.assertRaisesRegex(Refused, "not a readable"):
+            self.call(self.host.findings, project="police", name="linked")
+        with self.assertRaisesRegex(Refused, "nothing named"):
+            self.call(self.host.findings, project="police", name="../secrets")
 
     def test_without_a_configured_model(self):
         self.settings(LIVE)

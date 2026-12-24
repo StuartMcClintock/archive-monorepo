@@ -13,8 +13,6 @@ from abc import ABC, abstractmethod
 from typing import Any
 from urllib.parse import quote
 
-from police_archive.agent.prompts import SYSTEM_PROMPT
-from police_archive.agent.tools import tool_definitions
 from police_archive.llm.base import (
     MAX_CALLS_PER_DECISION,
     Decision,
@@ -26,6 +24,7 @@ from police_archive.llm.base import (
     count,
     short,
 )
+from police_archive.llm.roles import ROLES
 from police_archive.network.connector import Upstream, UpstreamError
 from police_archive.network.throttle import parse_retry_after
 from police_archive.network.url_policy import PolicyError
@@ -169,12 +168,13 @@ class AnthropicAPIBackend(_ApiBackend):
             )
 
     def body(self, request: ModelRequest) -> dict[str, Any]:
+        role = ROLES[request.agent]
         body: dict[str, Any] = {
             "model": request.model,
             "max_tokens": self._max_output_tokens,
             # Tools and system are identical on every turn, so mark them as a cacheable prefix.
             "system": [
-                {"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}
+                {"type": "text", "text": role.prompt, "cache_control": {"type": "ephemeral"}}
             ],
             "tools": [
                 {
@@ -182,7 +182,7 @@ class AnthropicAPIBackend(_ApiBackend):
                     "description": tool["description"],
                     "input_schema": tool["schema"],
                 }
-                for tool in tool_definitions()
+                for tool in role.definitions()
             ],
             # Several current models reject forced tool use, so the prompt asks for tool calls.
             "tool_choice": {"type": "auto"},
@@ -245,10 +245,11 @@ class OpenAIAPIBackend(_ApiBackend):
         return {"authorization": f"Bearer {self._api_key}"}
 
     def body(self, request: ModelRequest) -> dict[str, Any]:
+        role = ROLES[request.agent]
         body: dict[str, Any] = {
             "model": request.model,
             "max_output_tokens": self._max_output_tokens,
-            "instructions": SYSTEM_PROMPT,
+            "instructions": role.prompt,
             "input": [{"role": "user", "content": request.observation}],
             "tools": [
                 {
@@ -258,7 +259,7 @@ class OpenAIAPIBackend(_ApiBackend):
                     "parameters": tool["schema"],
                     "strict": False,  # Optional fields are not expressible in strict mode.
                 }
-                for tool in tool_definitions()
+                for tool in role.definitions()
             ],
             "tool_choice": "auto",
             "store": False,

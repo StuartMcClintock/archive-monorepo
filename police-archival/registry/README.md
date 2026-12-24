@@ -1,7 +1,8 @@
 # Agency registry
 
 A local database of US law enforcement agencies and their official websites. It answers two questions: which
-agencies exist, and where to start looking for their call logs. It does not know which agencies publish call logs.
+agencies exist, and where to start looking for their call logs. It also keeps what the
+[finder and the scout](../docs/discovery.md) propose, and what you decided.
 
 The result is one SQLite file, `data/registry/registry.sqlite`. The code needs Python 3.9 or later, and `curl` for
 `check`. It runs on your computer. No container includes it, and the collector and its model cannot read it.
@@ -38,7 +39,7 @@ old. In a random sample, some lapsed town domains led to pornography and gamblin
 
 | `match` or certainty | Meaning |
 | --- | --- |
-| `curated` | Recorded in `curated_websites.csv` with evidence |
+| `curated` | Approved in `findings.csv`, with evidence |
 | `matched` | One government has this name, in the right state and county |
 | `likely` | The name fits, but the county differs or the name is only similar |
 | `shared_host` | Other governments use the same host. Approving it would approve their pages too |
@@ -62,5 +63,8 @@ transit and similar. Regional departments that serve several towns are mostly un
 
 ## Add a website
 
-Add a line to `curated_websites.csv` with the ORI, the address, a page that proves it is official, and who or what
-found it. Then run `update`. A curated website outranks all others.
+Add a line to `findings.csv` with the ORI, the address, `website`, `approved`, a page that proves it is official, and who
+found it. Then run `update`. An approved website outranks all others. A rejected one is hidden, whoever lists it.
+
+The other uses in that file are `police_page`, `records_page` and `outside_host`. Agents only add lines that say
+`proposed`, which count for nothing until they are approved.

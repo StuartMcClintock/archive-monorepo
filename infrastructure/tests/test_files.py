@@ -105,7 +105,7 @@ class ComposeTests(unittest.TestCase):
             for name, service in extra["services"].items():
                 if name in own:
                     continue
-                known = {mount["target"] if isinstance(mount, dict) else mount.replace("${ARCHIVE_DIR:-./data/archive}", ".").split(":")[1] for mount in base["services"][name].get("volumes", [])}
+                known = {mount["target"] if isinstance(mount, dict) else re.sub(r"\$\{\w+:-[^}]*\}", ".", mount).split(":")[1] for mount in base["services"][name].get("volumes", [])}
                 added = {mount["target"] for mount in service.get("volumes", [])} - known
                 self.assertLessEqual(added, {"/app/operator", "/app/data/curated"}, name)
                 self.assertFalse(set(service) & {"privileged", "ports", "cap_add", "security_opt", "network_mode", "networks", "user", "read_only", "cap_drop"}, name)
@@ -143,7 +143,7 @@ class ComposeTests(unittest.TestCase):
         self.assertIn("\nPOLICE_ARCHIVE_LIVE=\n", (INFRASTRUCTURE / "host/templates/police.env").read_text())   # off until you set it
 
     def test_archives_are_on_the_data_volume(self):
-        for project, service, target in (("curriculum", "agent", "/data/archive"), ("curriculum", "agent", "/data/state"), ("police", "collector", "/data/archive")):
+        for project, service, target in (("curriculum", "agent", "/data/archive"), ("curriculum", "agent", "/data/state"), ("police", "collector", "/data/archive"), ("police", "finder", "/data/finder")):
             config, _ = merged_compose(project, host_core.PROJECTS[project]["folder"], VARIABLES[project])
             (mount,) = [m for m in config["services"][service]["volumes"] if m["target"] == target]
             self.assertTrue(mount["source"].startswith(f"/srv/archival/{project}/"))
@@ -236,7 +236,7 @@ class ScriptTests(unittest.TestCase):
 
     def test_the_mac_cannot_start_a_collection(self):
         for path in (*self.SCRIPTS, REPOSITORY / "infra"):
-            self.assertNotRegex(path.read_text(), r"archival \S* ?(collect|authorize)\b|\bcollect\)|\bauthorize\)", path.name)
+            self.assertNotRegex(path.read_text(), r"archival \S* ?(collect|scout|find|authorize)\b|\b(collect|scout|find|authorize)\)", path.name)
 
     def test_local_settings_are_ignored_by_git(self):
         self.assertIn("/config/local.env", (INFRASTRUCTURE / ".gitignore").read_text().splitlines())

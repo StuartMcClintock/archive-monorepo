@@ -6,6 +6,7 @@ way for the model to supply a URL, hostname, path, header or command.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
 from typing import Annotated, Any, Literal
 
@@ -98,8 +99,10 @@ class InvalidToolCall(Exception):
     pass
 
 
-def parse_call(name: str, arguments: Any) -> BaseModel:
-    model = TOOLS.get(name)
+def parse_call(
+    name: str, arguments: Any, tools: Mapping[str, type[BaseModel]] = TOOLS
+) -> BaseModel:
+    model = tools.get(name)
     if model is None:
         raise InvalidToolCall("unknown tool")
     try:
@@ -109,10 +112,10 @@ def parse_call(name: str, arguments: Any) -> BaseModel:
         raise InvalidToolCall(f"invalid arguments: {', '.join(sorted(fields))}") from exc
 
 
-def tool_definitions() -> list[dict[str, Any]]:
+def tool_definitions(tools: Mapping[str, type[BaseModel]] = TOOLS) -> list[dict[str, Any]]:
     """Provider-neutral definitions, in a fixed order."""
     definitions = []
-    for name, model in TOOLS.items():
+    for name, model in tools.items():
         schema = model.model_json_schema()
         description = " ".join(schema.pop("description", "").split())
         definitions.append({"name": name, "description": description, "schema": schema})

@@ -8,9 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from police_archive.agent.prompts import SYSTEM_PROMPT
-from police_archive.agent.tools import tool_definitions
 from police_archive.llm.base import MAX_CALLS_PER_DECISION, ToolCall
+from police_archive.llm.roles import ROLES, AgentName
 
 
 def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
@@ -24,9 +23,9 @@ def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def decision_schema() -> dict[str, Any]:
+def decision_schema(agent: AgentName = "collector") -> dict[str, Any]:
     """Every property is required and nullable, because strict schemas allow no optional ones."""
-    tools = tool_definitions()
+    tools = ROLES[agent].definitions()
     properties: dict[str, Any] = {"name": {"type": "string", "enum": [t["name"] for t in tools]}}
     for tool in tools:
         for name, schema in tool["schema"].get("properties", {}).items():
@@ -45,15 +44,16 @@ def decision_schema() -> dict[str, Any]:
     }
 
 
-def structured_prompt() -> str:
+def structured_prompt(agent: AgentName = "collector") -> str:
+    role = ROLES[agent]
     lines = [
-        SYSTEM_PROMPT,
+        role.prompt,
         "You cannot run anything yourself. Reply with one JSON object holding the calls you want "
         "the application to make, in order. In each call, set `name`, set the fields listed for "
         "that tool, and set every other field to null. Dates are YYYY-MM-DD.",
         "",
     ]
-    for tool in tool_definitions():
+    for tool in role.definitions():
         schema = tool["schema"]
         required = set(schema.get("required", []))
         fields = ", ".join(

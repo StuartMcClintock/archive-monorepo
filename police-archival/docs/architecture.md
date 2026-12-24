@@ -9,6 +9,9 @@
 | `llm` | LLM brokers (client and run-wide limits in collector) | Four backends, credentials, fixed destinations |
 | `network.egress_proxy` | CLI egress proxies, gateway | The only way out for a model CLI or the browser |
 | `agent` | collector | Tools, prompt, observation, workflow |
+| `scout` | collector | Maps which records a website has. Uses the gateway, downloads nothing |
+| `finder` | finder | Searches for missing websites and proposes them |
+| `lookup` | lookup | Web search and page opening for the finder |
 | `fetch` | collector | Gateway client, HTML parsing, retries |
 | `documents` | collector | Signature checks, clamd client, date evidence |
 | `processing` | processor (client in collector) | Isolated conversion through a file spool |
@@ -51,6 +54,10 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
   on the observation for memory.
 - **Link ids instead of URLs.** This removes both invented URLs and data leakage through crafted
   query strings. The cost is that only links on a page, or listed by the operator, are reachable.
+- **Three agents, three prompts, one broker.** A request names the agent, and the broker maps that name to a
+  prompt and tools of its own. The finder and the scout are separate because the finder has to read websites
+  that nobody approved. It shares no network with the collector, and results pass through files that a person
+  adds to the registry. See [discovery.md](discovery.md).
 - **One broker per provider and backend.** Each holds one credential and is fixed to its backend, so
   falling back to another way of paying is impossible, not just disabled. The collector picks the
   broker from the resolved configuration and sends an observation, model ID, effort and timeout. The

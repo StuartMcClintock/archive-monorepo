@@ -46,7 +46,8 @@ class ComposeTests(unittest.TestCase):
                     self.assertNotRegex(mount, r"docker\.sock|\.ssh|\.aws|\.git|^~|^/")
                     source = mount.split(":/")[0]
                     named = source in COMPOSE["volumes"]
-                    allowed = r"^\./(config|docker)/[\w.-]+$|^\$\{ARCHIVE_DIR:-\./data/archive\}$"
+                    allowed = (r"^\./(config|docker)/[\w.-]+$|^\$\{(ARCHIVE_DIR:-\./data/archive"
+                               r"|FINDER_DIR:-\./data/finder)\}$")
                     self.assertTrue(named or re.match(allowed, source))
 
     def test_network_topology(self) -> None:
@@ -76,10 +77,35 @@ class ComposeTests(unittest.TestCase):
         # A CLI has no route out except through the proxy for its own provider.
         for provider, other in (("openai", "anthropic"), ("anthropic", "openai")):
             private = f"{provider}_cli_internal"
-            self.assertEqual(llm[f"llm-{provider}-cli"], {"llm_internal", private})
+            self.assertEqual(
+                llm[f"llm-{provider}-cli"], {"llm_internal", "finder_llm_internal", private}
+            )
             self.assertLessEqual(llm[f"llm-{provider}-cli"], internal)
             self.assertEqual(llm[f"llm-{provider}-egress"], {private, "llm_egress"})
             self.assertNotIn(private, llm[f"llm-{other}-egress"])
+
+    def test_the_finder_is_apart_from_everything_that_collects(self) -> None:
+        internal = {name for name, net in COMPOSE["networks"].items() if net.get("internal")}
+        networks = {name: set(item.get("networks", [])) for name, item in SERVICES.items()}
+        self.assertEqual(networks["finder"], {"finder_llm_internal", "lookup_internal"})
+        self.assertLessEqual(networks["finder"], internal)
+        self.assertEqual(networks["lookup"], {"lookup_internal", "lookup_egress"})
+        for name, joined in networks.items():
+            shared = joined & (networks["finder"] | networks["lookup"])
+            if name.startswith("llm-") and not name.endswith("-egress"):
+                self.assertEqual(shared, {"finder_llm_internal"})  # Never with the lookup service.
+            elif name not in ("finder", "lookup"):
+                self.assertFalse(shared, name)
+        # It can read neither the archive nor the approved websites, so it can change neither.
+        targets = {mount.split(":/")[-1] for mount in SERVICES["finder"]["volumes"]}
+        self.assertEqual(targets, {"config/collection.yaml:ro", "data/finder",
+                                   "config/deployment-attestation.yaml:ro"})
+        self.assertEqual(SERVICES["lookup"]["volumes"],
+                         ["./config/collection.yaml:/config/collection.yaml:ro"])
+        host, port = ServiceSettings().lookup_url.removeprefix("http://").split(":")
+        self.assertIn(host, SERVICES)
+        code = (ROOT / "src/police_archive/lookup/service.py").read_text()
+        self.assertIn(f"port={port}", code)
 
     def test_the_firewall_script_covers_every_network(self) -> None:
         script = (ROOT / "docker/egress-firewall.sh").read_text()
@@ -97,6 +123,7 @@ class ComposeTests(unittest.TestCase):
             {
                 "llm-openai-api": ["openai_api_key"],
                 "llm-anthropic-api": ["anthropic_api_key"],
+                "lookup": ["brave_api_key"],
             },
         )
         logins = {
@@ -139,7 +166,9 @@ class ComposeTests(unittest.TestCase):
         self.assertIn("staging_results:/data/staging/results:ro", SERVICES["collector"]["volumes"])
 
     def test_live_mode_is_off_by_default(self) -> None:
-        for name in ("gateway", "llm-openai-api", "llm-anthropic-cli", "collector"):
+        for name in (
+            "gateway", "llm-openai-api", "llm-anthropic-cli", "collector", "finder", "lookup"
+        ):
             value = SERVICES[name]["environment"]["POLICE_ARCHIVE_LIVE"]
             self.assertEqual(value, "${POLICE_ARCHIVE_LIVE:-}")
         self.assertIn("\nPOLICE_ARCHIVE_LIVE=\n", (ROOT / ".env.example").read_text())
@@ -174,6 +203,7 @@ class ImageTests(unittest.TestCase):
 
     def test_contract_variables_are_passed_through(self) -> None:
         environment = SERVICES["collector"]["environment"]
+        self.assertEqual(SERVICES["finder"]["environment"], environment)
         template = (ROOT / ".env.example").read_text()
         for option in OPTIONS:
             self.assertEqual(environment[option.variable], f"${{{option.variable}:-}}")
@@ -195,7 +225,8 @@ class ImageTests(unittest.TestCase):
         }
         entry_points = {
             "gateway": "police_archive.gateway.app, police_archive.llm.broker, "
-            "police_archive.network.egress_proxy, police_archive.browser.service",
+            "police_archive.network.egress_proxy, police_archive.browser.service, "
+            "police_archive.lookup.service",
             "collector": "police_archive.cli",
             "processor": "police_archive.processing.service, police_archive.processing.worker",
         }

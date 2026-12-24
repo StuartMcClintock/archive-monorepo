@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Runs the archival applications on this EC2 host. Installed by bootstrap.sh. Needs root: sudo archival <command>
 
-Nothing here starts a collection except "archival collect", which you type yourself on the instance.
+Nothing here contacts a source website except "archival collect", "scout" and "find", which you type yourself on the instance.
 """
 import argparse
 import getpass
@@ -108,7 +108,7 @@ def containers(project=None, jobs=False):
     found = [json.loads(line) for line in run("docker", "ps", "--no-trunc", "--format", "{{json .}}", *filters).stdout.splitlines()]
     if not jobs:
         return found
-    services = {(p["compose_name"], p["job_service"]) for p in PROJECTS.values()}
+    services = {(p["compose_name"], p[name]) for p in PROJECTS.values() for name in ("job_service", "finder_service") if name in p}
 
     def label(item, name):
         return dict(part.partition("=")[::2] for part in item["Labels"].split(",")).get(f"com.docker.compose.{name}")
@@ -296,6 +296,46 @@ def test(args):
 
 def collect(args):
     """Start a real collection in the background. It keeps running when you disconnect, until the automatic stop."""
+    start_job(args, "job_service", "collect")
+
+
+def scout(args):
+    """Map where the configured departments publish records, in the background. Contacts real websites, downloads no document."""
+    if args.project != "police":
+        raise Refused("only police has a scout")
+    start_job(args, "job_service", "scout")
+
+
+def find(args):
+    """Search the web for missing websites of the agencies in agencies.json, in the background."""
+    if args.project != "police":
+        raise Refused("only police has a finder")
+    if not (DATA / "police/finder/agencies.json").is_file():
+        raise Refused("no list of agencies. On your Mac: python3 -m registry missing. Here: sudo archival edit police agencies")
+    if not (CONFIG / "police/secrets/brave_api_key").stat().st_size:
+        raise Refused("no search key: sudo archival set-secret police brave_api_key")
+    start_job(args, "finder_service", "find-websites")
+
+
+def findings(args):
+    """List what the finder and the scout left, or print one file to copy into the registry on your Mac."""
+    need_volume()
+    if args.project != "police":
+        raise Refused("only police has findings")
+    files = {path.stem: path for folder in ("finder/results", "archive/maps") for path in sorted((DATA / "police" / folder).glob("*.json"))}
+    if not args.name:
+        print("\n".join(files) or "nothing yet: sudo archival find police, or sudo archival scout police")
+    elif args.name in files:
+        text = archive_data._read(files[args.name], files[args.name].parents[1].parent)   # only a file that really is there, not a link elsewhere
+        try:
+            print(json.dumps(json.loads(text), indent=1))   # ASCII only, so a website's words cannot control the terminal
+        except ValueError:
+            raise Refused(f"{args.name} is not a readable JSON file") from None
+    else:
+        raise Refused(f"nothing named {args.name}. The list: sudo archival findings police")
+
+
+def start_job(args, service, command):
     need_volume()
     enough_space()
     project, rules, release = args.project, PROJECTS[args.project], current_release(args.project)
@@ -315,7 +355,8 @@ def collect(args):
     if left < 10:
         raise Refused(f"jobs are ended in {max(0, left)} minutes. Extend the runtime first: sudo archival extend 2h")
     name = f"archival-job-{project}-{datetime.now(timezone.utc):%Y%m%dt%H%M%S}"
-    compose(project, "--profile", "*", "run", "--detach", "--no-deps", "-T", "--name", name, rules["job_service"], "collect", *args.arguments)
+    alone = ["--no-deps"] if service == "job_service" else []   # the finder starts its lookup service. The others are running already
+    compose(project, "--profile", "*", "run", "--detach", *alone, "-T", "--name", name, rules[service], command, *args.arguments)
     print(f"started {name}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}\n  sudo archival jobs\n  sudo archival stop-jobs")
 
 
@@ -631,6 +672,7 @@ def edit(args):
         ("curriculum", "env"): CONFIG / "curriculum/compose.env", ("police", "env"): CONFIG / "police/compose.env",
         ("curriculum", "local"): DATA / "curriculum/config/local.toml",
         ("police", "departments"): DATA / "police/config/departments.yaml",
+        ("police", "agencies"): DATA / "police/finder/agencies.json",
         ("police", "attestation"): CONFIG / "police/deployment-attestation.yaml",
     }
     path = files.get((args.project, args.file))
@@ -679,7 +721,8 @@ def main():
     logs = add("logs", show_logs)
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--services", action="store_true", help="the services instead of the latest job")
-    for name, handler in (("up", up), ("collect", collect)):   # collect passes everything after "--" to the application
+    add("findings", findings).add_argument("name", nargs="?")
+    for name, handler in (("up", up), ("collect", collect), ("scout", scout), ("find", find)):   # all but up pass everything after "--" to the application
         command = add(name, handler)
         command.add_argument("--alongside", action="store_true", help="although the other project is running")
         if name == "up":
@@ -704,7 +747,7 @@ def main():
     own, separator, passed_on = _split(sys.argv[1:])
     args = parser.parse_args(own)
     args.arguments = passed_on
-    if separator and args.command not in ("collect", "compose"):
+    if separator and args.command not in ("collect", "scout", "find", "compose"):
         parser.error(f'"{args.command}" takes nothing after "--"')
     if os.geteuid():
         raise Refused("run it with sudo")

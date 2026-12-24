@@ -27,12 +27,13 @@ PROJECTS = {
         "folder": "police-archival",
         "compose_name": "police-archive",
         "job_service": "collector",
-        "build": ["browser", "gateway", "collector", "processor", "test"],
+        "finder_service": "finder",   # searches for missing websites, apart from everything that collects
+        "build": ["browser", "gateway", "collector", "processor", "test"],   # finder and lookup use the images of collector and gateway
         "pull": ["clamd"],
         "profiles": ["openai-api", "anthropic-api", "openai-cli", "anthropic-cli"],
         "always": {"browser", "gateway", "processor", "clamd"},
-        "secrets": {"llm-openai-api": {"openai_api_key"}, "llm-anthropic-api": {"anthropic_api_key"}},
-        "internet": {"gateway", "llm-openai-api", "llm-anthropic-api", "llm-openai-egress", "llm-anthropic-egress", "clamav-update"},
+        "secrets": {"llm-openai-api": {"openai_api_key"}, "llm-anthropic-api": {"anthropic_api_key"}, "lookup": {"brave_api_key"}},
+        "internet": {"gateway", "lookup", "llm-openai-api", "llm-anthropic-api", "llm-openai-egress", "llm-anthropic-egress", "clamav-update"},
         "offline": {"processor", "clamd", "test"},
     },
 }

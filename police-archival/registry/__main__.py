@@ -4,8 +4,69 @@ import argparse
 import json
 import sys
 
-from registry.build import Registry, build, check_websites, draft
+from pathlib import Path
+
+from registry import findings, sources
+from registry.build import DATA, FINDINGS, MAPS, Registry, build, check_websites, draft
 from registry.sources import SourceError
+
+
+def ascii_only(text):
+    """Text from websites must not control the terminal."""
+    return str(text or "").encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _add_proposals(registry, path):
+    rows = findings.read(FINDINGS)
+    agencies = registry.rows("SELECT * FROM agency")
+    domains = sources.read_domains(DATA / "raw")
+    counts = findings.add_proposals(path, rows, agencies, domains)
+    findings.write(FINDINGS, rows)
+    build(log=lambda _: None)
+    print(", ".join(f"{count} {name}" for name, count in counts.items()))
+    if counts["proposed"]:
+        print("look at the proposed ones: python3 -m registry review")
+
+
+def _add_maps(registry, paths, ori):
+    if ori and len(paths) > 1:
+        raise SourceError("--ori goes with one map")
+    rows = findings.read(FINDINGS)
+    known = {row["ori"] for row in registry.rows("SELECT ori FROM agency")}
+    for path in paths:
+        name, new = findings.add_map(path, rows, known, MAPS, ori)
+        print(f"{name}: map saved, {new} new proposal(s)")
+    findings.write(FINDINGS, rows)
+    build(log=lambda _: None)
+
+
+def _review(registry, state):
+    rows, last = registry.findings(status="proposed", state=state), None
+    for row in rows:
+        if row["ori"] != last:
+            last = row["ori"]
+            print(f"\n{last}  {row['state']}  {row['name']}")
+        print(f"  {row['use']:<13} {ascii_only(row['url'])}")
+        if row["evidence_url"] != row["url"]:
+            print(f"      seen on {ascii_only(row['evidence_url'])}")
+        print(f"      {ascii_only(row['note'])}")
+    print(f"\n{len(rows)} proposal(s). Open each address yourself, then: approve ORI [URL ...], "
+          "or reject ORI [URL ...]")
+
+
+def _maps(registry, state, kind):
+    names = {row["ori"]: row for row in registry.rows("SELECT ori, name, state FROM agency")}
+    maps = [(ori, found) for ori, found in findings.read_maps(MAPS).items()
+            if ori in names and state in (None, names[ori]["state"])]
+    # Records that disappear from the website come first.
+    maps.sort(key=lambda item: not any(d["keeps_only_recent"] for d in item[1]["documents"]))
+    for ori, found in maps:
+        lines = findings.summarize(found, kind)
+        if lines or not kind:
+            print(f"\n{ori}  {names[ori]['state']}  {names[ori]['name']}: {found['status']}, "
+                  f"{found['scouted_at'][:10]}")
+            print("".join(f"    {ascii_only(line)}\n" for line in "\n".join(lines).splitlines()),
+                  end="")
 
 
 def main(arguments=None):
@@ -30,6 +91,26 @@ def main(arguments=None):
     search.add_argument("--json", action="store_true")
     show = commands.add_parser("show", help="everything known about one agency")
     show.add_argument("ori")
+    missing = commands.add_parser(
+        "missing", help="print agencies.json for the finder: agencies without a website")
+    missing.add_argument("--state", type=str.upper)
+    missing.add_argument("--limit", type=int, default=50)
+    proposals = commands.add_parser(
+        "add-proposals", help="check the finder's results and add them")
+    proposals.add_argument("path", type=Path)
+    maps = commands.add_parser("add-maps", help="add maps from the scout")
+    maps.add_argument("paths", type=Path, nargs="+")
+    maps.add_argument("--ori", type=str.upper, help="if the department ID does not end in it")
+    review = commands.add_parser("review", help="show what waits for a decision, with evidence")
+    review.add_argument("--state", type=str.upper)
+    for word in ("approve", "reject"):
+        decision = commands.add_parser(
+            word, help=f"{word} an agency's proposals: the named ones, or all")
+        decision.add_argument("ori", type=str.upper)
+        decision.add_argument("urls", nargs="*")
+    seen = commands.add_parser("maps", help="which records the scout saw, and where")
+    seen.add_argument("--state", type=str.upper)
+    seen.add_argument("--kind", help="such as use_of_force or stop_data")
     entry = commands.add_parser("draft", help="print departments.yaml entries to review")
     entry.add_argument("ori", nargs="+")
     options = vars(parser.parse_args(arguments))
@@ -61,9 +142,30 @@ def main(arguments=None):
                           f"{row['website_check'] or 'no website'}")
         elif command == "show":
             agency, sites = registry.get(options["ori"])
-            print(json.dumps({**agency, "websites": sites}, indent=1))
+            extra = {"websites": sites, "findings": registry.findings(agency["ori"]),
+                     "map": findings.read_maps(MAPS).get(agency["ori"])}
+            print(json.dumps({**agency, **extra}, indent=1))
         elif command == "draft":
-            print("\n\n".join(draft(*registry.get(ori)) for ori in options["ori"]))
+            print("\n\n".join(
+                draft(*registry.get(ori), registry.findings(ori.upper()))
+                for ori in options["ori"]))
+        elif command == "missing":
+            print(json.dumps(registry.missing(**options), indent=1))
+        elif command == "add-proposals":
+            _add_proposals(registry, **options)
+        elif command == "add-maps":
+            _add_maps(registry, **options)
+        elif command == "review":
+            _review(registry, **options)
+        elif command == "maps":
+            _maps(registry, **options)
+        elif command in ("approve", "reject"):
+            rows = findings.read(FINDINGS)
+            status = {"approve": "approved", "reject": "rejected"}[command]
+            for row in findings.decide(rows, options["ori"], options["urls"], status):
+                print(f"{status}: {row['use']} {ascii_only(row['url'])}")
+            findings.write(FINDINGS, rows)
+            build(log=lambda _: None)
     except SourceError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
