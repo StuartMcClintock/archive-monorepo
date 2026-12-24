@@ -15,11 +15,16 @@ from police_archive.finder.models import Agency, FinderResults
 from police_archive.finder.places import names_place, names_state
 from police_archive.finder.runner import load_agencies, run_finder, tried_before
 from police_archive.llm.session import RunModel
-from police_archive.lookup.service import SEARCH_URL, LookupCore, create_app
+from police_archive.fetch.client import FetchError
+from police_archive.lookup.providers import PROVIDERS
+from police_archive.lookup.service import LookupCore, create_app
 from police_archive.network.throttle import HostThrottle
 from tests.support.fakes import FakeUpstream, OfflineCase, Reply, ScriptedModel, html, no_sleep
 
 KEY = "synthetic-search-key"
+KEYS = {"brave": KEY, "tavily": "synthetic-tavily-key"}
+SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+TAVILY_URL = "https://api.tavily.com/search"
 SITE = "https://www.deltaville.example"
 AGENCY = Agency(ori="TX0000001", name="Deltaville Police Department", type="City",
                 place="DELTAVILLE", counties="LAMAR", state="TX")
@@ -40,6 +45,13 @@ class Internet(FakeUpstream):
     def open(self, method: str, url: str, *arguments: Any, **options: Any) -> Any:
         if url.startswith(SEARCH_URL):
             self.replies[url] = self.answer
+        elif url == TAVILY_URL and self.answer.status == 200:
+            items = json.loads(self.answer.body)["web"]["results"]
+            self.replies[url] = Reply(json.dumps({"results": [
+                {"url": i["url"], "title": i["title"], "content": "y", "score": 1} for i in items
+            ]}).encode())
+        elif url == TAVILY_URL:
+            self.replies[url] = self.answer
         return super().open(method, url, *arguments, **options)
 
     def searches(self) -> list[str]:
@@ -55,18 +67,22 @@ class FinderTests(OfflineCase):
         self.internet.replies[f"{SITE}/police?id=1"] = html(
             "<title>City of Deltaville</title><p>12 Main, Deltaville, TX 75460</p>")
         self.settings = self.configuration.settings
+        self.keys = {"brave": KEY}
+        self.search = "auto"
 
     def lookup(self) -> LookupClient:
-        core = LookupCore(self.settings, KEY, self.internet, HostThrottle(sleep=no_sleep))
+        core = LookupCore(self.settings, self.keys, self.internet, HostThrottle(sleep=no_sleep))
         transport = httpx.ASGITransport(create_app(core))
         return LookupClient(httpx.AsyncClient(transport=transport, base_url="http://lookup:8084"))
 
     async def find(self, *turns: Any, agencies: tuple[Agency, ...] = (AGENCY,)) -> FinderResults:
         self.model = ScriptedModel(turns)
         self.lookup_client = self.lookup()
+        provider = await self.lookup_client.check(self.search)
         self.path, results = await run_finder(
             self.settings, list(agencies), self.lookup_client,
-            RunModel(self.model, self.llm, sleep=no_sleep), self.tmp / "results", sleep=no_sleep)
+            RunModel(self.model, self.llm, sleep=no_sleep), self.tmp / "results", sleep=no_sleep,
+            search=provider)
         return results
 
     def results(self, turn: int = -1) -> list[str]:
@@ -86,6 +102,54 @@ class FinderTests(OfflineCase):
         for _, url, headers in self.internet.requests:
             self.assertEqual("X-Subscription-Token" in headers, url.startswith(SEARCH_URL), url)
         self.assertNotIn(KEY, json.dumps(self.model.observations) + self.path.read_text())
+
+    async def test_the_same_result_from_either_search(self) -> None:
+        self.keys, found = KEYS, []
+        for self.search in PROVIDERS:
+            self.internet.requests.clear()
+            self.internet.bodies.clear()
+            results = await self.find([SEARCH], [("open_result", {"result_id": "R1"})], [PROPOSE])
+            self.assertEqual(results.search, self.search)
+            found.append(results.proposals)
+            sent = json.dumps(self.internet.requests)
+            for name, key in KEYS.items():  # Each key goes only to its own provider.
+                self.assertEqual(sent.count(key), int(name == self.search))
+        self.assertEqual(found[0], found[1])
+        method, url, headers = self.internet.requests[0]
+        self.assertEqual((method, url), ("POST", TAVILY_URL))
+        self.assertEqual(headers["Authorization"], f"Bearer {KEYS['tavily']}")
+        body = json.loads(self.internet.bodies[0] or b"")
+        self.assertEqual(body["query"], "Deltaville police Texas")
+        # Anything but this costs two credits for each search.
+        self.assertEqual((body["search_depth"], body["auto_parameters"]), ("basic", False))
+
+    async def test_which_search_is_used(self) -> None:
+        brave, tavily = {"brave": KEY}, {"tavily": KEYS["tavily"]}
+        for keys, wanted, expected in (
+            (brave, "auto", "brave"), (tavily, "auto", "tavily"), (KEYS, "auto", "brave"),
+            (KEYS, "tavily", "tavily"), (brave, "tavily", None), (tavily, "brave", None),
+        ):
+            self.keys = keys
+            with self.subTest(keys=list(keys), wanted=wanted):
+                if expected:
+                    self.assertEqual(await self.lookup().check(wanted), expected)
+                    continue
+                with self.assertRaises(FetchError) as caught:
+                    await self.lookup().check(wanted)
+                self.assertEqual(caught.exception.code, "no_search_key")
+
+    async def test_a_used_up_plan_stops_and_the_other_search_goes_on(self) -> None:
+        self.keys, good = KEYS, self.internet.answer
+        end = [("give_up", {"reason": "none"})]
+        for self.search, status in (("brave", 402), ("tavily", 432), ("tavily", 433)):
+            self.internet.answer = Reply(b"{}", status=status)
+            results = await self.find([SEARCH], agencies=(AGENCY, SECOND))
+            self.assertEqual((results.stopped_by, results.not_found), ("search_quota", []))
+            used = {url.split("?")[0] for url in self.internet.urls()}
+            self.assertEqual(used, {SEARCH_URL} | ({TAVILY_URL} if status > 402 else set()))
+        self.internet.answer, self.search = good, "brave"
+        await self.find([SEARCH], end, [SEARCH], end, agencies=(AGENCY, SECOND))
+        self.assertEqual(tried_before(self.path.parent), {AGENCY.ori, SECOND.ori})
 
     async def test_what_the_model_cannot_do(self) -> None:
         results = await self.find(

@@ -32,7 +32,7 @@ PROJECTS = {
         "pull": ["clamd"],
         "profiles": ["openai-api", "anthropic-api", "openai-cli", "anthropic-cli"],
         "always": {"browser", "gateway", "processor", "clamd"},
-        "secrets": {"llm-openai-api": {"openai_api_key"}, "llm-anthropic-api": {"anthropic_api_key"}, "lookup": {"brave_api_key"}},
+        "secrets": {"llm-openai-api": {"openai_api_key"}, "llm-anthropic-api": {"anthropic_api_key"}, "lookup": {"brave_api_key", "tavily_api_key"}},
         "internet": {"gateway", "lookup", "llm-openai-api", "llm-anthropic-api", "llm-openai-egress", "llm-anthropic-egress", "clamav-update"},
         "offline": {"processor", "clamd", "test"},
     },

@@ -222,11 +222,16 @@ class ScoutSettings(Strict):
     timeout_seconds: float = Field(900, gt=0, le=7200)
 
 
+SearchProvider = Literal["brave", "tavily"]
+
+
 class FinderSettings(Strict):
     """Budgets for finding one agency's website. run.no_limits does not lift them."""
 
     folder: Path = Path("data/finder")  # Holds agencies.json and results/.
 
+    # For one run: --search. "auto" takes the one that has a key, and Brave if both have one.
+    search: SearchProvider | Literal["auto"] = "auto"
     max_searches: int = Field(4, ge=1, le=20)
     max_pages: int = Field(6, ge=1, le=30)
     max_turns: int = Field(10, ge=1, le=50)

@@ -16,7 +16,7 @@ attack on one component gains little. Containers reduce risk; they do not remove
 | processor | none | none | results only |
 | clamd | none | none | its socket |
 | finder | broker and lookup only | none | its own results |
-| lookup | internet, finder | search key | nothing |
+| lookup | internet, finder | search keys | nothing |
 | clamav-update | internet | none | definitions |
 
 Only one LLM broker needs to run: the one you selected. API brokers contact provider URLs fixed in code.

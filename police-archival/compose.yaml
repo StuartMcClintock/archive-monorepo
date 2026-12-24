@@ -243,7 +243,7 @@ services:
       - ${FINDER_DIR:-./data/finder}:/data/finder
     depends_on: {lookup: {condition: service_healthy}}  # Start the LLM broker by profile first.
 
-  # The finder's only way out. Holds the search key, and opens only addresses that a search returned.
+  # The finder's only way out. Holds the search keys, and opens only addresses that a search returned.
   lookup:
     <<: *hardening
     profiles: [find]
@@ -262,7 +262,7 @@ services:
     networks: [lookup_internal, lookup_egress]
     volumes:
       - ./config/collection.yaml:/config/collection.yaml:ro
-    secrets: [brave_api_key]
+    secrets: [brave_api_key, tavily_api_key]
     healthcheck:
       test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8084/healthz', timeout=5)"]
       interval: 60s
@@ -361,3 +361,5 @@ secrets:
     file: ./secrets/anthropic_api_key
   brave_api_key:
     file: ./secrets/brave_api_key
+  tavily_api_key:
+    file: ./secrets/tavily_api_key

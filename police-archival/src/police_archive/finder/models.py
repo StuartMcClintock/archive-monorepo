@@ -46,6 +46,7 @@ class FinderResults(Strict):
     run_id: str
     started_at: str
     model: str
+    search: str | None = None  # The search provider, so that their results can be compared.
     stopped_by: str | None = None  # Why the rest of the list was not tried.
     proposals: list[Proposal] = Field(default_factory=list)
     not_found: list[NotFound] = Field(default_factory=list)

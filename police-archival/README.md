@@ -95,7 +95,7 @@ agency never published.
 | `.env` | Archive location, LLM selection, live switch. No secrets |
 | [`../images/pins.conf`](../images/README.md) | Docker images by digest, shared with the curriculum project |
 | `secrets/openai_api_key`, `secrets/anthropic_api_key` | For API backends; each goes only to its broker |
-| `secrets/brave_api_key` | Only for the finder; goes only to its lookup service |
+| `secrets/brave_api_key`, `secrets/tavily_api_key` | Only for the finder, which needs one of them; they go only to its lookup service |
 
 - **No limits.** `run.no_limits` is on, so pages, files, revisits, turns, tokens and time per
   department are unlimited, whatever the settings below say. Add `--limits` to a `collect` command to

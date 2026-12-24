@@ -55,9 +55,12 @@ async def run_finder(
     *,
     sleep: Sleep = asyncio.sleep,
     report: Callable[[Proposal | NotFound], None] = lambda _: None,
+    search: str | None = None,
 ) -> tuple[Path, FinderResults]:
     """One agency after the other. The file is rewritten after each, so nothing is lost."""
-    results = FinderResults(run_id=new_run_id(), started_at=iso(), model=model.config.model)
+    results = FinderResults(
+        run_id=new_run_id(), started_at=iso(), model=model.config.model, search=search
+    )
     path = folder / f"{results.run_id}.json"
     log = EventLog(folder / "logs" / f"{results.run_id}.jsonl")
     for agency in agencies:
