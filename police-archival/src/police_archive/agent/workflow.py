@@ -90,10 +90,13 @@ class DepartmentWorkflow:
                     classification=known.classification,
                     label=known.label,
                     discovered_on=entry.discovered_on if entry else None,
-                    # The label has not been re-read, but the same URL keeps its stated period.
-                    coverage=entry.coverage if entry else None,
+                    # The label has not been re-read. If the content changed, its period is worked
+                    # out again: some sites replace the file behind the same URL every week.
+                    suggestion=entry.coverage if entry else None,
+                    basis="the previous version" if entry else None,
                     publication_date=entry.publication_date if entry else None,
-                    date_evidence=entry.date_evidence if entry else None,
+                    link_context=entry.link_context if entry else [],
+                    found_through=entry.found_through if entry else [],
                     etag=known.etag,
                     last_modified=known.last_modified,
                 )

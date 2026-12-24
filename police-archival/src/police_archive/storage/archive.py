@@ -19,6 +19,7 @@ from pathlib import Path
 
 from police_archive.config import Department
 from police_archive.models import (
+    Certainty,
     Classification,
     CollectionPage,
     DateSpan,
@@ -61,6 +62,11 @@ class NewVersion:
     publication_date: date | None = None
     coverage: DateSpan | None = None
     date_evidence: str | None = None
+    coverage_certainty: Certainty | None = None
+    coverage_guess: DateSpan | None = None
+    coverage_clues: list[str] = field(default_factory=list)
+    link_context: list[str] = field(default_factory=list)
+    found_through: list[str] = field(default_factory=list)
     content_type: str | None = None
     extraction_detail: str | None = None
     extracted: list[ExtractedFile] = field(default_factory=list)
@@ -218,6 +224,11 @@ class DepartmentArchive:
             publication_date=version.publication_date,
             coverage=version.coverage,
             date_evidence=version.date_evidence,
+            coverage_certainty=version.coverage_certainty,
+            coverage_guess=version.coverage_guess,
+            coverage_clues=version.coverage_clues,
+            link_context=version.link_context,
+            found_through=version.found_through,
             source_time_zone=self.department.time_zone,
             collected_at=iso(),
             run_id=version.run_id,
@@ -246,6 +257,22 @@ class DepartmentArchive:
         self.save_sources()
         self._index.add_versions([entry])
         return entry
+
+    def update_entry(self, entry: ManifestEntry) -> None:
+        """Correct what is known about a preserved file. The file keeps its place and name, which
+        handoffs refer to, so its folder can still say "unknown-coverage"."""
+        manifest = self.root / Path(entry.original_path).parent.parent / "manifest.jsonl"
+        lines = []
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                known = ManifestEntry.model_validate_json(line)
+                lines.append(entry.model_dump_json() if known.version_id == entry.version_id
+                             else line)
+        atomic_write_text(manifest, "\n".join(lines) + "\n")
+        self.entries = [
+            entry if known.version_id == entry.version_id else known for known in self.entries
+        ]
+        self._index.add_versions([entry])
 
     def register_page(self, url: str, label: str | None) -> None:
         if all(page.url != url for page in self.sources.collection_pages):
@@ -314,7 +341,8 @@ class DepartmentArchive:
                     entry.coverage is None for entry in self.entries
                 ),
                 "note": (
-                    "Periods come from dates written in the source's own labels. Completeness "
+                    "Periods are confirmed or likely: see coverage_certainty in the manifests. "
+                    "Uncertain guesses are not counted. Completeness "
                     "within or outside them has not been established. An uncovered interval may "
                     "mean unpublished, removed, unsupported or not found."
                 ),

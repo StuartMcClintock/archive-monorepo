@@ -120,9 +120,28 @@ def span(entry):
     return None
 
 
+CERTAINTY = {"confirmed": "good", "likely": "good", "uncertain": "warning", "unknown": "warning"}
+
+
+def certainty(entry):
+    """How sure the period is. Records from before this was judged have none."""
+    level = entry.get("coverage_certainty")
+    return level if level in CERTAINTY else "not judged" if span(entry) else "unknown"
+
+
 def period(entry):
-    dates = span(entry)
-    return "unknown" if not dates else str(dates[0]) if dates[0] == dates[1] else f"{dates[0]} to {dates[1]}"
+    level = certainty(entry)
+    dates = span({"coverage": entry.get("coverage_guess")} if level == "uncertain" else entry)
+    if not dates:
+        return "unknown"
+    shown = str(dates[0]) if dates[0] == dates[1] else f"{dates[0]} to {dates[1]}"
+    return status("warning", f"perhaps {shown}") if level == "uncertain" else shown
+
+
+def clues(entry):
+    """What the period was read from, as a list."""
+    found = [clue for clue in entry.get("coverage_clues") or [] if isinstance(clue, str)][:10] or [entry.get("date_evidence") or "–"]
+    return "<br>".join(esc(clue) for clue in found)
 
 
 # ---------------------------------------------------------------- archive
@@ -226,7 +245,7 @@ def months(archive, entries):
         rows += f"<tr><th>{year}</th>{cells}</tr>"
     heads = "".join(f"<th>{calendar.month_abbr[month]}</th>" for month in range(1, 13))
     return (f'<table class="months"><tr><th></th>{heads}</tr>{rows}</table><p class="key soft"><i class="full"></i>every day covered<i class="part"></i>some days'
-            '<i></i>nothing saved. The number is how many files cover the month.</p>')
+            '<i></i>nothing saved. The number is how many files cover the month. Uncertain periods are left out.</p>')
 
 
 def file_rows(archive, entries, words=""):
@@ -235,9 +254,9 @@ def file_rows(archive, entries, words=""):
         kind, text = TEXT_STATUS.get(entry.get("extraction_status"), ("warning", "unknown"))
         name = entry.get("link_label") or entry.get("source_filename") or str(entry.get("original_path")).rsplit("/", 1)[-1]
         version = f' <span class="soft">version {esc(entry.get("version"))}</span>' if entry.get("version") != 1 else ""
-        rows.append((f'<a href="{archive.link("/file", id=entry.get("version_id"), q=words)}">{esc(name)}</a>{version}', period(entry), esc(entry.get("format")), size(entry.get("size")),
+        rows.append((f'<a href="{archive.link("/file", id=entry.get("version_id"), q=words)}">{esc(name)}</a>{version}', period(entry), esc(certainty(entry)), esc(entry.get("format")), size(entry.get("size")),
                      status(kind, text), esc(entry.get("department_id"))))
-    return table(("File", "Period", "Type", "Size#", "Text|", "Department|"), rows, "No file matches.")
+    return table(("File", "Period", "Certainty|", "Type", "Size#", "Text|", "Department|"), rows, "No file matches.")
 
 
 def pull_rows(archive, found):
@@ -255,7 +274,8 @@ def concerns(archive, entries):
         ("warning", "is a web page, not a document", "are web pages, not documents", lambda e: e.get("format") == "html"),
         ("critical", "could not be read", "could not be read", lambda e: e.get("extraction_status") == "failed"),
         ("warning", "has no readable text, such as a scan", "have no readable text, such as scans", lambda e: e.get("extraction_status") == "unsupported"),
-        ("warning", "has no known period", "have no known period", lambda e: not span(e)),
+        ("warning", "has an uncertain period", "have uncertain periods", lambda e: certainty(e) == "uncertain"),
+        ("warning", "has no known period", "have no known period", lambda e: certainty(e) == "unknown"),
         ("warning", "is smaller than 2 KB", "are smaller than 2 KB", lambda e: isinstance(e.get("size"), int) and e["size"] < 2000),
     )
     found = [(kind, f"{plural(len(hits), 'file')} {one if len(hits) == 1 else many}", hits) for kind, one, many, test in checks if (hits := [e for e in entries if test(e)])]
@@ -396,6 +416,8 @@ def file_list(archive, query):
     for key, field in (("department", "department_id"), ("type", "format"), ("text", "extraction_status")):
         if query.get(key):
             entries = [entry for entry in entries if entry.get(field) == query[key]]
+    if query.get("certainty"):
+        entries = [entry for entry in entries if certainty(entry) == query["certainty"]]
     match = re.fullmatch(r"(\d{4})(?:-(\d\d))?", query.get("month", "") or query.get("year", ""))
     if match and 1 <= int(match[2] or 1) <= 12 and int(match[1]):
         first, last = date(int(match[1]), int(match[2] or 1), 1), int(match[2] or 12)
@@ -422,10 +444,10 @@ def file_list(archive, query):
     years = {str(year) for entry in archive.entries if (dates := span(entry)) for year in range(dates[0].year, dates[1].year + 1)}
     form = (f'<form action="/files"><input type="hidden" name="archive" value="{esc(archive.tag)}"><label>Search<input type="search" name="q" value="{esc(query.get("q"))}"></label>'
             f'<label><input type="checkbox" name="inside" value="1"{" checked" if query.get("inside") else ""}> also inside the files</label>'
-            + choice("department", "Department", known["department"]) + choice("year", "Year", years) + choice("type", "Type", known["type"])
+            + choice("department", "Department", known["department"]) + choice("year", "Year", years) + choice("certainty", "Certainty", {certainty(entry) for entry in archive.entries}) + choice("type", "Type", known["type"])
             + choice("text", "Text", known["text"], {key: f"{text} ({key.replace('_', ' ')})" if key == "native_machine_readable" else text for key, (_, text) in TEXT_STATUS.items()}) + "<button>Show</button></form>")
     page = int(query["page"]) if re.fullmatch(r"\d{1,6}", query.get("page", "")) else 0
-    shown, kept = entries[page * ROWS:(page + 1) * ROWS], {key: query.get(key) for key in ("q", "inside", "department", "year", "month", "type", "text")}
+    shown, kept = entries[page * ROWS:(page + 1) * ROWS], {key: query.get(key) for key in ("q", "inside", "department", "year", "month", "certainty", "type", "text")}
     turn = "".join(f'<a href="{archive.link("/files", **kept, page=number)}">{text}</a> ' for number, text, there in ((page - 1, "Previous", page > 0), (page + 1, "Next", (page + 1) * ROWS < len(entries))) if there)
     limits = f' in {esc(query["month"])}. <a href="{archive.link("/files")}">Show all</a>' if query.get("month") else ""
     return "Files", f"<section>{form}</section><section><p>{plural(len(entries), 'file')}{limits}</p>{notes}{file_rows(archive, shown, query.get('q', '') if query.get('inside') else '')}<p>{turn}</p></section>", False
@@ -436,7 +458,8 @@ def file_page(archive, query):
     label = entry.get("link_label") or entry.get("source_filename") or "Unnamed file"
     kind, text = TEXT_STATUS.get(entry.get("extraction_status"), ("warning", "unknown"))
     scan = entry.get("scan") if isinstance(entry.get("scan"), dict) else {}
-    facts = [("Period", period(entry)), ("Read from", esc(entry.get("date_evidence") or "–")), ("Type", f"{esc(entry.get('format'))}, {size(entry.get('size'))}"), ("Kind of record", esc(str(entry.get("classification")).replace("_", " "))),
+    facts = [("Period", period(entry)), ("Certainty", status(CERTAINTY.get(certainty(entry), "warning"), certainty(entry))), ("Clues", clues(entry)),
+             ("Path", " &lsaquo; ".join(esc(name) for name in (entry.get("found_through") or [])[:20] if isinstance(name, str)) or "–"), ("Type", f"{esc(entry.get('format'))}, {size(entry.get('size'))}"), ("Kind of record", esc(str(entry.get("classification")).replace("_", " "))),
              ("Text", status(kind, text) + (f' <span class="soft">{esc(entry.get("extraction_detail"))}</span>' if entry.get("extraction_detail") else "")),
              ("Department", esc(entry.get("publishing_agency"))), ("Source", outside(entry.get("source_url"))), ("Found on", outside(entry.get("discovered_on"))),
              ("Saved", f'{when(entry.get("collected_at"))} by <a href="{archive.link("/pull", id=entry.get("run_id"))}">this pull</a>'),

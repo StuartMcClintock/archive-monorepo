@@ -13,7 +13,7 @@ from police_archive.documents.dates import verify_span
 from police_archive.fetch.client import Fetched, FetchError
 from police_archive.fetch.html import ParsedPage, parse_page
 from police_archive.fetch.retry import with_retries
-from police_archive.models import Classification, OutcomeStatus, ResourceOutcome
+from police_archive.models import Classification, DateSpan, OutcomeStatus, ResourceOutcome
 from police_archive.network.url_policy import host_of
 from police_archive.orchestration.acquire import AcquireRequest, Acquirer, UnopenedPage
 from police_archive.util import clean_metadata
@@ -168,6 +168,8 @@ class Toolbox:
             unopened=link.link.kind == "page_or_unknown"
             and link.id not in state.source_ids
             and all(page.link_id != link.id for page in state.pages.values()),
+            link_context=[text for text in (link.link.row, link.link.heading) if text],
+            found_through=state.path_to(link),
         )
         notes = self._apply_dates(request, link, call)
         department = state.department
@@ -195,11 +197,14 @@ class Toolbox:
     def _apply_dates(
         self, request: AcquireRequest, link: LinkRecord, call: tools.DownloadDocument
     ) -> list[str]:
-        """Keep only dates that can be read back out of the page's own words."""
+        """Dates in the link's own words are evidence. Others are only the agent's suggestion."""
         text, heading = link.link.text, link.link.heading or ""
         evidence = [text, link.filename, link.link.row or "", f"{text} {heading}"]
         notes = []
         if call.coverage_start and call.coverage_end:
+            if call.coverage_start <= call.coverage_end:
+                request.suggestion = DateSpan(start=call.coverage_start, end=call.coverage_end)
+                request.basis = clean_metadata(call.coverage_basis, 200)
             verified = verify_span(call.coverage_start, call.coverage_end, evidence)
             if verified:
                 request.coverage, request.date_evidence = verified

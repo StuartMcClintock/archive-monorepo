@@ -6,11 +6,20 @@ import asyncio
 import hashlib
 import os
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from email.message import Message
 from pathlib import Path
 
 from police_archive.config import Department, Limits
+from police_archive.documents.period import (
+    Labels,
+    Period,
+    clean_clues,
+    read_document,
+    read_text,
+    text_files,
+    work_out,
+)
 from police_archive.documents.scanner import Scanner, ScannerError
 from police_archive.documents.signature import (
     SNIFF_BYTES,
@@ -47,12 +56,29 @@ class AcquireRequest:
     classification: Classification
     label: str | None = None
     discovered_on: str | None = None
-    coverage: DateSpan | None = None
+    coverage: DateSpan | None = None  # Only a period that the link's own words state.
+    suggestion: DateSpan | None = None
+    basis: str | None = None
+    link_context: list[str] = field(default_factory=list)
+    found_through: list[str] = field(default_factory=list)
     publication_date: date | None = None
     date_evidence: str | None = None
     etag: str | None = None
     last_modified: str | None = None
     unopened: bool = False  # Nobody has looked at this link, so a web page is not yet a record.
+
+
+def _period(request: AcquireRequest, filename: str | None, texts: list[Path]) -> Period:
+    latest = datetime.now(UTC).date()
+    names = [request.label, *request.link_context, url_filename(request.url), filename]
+    return work_out(
+        Labels(tuple(name for name in names if name), tuple(request.found_through)),
+        read_document(read_text(texts), latest),
+        latest,
+        request.coverage,
+        request.suggestion,
+        request.basis,
+    )
 
 
 class UnopenedPage(Exception):
@@ -194,6 +220,15 @@ class Acquirer:
                     return self._quarantine(
                         request, download, "processor_rejected", extraction.detail
                     )
+                source_filename = clean_metadata(filename or url_filename(fetched.final_url))
+                period = await asyncio.to_thread(
+                    _period,
+                    request,
+                    source_filename,
+                    text_files(
+                        extraction.status, download.path, [item.path for item in extraction.files]
+                    ),
+                )
                 version = NewVersion(
                     source=download.path,
                     sha256=download.sha256,
@@ -204,11 +239,16 @@ class Acquirer:
                     redirect_chain=fetched.redirects,
                     discovered_on=request.discovered_on,
                     link_label=clean_metadata(request.label),
-                    source_filename=clean_metadata(filename or url_filename(fetched.final_url)),
+                    source_filename=source_filename,
                     classification=request.classification,
                     publication_date=request.publication_date,
-                    coverage=request.coverage,
+                    coverage=period.coverage,
+                    coverage_certainty=period.certainty,
+                    coverage_guess=period.guess,
+                    coverage_clues=clean_clues(period),
                     date_evidence=clean_metadata(request.date_evidence),
+                    link_context=request.link_context,
+                    found_through=request.found_through,
                     content_type=clean_metadata(fetched.content_type, 100),
                     scan=scan,
                     extraction_status=extraction.status,

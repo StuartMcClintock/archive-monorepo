@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from police_archive.config import (
     load_configuration,
     load_settings,
 )
+from police_archive.documents.period import clean_clues, show
 from police_archive.documents.scanner import ClamdScanner, ScannerError
 from police_archive.fetch.client import FetchError, GatewayClient
 from police_archive.llm.base import LlmError
@@ -32,8 +34,9 @@ from police_archive.llm.contract import (
     resolve_llm,
 )
 from police_archive.llm.session import RunModel
-from police_archive.models import DepartmentSources
+from police_archive.models import Certainty, DepartmentSources
 from police_archive.orchestration.job import Dependencies
+from police_archive.orchestration.periods import redo_periods
 from police_archive.orchestration.runner import RunLockedError, run_collection
 from police_archive.processing.client import ProcessorError, SpoolExtractor
 from police_archive.security.preflight import (
@@ -79,6 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
     add("validate-config", "Check configuration files offline.")
     status = add("status", "Show the summary of a run.", departments=False)
     status.add_argument("--run-id", required=True)
+    periods = add("periods", "Work out the periods of files that are already archived. Offline.")
+    periods.add_argument("--dry-run", action="store_true", help="Show the result, change nothing.")
     add("list-pending-sources", "List external domains awaiting manual approval.")
     return parser
 
@@ -256,6 +261,21 @@ def _pending(args: argparse.Namespace) -> int:
     return 0
 
 
+def _periods(args: argparse.Namespace) -> int:
+    configuration = load_configuration(args.settings, args.config)
+    counts: Counter[str] = Counter()
+    for item in redo_periods(configuration, dry_run=args.dry_run):
+        counts[item.period.certainty.value] += 1
+        span = show(item.period.span) if item.period.span else "-"
+        # Labels come from websites, so nothing but printable ASCII reaches the terminal.
+        print(f"{item.period.certainty.value:<9}  {span:<24}  {ascii(item.entry.link_label)}")
+        for clue in clean_clues(item.period):
+            print(f"             {ascii(clue)[1:-1]}")
+    print(", ".join(f"{counts[level]} {level}" for level in Certainty))
+    print("nothing was changed" if args.dry_run else "the records are updated; no file was moved")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -266,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
                 return asyncio.run(_check(args))
             case "validate-config":
                 return _validate(args)
+            case "periods":
+                return _periods(args)
             case "status":
                 return _status(args)
             case _:

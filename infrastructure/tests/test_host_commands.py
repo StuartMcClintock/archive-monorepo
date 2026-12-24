@@ -82,6 +82,19 @@ class HostCommandTests(unittest.TestCase):
         self.call(self.host.up, project="police", profile=list(profiles) or None, alongside=False)
         return [argument for argument in self.composed[-1] if argument.startswith("--profile")]
 
+    def test_periods_need_a_built_release_and_no_running_job(self):
+        self.install(FIRST)
+        with self.assertRaisesRegex(Refused, "not built"):
+            self.call(self.host.redo_periods, project="police", dry_run=True)
+        self.build()
+        self.host.compose = lambda project, *arguments, **options: self.composed.append(arguments) or mock.Mock(stdout="1 likely\x1b[31m\n")
+        self.assertNotIn("\x1b", self.call(self.host.redo_periods, project="police", dry_run=True))
+        self.assertEqual(self.composed[-1][-3:], ("collector", "periods", "--dry-run"))
+        self.assertIn("--no-deps", self.composed[-1])
+        self.host.containers = lambda *a, **k: [{"Names": "job"}]
+        with self.assertRaisesRegex(Refused, "a collection is running"):
+            self.call(self.host.redo_periods, project="police", dry_run=False)
+
     def test_the_codex_program_moves_on_to_the_next_release(self):
         codex = self.install(FIRST)
         self.assertIn("vendor/codex is missing", self.build())

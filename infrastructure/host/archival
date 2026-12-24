@@ -522,6 +522,20 @@ def show_pulls(args):
     print("the files of one pull: sudo archival pulls police <id>" if found else "no pull yet")
 
 
+def redo_periods(args):
+    """Work out again which period each saved file covers. Offline: nothing is downloaded, and no model is asked."""
+    need_volume()
+    if args.project != "police":
+        raise Refused("only police records periods this way")
+    if read_state("built-police").get("commit") != current_release("police").name:
+        raise Refused("the current release is not built. On your Mac: ./infra update police")
+    if containers("police", jobs=True):
+        raise Refused("a collection is running. Wait until it ends, or: sudo archival stop-jobs")
+    check_policy("police", current_release("police"))
+    done = compose("police", "--profile", "*", "run", "--rm", "-T", "--no-deps", "collector", "periods", *(["--dry-run"] if args.dry_run else []))
+    print(printable(done.stdout), end="")
+
+
 def manage_data(args):
     """List, set aside, restore or delete collected data."""
     need_volume()
@@ -676,6 +690,7 @@ def main():
     data.add_argument("action", nargs="?", default="list", choices=["list", "set-aside", "restore", "delete"])
     data.add_argument("name", nargs="?", help='a name from the list. For delete also "current"')
     add("pulls", show_pulls).add_argument("pull", nargs="?", metavar="id")
+    add("periods", redo_periods).add_argument("--dry-run", action="store_true", help="show the result, change nothing")
     logs = add("logs", show_logs)
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--services", action="store_true", help="the services instead of the latest job")

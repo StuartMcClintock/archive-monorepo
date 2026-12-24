@@ -275,6 +275,7 @@ file changes on the website, the next incremental pull saves it as a new version
 # EC2
 sudo archival pulls police                       # every pull: date, time, result
 sudo archival pulls police <id>                  # the files that one pull saved
+sudo archival periods police --dry-run           # which period each file covers, and why. Without --dry-run, the records are updated
 sudo archival data police                        # the current archive, and what was set aside
 sudo archival data police set-aside              # start again with an empty archive. Named after its latest pull
 sudo archival data police restore <name>         # bring it back. The current archive must be empty

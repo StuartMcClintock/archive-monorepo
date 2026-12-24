@@ -24,8 +24,10 @@ page or folder with fetch_page; its links are the records.
 request_domain_approval; a person will decide.
 - If a relevant source needs a login, a search form or an unsupported file type, use \
 report_unsupported.
-- State dates only when they are written in the link text, filename, row or heading. Leave them \
-out otherwise; unknown is a correct answer.
+- With each download, suggest the period that the file covers, using the link's own words and the \
+path that led to it. "Jan. 5 - 11" in the folder "Quarter 1" below "2026" is 2026-01-05 to \
+2026-01-11. Name the clues in coverage_basis. Leave the period out when there are no clues; never \
+make one up. The date something was posted is not the period it covers.
 - When unhandled links are not relevant and nothing else is worth opening, call finish_collection.
 - Do not repeat calls that brought nothing new, or try a refused link again.
 

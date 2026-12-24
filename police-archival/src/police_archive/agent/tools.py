@@ -39,8 +39,10 @@ class CheckArchive(Strict):
 class DownloadDocument(Strict):
     """Download a relevant record file, or a page that is itself a call log.
 
-    Give coverage or publication dates only when they are written in the link text, filename, row
-    or heading. Dates that are not found there are discarded.
+    Suggest the period that the file covers whenever there are clues: the link text, filename, row
+    or heading, or the pages that led here ("2026", then "Quarter 1"). Say in coverage_basis which
+    clues you used. The application compares this with the dates inside the file and decides how
+    certain it is. Give a publication date only when it is written in the link's own words.
     """
 
     link_id: LinkId
@@ -53,6 +55,7 @@ class DownloadDocument(Strict):
     ]
     coverage_start: date | None = None
     coverage_end: date | None = None
+    coverage_basis: str | None = Field(default=None, max_length=200)
     publication_date: date | None = None
 
 

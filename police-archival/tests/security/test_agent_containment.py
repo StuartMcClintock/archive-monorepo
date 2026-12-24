@@ -163,7 +163,11 @@ class ContainmentTests(OfflineCase):
             })],
         )
         self.assertIn("coverage_dates_not_found_in_evidence", self.last_results()[0]["result"])
-        self.assertTrue(list(self.archive.glob("US/WA/gammaton-pd/unknown-coverage/originals/*")))
+        # The claim changes nothing: the period is the one in the link's own words.
+        path = next(self.archive.glob("US/WA/gammaton-pd/*/manifest.jsonl"))
+        entry = json.loads(path.read_text())
+        self.assertEqual(entry["coverage"], {"start": "2021-02-01", "end": "2021-02-28"})
+        self.assertEqual(entry["coverage_certainty"], "likely")
 
     async def test_out_of_scope_downloads_are_refused(self) -> None:
         self.upstream.replies[SEED] = html(

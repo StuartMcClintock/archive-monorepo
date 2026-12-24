@@ -61,6 +61,15 @@ class DateSpan(Strict):
     end: date
 
 
+class Certainty(StrEnum):
+    """How sure a period is, decided by the rules in documents/period.py."""
+
+    CONFIRMED = "confirmed"  # A full period is stated, and the dates of the entries agree.
+    LIKELY = "likely"  # Pieced together, or stated or observed only.
+    UNCERTAIN = "uncertain"  # Weak or contradictory clues. A guess, never counted as coverage.
+    UNKNOWN = "unknown"
+
+
 class ScanRecord(Strict):
     status: str  # clean | infected | error
     engine: str | None = None
@@ -91,6 +100,12 @@ class ManifestEntry(Strict):
     publication_date: date | None = None
     coverage: DateSpan | None = None
     date_evidence: str | None = None
+    # Absent in records from before periods were worked out from the path and the text.
+    coverage_certainty: Certainty | None = None
+    coverage_guess: DateSpan | None = None  # Set only when uncertain.
+    coverage_clues: list[str] = Field(default_factory=list)
+    link_context: list[str] = Field(default_factory=list)  # Table row and heading of the link.
+    found_through: list[str] = Field(default_factory=list)  # Pages opened, the nearest first.
     source_time_zone: str | None = None
     collected_at: str
     run_id: str
