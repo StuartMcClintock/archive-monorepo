@@ -102,10 +102,10 @@ class Data:
         latest = pulls(self.folders[0])
         name = f"{latest[-1]['at'] if latest else datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
         tag = next(option for option in (name, *(f"{name}-{n}" for n in range(2, 1000))) if not (self.previous / option).exists())
-        self.previous.mkdir(mode=0o700, exist_ok=True)
+        self.previous.mkdir(mode=0o755, exist_ok=True)   # only root can enter /srv/archival anyway. The dashboard sees this folder
         for folder, relative in zip(self.folders, self.names):
             before, target = folder.stat(), self.previous / tag / relative
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             folder.rename(target)
             folder.mkdir()
             os.chown(folder, before.st_uid, before.st_gid)

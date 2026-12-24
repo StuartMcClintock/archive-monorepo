@@ -77,7 +77,8 @@ infrastructure/
   config/                  defaults.env, and your local.env (not in Git)
   compose/                 settings added to each application's compose.yaml
   scripts/                 what runs on your Mac. infra_core.py holds the decisions
-  host/                    what runs on the instance. host_core.py holds the decisions, archive_data.py manages collected data
+  host/                    what runs on the instance. host_core.py holds the decisions, archive_data.py manages collected data,
+                           dashboard.py shows it
   tests/                   offline tests
 ```
 
@@ -149,8 +150,10 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | Where | Command | Effect |
 | --- | --- | --- |
 | M | `./infra start` | Starts the instance. **Charges begin** |
+| M | `./infra dashboard` | The police archive in your browser, view only |
 | M | `./infra status`, `runtime`, `jobs`, `disk-usage`, `logs <project>` | Read only |
-| M | `./infra up <project>` | Starts the services, but no collection. Updates malware definitions first |
+| M | `./infra update <project>` | After a commit: everything from deploying to `verify`, and `bootstrap` if the host tools changed. Refuses while a collection runs. Afterwards only `sudo archival authorize` is left |
+| M | `./infra up <project>` | Starts the services, but no collection. Updates malware definitions first. Police: with the model broker that its settings select |
 | M | `./infra extend 2h` | Moves the automatic stop. **Costs more** |
 | M | `./infra down <project>` | Ends its jobs and services. Keeps data |
 | M | `./infra stop` | Ends jobs cleanly, then stops the instance |
@@ -182,6 +185,7 @@ something like a key, an archive or `.env` is refused.
 
 ```sh
 # Mac
+./infra update police                        # after a commit: stop, deploy, build, test, start and verify
 ./infra deploy curriculum                    # the commit in DEPLOY_REF, normally HEAD
 ./infra deploy police --ref 1a2b3c4
 ```
@@ -244,7 +248,11 @@ Jobs do not continue after a stop. Start them again: both applications recognize
 
 ## Look at results safely
 
-Archived originals are untrusted, even after a clean virus scan. Look at them on the instance, as text:
+`./infra dashboard` shows the police archive in your browser: pulls, what deserves a check, which months are covered, search, extracted text and downloads. It
+is view only, and works while the instance runs. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.
+Pages have no scripts, and show text only. **An original that you download is a file from a website**, so open it with care. Curriculum is not in it yet.
+
+Archived originals are untrusted, even after a clean virus scan. In a terminal on the instance, look at them as text:
 
 ```sh
 # EC2
@@ -254,8 +262,8 @@ sudo archival compose curriculum -- run --rm agent show <id>
 ```
 
 - Use `less`, not `cat`: text can contain codes that control your terminal. `./infra logs` removes them.
-- Prefer manifests, summaries and extracted text. Nothing here copies documents to your Mac, on purpose. If you need an original there, that is a
-  decision to open an untrusted file. Use a separate VM.
+- Prefer manifests, summaries and extracted text. Only the dashboard's download button copies a document to your Mac. That is a decision to open an
+  untrusted file: a separate VM is safest.
 - Archives can contain personal information. Treat what you copy out of a terminal the same way.
 
 ## Pulls and old data

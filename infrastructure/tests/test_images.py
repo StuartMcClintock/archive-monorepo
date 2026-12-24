@@ -175,9 +175,15 @@ class OneSourceTests(unittest.TestCase):
             self.assertNotRegex((REPOSITORY / path).read_text(), r"(?m)^#?\s*(PYTHON|DEBIAN|NODE|CLAMAV)_\w*=", path)
 
     def test_aws_uses_the_pins_of_the_deployed_commit(self):
-        deploy, host = (INFRASTRUCTURE / "scripts/deploy.sh").read_text(), (INFRASTRUCTURE / "host/archival").read_text()
-        self.assertIn('show "$commit:images/pins.conf"', deploy)
-        self.assertIn('check --platform amd64 --file "$WORK/pins.conf"', deploy)
+        shared, host = (INFRASTRUCTURE / "scripts/lib.sh").read_text(), (INFRASTRUCTURE / "host/archival").read_text()
+        for name in ("deploy", "update"):
+            script = (INFRASTRUCTURE / f"scripts/{name}.sh").read_text()
+            self.assertLess(0, script.index("check_release "), name)
+            self.assertLess(script.index("check_release "), script.index("install_release "), name)
+            self.assertNotIn("send_artifact", script)
+        self.assertIn('send_artifact "$1" "$RELEASE"', shared)
+        self.assertIn('show "$RELEASE:images/pins.conf"', shared)
+        self.assertIn('check --platform amd64 --file "$WORK/pins.conf"', shared)
         self.assertIn('str(unpacked / "images/pins.py"), "env", "--platform", "amd64"', host)
         # Beside the release that it belongs to, so that a failed deployment cannot change the pins of the one in use.
         self.assertIn('(unpacked / "images.env").write_text(pins)', host)

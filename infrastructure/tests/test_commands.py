@@ -3,6 +3,7 @@
 They show how the scripts react to the answers written here. They do not show that AWS gives such answers.
 """
 import json
+import subprocess
 import unittest
 
 from .support import Sandbox, synthetic_pins
@@ -341,6 +342,72 @@ class DeployTests(Commands):
     def test_a_lost_part_stops_the_deployment(self):
         self.infra("deploy", "police", code=20, answers=ready(ssm__get_command_invocation=[invocation("TimedOut")]))
         self.assertEqual(self.sent(), [])
+
+
+class DashboardTests(Commands):
+    def test_it_forwards_one_port(self):
+        for arguments, port in (((), "8700"), (("--port", "8800"), "8800")):
+            text = self.infra("dashboard", *arguments, answers=ready(ssm__start_session=[{}]))
+            self.assertIn(f"http://localhost:{port}", text)
+            session = self.sandbox.requests()[-1]["arguments"]
+            self.assertEqual(session[4:], ["ssm", "start-session", "--target", INSTANCE, "--document-name", "AWS-StartPortForwardingSession",
+                                           "--parameters", f"portNumber=8700,localPortNumber={port}"])
+
+    def test_before_it_is_installed(self):
+        text = self.infra("dashboard", code=1, answers=ready(ssm__get_command_invocation=[invocation("Failed")]))
+        self.assertIn("./infra bootstrap", text)
+        self.assertNotIn("ssm start-session", self.sandbox.names())
+
+    def test_wrong_arguments(self):
+        for arguments in (("x",), ("--port", "80"), ("--port", "8700,host=x"), ("--port",)):
+            self.infra("dashboard", *arguments, code=2, answers=ready())
+            self.assertEqual(self.sandbox.requests(), [])
+
+
+class UpdateTests(Commands):
+    def commit(self, name):
+        return subprocess.run(["git", "-C", str(self.sandbox.repository), "rev-parse", name], capture_output=True, text=True, check=True).stdout.strip()
+
+    def update(self, *arguments, installed="HEAD", bootstrap="complete", jobs="no collection job is running", code=0, **changes):
+        commit = self.commit(installed) if installed != "none" else "none"
+        answers = ready(ssm__get_command_invocation=[invocation(out=f"{commit}\n{bootstrap}\n{jobs}\n"), invocation(out="fine\n")])
+        text = self.infra("update", *arguments, code=code, answers={**answers, **changes})
+        return text, ["bootstrap" if "bootstrap.sh" in script else script.split()[1] for script in self.sent()[1:]]
+
+    def test_the_whole_way(self):
+        text, steps = self.update("police")
+        self.assertEqual(steps, ["down", "install-release", "build", "test", "up", "verify"])
+        self.assertIn("No collection was started", text)
+        self.assertNotRegex("\n".join(self.sent()), "authorize|collect ")
+
+    def test_host_tools_are_updated_when_they_changed(self):
+        expected = ["down", "bootstrap", "install-release", "build", "test", "up", "verify"]
+        self.assertEqual(self.update("police", installed="none")[1], expected)
+        self.assertEqual(self.update("police", bootstrap="incomplete")[1], expected)
+        path = self.sandbox.repository / "infrastructure/host/firewall.sh"
+        path.write_text(path.read_text() + "# changed\n")
+        self.sandbox.commit("host tools")
+        self.addCleanup(self.sandbox.git, "reset", "--quiet", "--hard", "HEAD~1")
+        self.assertEqual(self.update("police", installed="HEAD~1")[1], expected)
+
+    def test_a_running_collection_is_not_ended_by_accident(self):
+        for jobs in ("archival-job-police-1  Up 2 hours", ""):
+            text, steps = self.update("police", jobs=jobs, code=1)
+            self.assertEqual(steps, [])
+            self.assertIn("Nothing was changed", text)
+        self.assertEqual(self.update("police", "--end-jobs", "--profile", "openai-cli", jobs="archival-job-police-1  Up 2 hours")[1][0], "down")
+        self.assertIn("/usr/local/sbin/archival up police --profile openai-cli", self.sent())
+
+    def test_an_error_ends_it(self):
+        commit = self.commit("HEAD")
+        answers = [invocation(out=f"{commit}\ncomplete\nno collection job is running\n"), invocation("Failed", err="archival: x")]
+        self.infra("update", "police", code=20, answers=ready(ssm__get_command_invocation=answers))
+        self.assertEqual(len(self.sent()), 2)   # nothing after "down"
+
+    def test_wrong_arguments(self):
+        for arguments in ((), ("all",), ("police", "--profile", "a b"), ("police", "x")):
+            self.infra("update", *arguments, code=2, answers=ready())
+            self.assertEqual(self.sandbox.requests(), [])
 
 
 class DestroyTests(Commands):

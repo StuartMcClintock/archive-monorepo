@@ -1,0 +1,36 @@
+# Started by the first visit. It reads files that websites and containers wrote, so it gets as little as possible: a temporary user, no
+# network beyond the socket it is handed, and of all collected data only the police folder without quarantine, read-only.
+[Unit]
+Description=View-only dashboard of the police archive
+RequiresMountsFor=/srv/archival
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/archival/dashboard.py
+DynamicUser=yes
+TemporaryFileSystem=/srv:ro
+BindReadOnlyPaths=/srv/archival/police
+InaccessiblePaths=/srv/archival/police/quarantine -/var/lib/archival -/var/lib/docker -/etc/archival/police -/etc/archival/curriculum
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+MemoryMax=512M
+TasksMax=64
+CPUWeight=20

@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/usr/local/lib/archival")
 import archive_data  # noqa: E402
-from host_core import (PROJECTS, Refused, check_members, compose_problems, container_problems, current_limit, extend, external_images, parse_duration,  # noqa: E402
+from host_core import (PROJECTS, Refused, check_members, compose_problems, configured_profile, container_problems, current_limit, extend, external_images, parse_duration,  # noqa: E402
                        parse_settings, printable, readiness)
 
 CONFIG = Path("/etc/archival")
@@ -158,10 +158,13 @@ def install_release(args):
     pins = run(sys.executable, "-I", str(unpacked / "images/pins.py"), "env", "--platform", "amd64").stdout
     (unpacked / "images.env").write_text(pins)
     # Operator files and archives live elsewhere, so replacing a release cannot touch them. The files that you added for a CLI backend
-    # are the one exception.
-    vendor = target / PROJECTS[project]["folder"] / "vendor"
-    if vendor.is_dir():
-        shutil.copytree(vendor, unpacked / PROJECTS[project]["folder"] / "vendor")
+    # are the one exception, and move on to the next release. The build compares them with the checksums in compose.env. Links to the same
+    # file, because they are large.
+    for earlier in (target, CURRENT / project):
+        vendor = earlier / PROJECTS[project]["folder"] / "vendor"
+        if vendor.is_dir():
+            shutil.copytree(vendor, unpacked / PROJECTS[project]["folder"] / "vendor", copy_function=os.link)
+            break
     shutil.rmtree(target, ignore_errors=True)
     unpacked.rename(target)
     shutil.rmtree(incoming)
@@ -209,6 +212,13 @@ def build(args):
     log.write_text(f"{now()} {release.name}\n")
     print(f"building {project} {release.name[:12]}. Details: {log}", flush=True)
     services = PROJECTS[project]["build"] + (args.service or [])
+    broker = _broker(project)
+    if broker and broker not in services:
+        program = (config["services"][broker]["build"].get("args") or {}).get("CLI_NAME")
+        if program and not (release / PROJECTS[project]["folder"] / "vendor" / program).is_file():
+            print(f"NOT built: {broker}, because vendor/{program} is missing. See police-archival/docs/llm-backends.md, then: sudo archival build {project}")
+        else:
+            services.append(broker)
     unknown = sorted(set(services) - set(config["services"]))
     if unknown:
         raise Refused(f"{project} has no service named {', '.join(unknown)}")
@@ -216,8 +226,14 @@ def build(args):
     fetch_images(sorted({image for name in (*services, *PROJECTS[project]["pull"]) for image in external_images(config["services"][name])}))
     compose(project, "--profile", "*", "build", *services, log=log)
     compose(project, "--profile", "*", "pull", *PROJECTS[project]["pull"], log=log)
-    write_state(f"built-{project}", commit=release.name)
+    write_state(f"built-{project}", commit=release.name, services=services)
     print(f"built: {', '.join(services)}")
+
+
+def _broker(project, profile=None):
+    """The police service that talks to the model, or None."""
+    profile = profile or configured_profile(project, parse_settings((CONFIG / project / "compose.env").read_text()))
+    return f"llm-{profile}" if project == "police" and profile else None
 
 
 # ---------------------------------------------------------------- running
@@ -234,13 +250,18 @@ def up(args):
     need_volume()
     enough_space()
     project, rules = args.project, PROJECTS[args.project]
-    if read_state(f"built-{project}").get("commit") != current_release(project).name:
+    built = read_state(f"built-{project}")
+    if built.get("commit") != current_release(project).name:
         raise Refused(f"the current release is not built. On your Mac: ./infra deploy {project}")
     others = [item["Names"] for item in containers() if rules["compose_name"] not in item["Labels"]]
     if others and not args.alongside:
         raise Refused(f"other containers are running ({', '.join(others)}), and memory is limited. End them, or add --alongside")
     check_policy(project, current_release(project))
-    profiles = [f"--profile={name}" for name in args.profile or []]
+    brokers = [broker for broker in ([_broker(project, name) for name in args.profile] if args.profile else [_broker(project)]) if broker]
+    for broker in brokers:
+        if broker not in built.get("services", []):   # An image of an earlier release would start without a word.
+            raise Refused(f"{broker} is not built for this release: sudo archival build {project} {broker}")
+    profiles = [f"--profile={name}" for name in args.profile or [broker.removeprefix("llm-") for broker in brokers]]
     if project == "police":
         if parse_settings((CONFIG / "police/compose.env").read_text()).get("POLICE_ARCHIVE_LIVE") != LIVE_PHRASE:
             raise Refused(f"the police gateway refuses to start without its live phrase. On the instance: sudo archival edit police env, and set\n"

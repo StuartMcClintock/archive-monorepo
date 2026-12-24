@@ -1,0 +1,251 @@
+"""Tests of dashboard.py on an invented archive whose names and texts try to break out of the page."""
+import hashlib
+import html.parser
+import http.client
+import json
+import os
+import re
+import socket
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import unquote
+
+from .support import INFRASTRUCTURE
+
+import dashboard
+
+PULL = "20261224T185746Z-2b85fe26"
+EVIL = "<script>alert(1)</script>\"'><img src=x onerror=y>\x1b[31m"
+
+
+def build(base):
+    """An archive with one pull: 24 monthly PDFs, a web page, a scan and a spreadsheet."""
+    archive, entries = base / "archive", []
+
+    def add(label, content, kind="pdf", dates=None, texts=(), state="extracted", **more):
+        number = len(entries) + 1
+        place = f"US/CA/x-pd/{dates[0][:4] if dates else 'unknown-coverage'}"
+        paths = []
+        for path, data in [(f"{place}/originals/f{number}.{kind}", content), *((f"{place}/extracted/f{number}.{name}", text.encode()) for name, text in texts)]:
+            (archive / path).parent.mkdir(parents=True, exist_ok=True)
+            (archive / path).write_bytes(data)
+            paths.append(path)
+        entries.append({
+            "department_id": "x-pd", "publishing_agency": "Example Police Department", "source_url": f"https://pd.example/files/{number}", "discovered_on": "https://pd.example/logs",
+            "link_label": label, "classification": "calls_for_service_log", "coverage": {"start": dates[0], "end": dates[1]} if dates else None, "date_evidence": label if dates else None,
+            "collected_at": "2026-12-24T18:59:00Z", "run_id": PULL, "format": kind, "size": len(content), "sha256": hashlib.sha256(content).hexdigest(), "document_id": f"d{number}", "version": 1,
+            "version_id": f"d{number}-v001", "original_path": paths[0], "extracted": [{"path": path, "size": 1} for path in paths[1:]], "scan": {"status": "clean"}, "extraction_status": state, **more})
+        with open(archive / place / "manifest.jsonl", "a") as manifest:
+            manifest.write(json.dumps(entries[-1]) + "\n")
+
+    for month in range(1, 25):
+        year, number = 2025 + (month - 1) // 12, (month - 1) % 12 + 1
+        last = 15 if month == 20 else 28 if number == 2 else 30 if number in (4, 6, 9, 11) else 31
+        if month != 22:
+            add(f"Calls for service {year}-{number:02}", b"%PDF " + bytes([month]) * (90_000 + month * 700), dates=(f"{year}-{number:02}-01", f"{year}-{number:02}-{last}"),
+                texts=[("text.txt", f"Call log\n{year}-{number:02}-03 14:20 TRAFFIC STOP Castro St\n")])
+    add(EVIL, b"<html>", "html", texts=[("text.txt", EVIL * 3)])
+    add("Scanned log", b"%PDF scan" * 900, state="unsupported", extraction_detail="no_text_layer")
+    add("Summary table", b"PK" * 9000, "xlsx", texts=[("sheet-01.csv", f'Date,Type\n2026-01-02,"{EVIL.replace(chr(34), "")}"\n')])
+    run = archive / "runs" / PULL
+    for name in ("department-results", "logs"):
+        (run / name).mkdir(parents=True)
+    department = {"status": "completed_with_gaps", "known_gaps": ["pending_domain_approval (host): Live map <javascript:alert(1)>", "2 link(s) that look like call records were seen, not collected"], "pending_domains": [], "error": None}
+    (run / "summary.json").write_text(json.dumps({"run_id": PULL, "status": "finished", "mode": "backfill", "no_limits": True, "finished_at": "2026-12-24T19:10:00Z", "departments": {"x-pd": department},
+                                                  "totals": {"relevant_discovered": 29, "collected": len(entries), "access_denied": 0, "pending_domain_approval": 1}}, indent=2))
+    (run / "department-results/x-pd.json").write_text(json.dumps({"resources": [{"status": "pending_domain_approval", "label": "Live map", "source_url": "javascript:alert(1)", "code": "host"}],
+                                                                  "pending_domains": [{"host": "map.example", "found_on": "https://pd.example/logs", "reason": EVIL}]}))
+    events = [{"at": "2026-12-24T18:57:50Z", "event": "page", "url": "https://pd.example/logs", "count": 90}, {"at": "2026-12-24T18:57:55Z", "event": "decision", "count": 3, "tokens_in": 9000, "tokens_out": 400},
+              {"at": "2026-12-24T18:58:00Z", "event": "tool", "tool": "download_document", "target": "L3", "code": "http_403"}, {"at": "2026-12-24T18:59:00Z", "event": "archived", "url": "https://pd.example/files/1", "bytes": 90700}]
+    (run / "logs/x-pd.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+    (base / "previous").mkdir()
+    return entries
+
+
+class Checker(html.parser.HTMLParser):
+    """Collects links, and notices anything active."""
+
+    def __init__(self, page):
+        super().__init__()
+        self.links, self.active, self.open = [], [], []
+        self.feed(page)
+
+    def handle_starttag(self, tag, attributes):
+        attributes = dict(attributes)
+        if tag in ("script", "img", "iframe", "object", "embed", "svg", "style", "base") or any(name.startswith("on") or name == "style" for name in attributes):
+            self.active.append((tag, attributes))
+        if "href" in attributes:
+            self.links.append(attributes["href"])
+        if tag not in ("meta", "link", "input"):
+            self.open.append(tag)
+
+    def handle_endtag(self, tag):
+        assert self.open and self.open.pop() == tag, f"unbalanced {tag}"
+
+
+class DashboardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.base = Path(folder.name).resolve() / "police"
+        cls.base.mkdir()
+        cls.entries = build(cls.base)
+        for name in ("settings", "deadline", "uptime"):
+            (cls.base.parent / name).write_text({"settings": "MAX_RUNTIME_MINUTES=240\nMAX_EXTENDED_RUNTIME_MINUTES=720\nSTOP_GRACE_MINUTES=15\n", "deadline": "", "uptime": "3600.5 1.0"}[name])
+        for name, value in {"BASE": cls.base, "SETTINGS": cls.base.parent / "settings", "DEADLINE": cls.base.parent / "deadline", "UPTIME": cls.base.parent / "uptime"}.items():
+            patch = mock.patch.object(dashboard, name, value)
+            patch.start()
+            cls.addClassCleanup(patch.stop)
+        listener = socket.create_server(("127.0.0.1", 0))
+        cls.port = listener.getsockname()[1]
+        # The service may not open sockets, so neither may the server's constructor.
+        with mock.patch.object(dashboard.socket, "socket", side_effect=AssertionError):
+            cls.server = dashboard.Server(listener)
+        threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        cls.addClassCleanup(cls.server.server_close)
+        cls.addClassCleanup(cls.server.shutdown)
+
+    def get(self, address, code=200, method="GET", **headers):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request(method, address, headers={"Host": f"localhost:{self.port}", **headers})
+        answer = connection.getresponse()
+        body = answer.read()
+        self.assertEqual(answer.status, code, (address, body[:300]))
+        self.headers = answer.headers
+        return body
+
+    def page(self, address, code=200):
+        return self.get(address, code).decode()
+
+    def test_every_page_that_can_be_reached_is_safe(self):
+        """Follows every link, as a person could."""
+        waiting, seen = ["/", "/files?q=traffic&inside=1", "/files?month=2026-03"], set()
+        while waiting:
+            address = waiting.pop()
+            if address in seen or not address.startswith("/") or address == "/style.css":
+                continue
+            seen.add(address)
+            if address.startswith("/download"):
+                self.get(address)
+                self.assertTrue(self.headers["Content-Disposition"].startswith("attachment; "))
+                self.assertEqual(self.headers["Content-Type"], "application/octet-stream")
+                continue
+            text = self.page(address)
+            checked = Checker(text)
+            self.assertEqual((checked.active, checked.open), ([], []), address)
+            self.assertNotIn("\x1b", text)
+            self.assertFalse([link for link in checked.links if not re.match(r"/|https://pd\.example/", link)])
+            policy = self.headers["Content-Security-Policy"]
+            self.assertIn("default-src 'none'", policy)
+            self.assertNotIn("script-src", policy)
+            waiting += checked.links
+        self.assertGreater(len(seen), 60)
+
+    def test_what_a_person_should_look_at(self):
+        text = self.page(f"/pull?id={PULL}")
+        for expected in ("1 file is a web page, not a document", "1 file has no readable text", "2 link(s) that look like call records", "map.example", "9,400", "Agent downloaded a file: http 403", "finished"):
+            self.assertIn(expected, text)
+        self.assertIn("August 2026: 15 of 31 days, 1 file", text)
+        self.assertNotIn("pending_domain_approval (host)", text)   # it is in the table of what was not saved
+        self.assertNotIn("October 2026", text)   # nothing covers it, so the month is empty
+
+    def test_filters_and_search(self):
+        def count(address):
+            return int(re.search(r"<p>(\d+) files?", self.page(address))[1])
+        self.assertEqual(count("/files"), len(self.entries))
+        self.assertEqual(count("/files?year=2026"), 11)
+        self.assertEqual(count("/files?month=2026-08"), 1)
+        self.assertEqual(count("/files?type=xlsx"), 1)
+        self.assertEqual(count("/files?text=unsupported"), 1)
+        self.assertEqual(count("/files?q=castro"), 0)
+        self.assertEqual(count("/files?q=CASTRO+st&inside=1"), 23)
+        self.assertEqual(count("/files?q=nowhere&inside=1"), 0)
+        for odd in ("month=0000-01", "month=2026-13", "page=99999", "path=x&target=y", "year=abcd", "q=%00%ff"):
+            self.page(f"/files?{odd}")
+
+    def test_a_file(self):
+        text = self.page("/file?id=d3-v001&q=traffic")
+        self.assertIn("<mark>TRAFFIC</mark>", text)
+        self.assertIn("the stored file is unchanged", text)
+        body = self.get("/download?id=d3-v001")
+        self.assertEqual(hashlib.sha256(body).hexdigest(), self.entries[2]["sha256"])
+        self.assertIn("<td>Date</td><td>Type</td>", self.page(f"/file?id={self.entries[-1]['version_id']}"))
+
+    def test_time_and_space(self):
+        text = self.page("/")
+        self.assertIn("2 h 59 min", text)
+        self.assertIn("for archives", text)
+
+    def test_only_this_computer_and_only_reading(self):
+        self.get("/", 403, Host="evil.example")
+        self.get("/", 403, Host=f"localhost.evil.example:{self.port}")
+        self.get("/", Host="127.0.0.1:9000")
+        for method in ("POST", "PUT", "DELETE"):
+            self.get("/", 501, method=method)
+        source = (INFRASTRUCTURE / "host/dashboard.py").read_text()
+        self.assertNotRegex(source, r"subprocess|os\.system|write_text|write_bytes|unlink|rmtree|rename|\bexec\(|\beval\(")
+
+    def test_wrong_addresses(self):
+        for address in ("/x", "/file", "/file?id=../../x", "/pull?id=..", "/pull?id=20200101T000000Z-00000000", "/?archive=../archive", "/?archive=20200101T000000Z", "/download?id=x", "/../etc/passwd"):
+            self.get(address, 404)
+
+    def test_links_out_of_the_archive_are_refused(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve() / "police"
+        base.mkdir()
+        (base.parent / "secret").write_text("TOP SECRET")
+        entries = build(base)
+        for relative in (entries[0]["original_path"], entries[0]["extracted"][0]["path"]):
+            (base / "archive" / relative).unlink()
+            os.symlink(base.parent / "secret", base / "archive" / relative)
+        with mock.patch.object(dashboard, "BASE", base):
+            text = self.page("/file?id=d1-v001")
+            self.assertIn("The original is missing", text)
+            self.assertNotIn("TOP SECRET", text)
+            self.assertNotIn(b"TOP SECRET", self.get("/download?id=d1-v001", 404))
+            self.assertNotIn("TOP SECRET", self.page("/files?q=top+secret&inside=1").split("</form>")[1])
+
+    def test_changed_files_are_noticed(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve() / "police"
+        base.mkdir()
+        entries = build(base)
+        (base / "archive" / entries[0]["original_path"]).write_bytes(b"other")
+        with mock.patch.object(dashboard, "BASE", base):
+            self.assertIn("THE STORED FILE DIFFERS", self.page("/file?id=d1-v001"))
+
+    def test_a_running_pull_updates_itself_and_other_archives_can_be_opened(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve() / "police"
+        base.mkdir()
+        build(base)
+        summary = base / "archive/runs" / PULL / "summary.json"
+        summary.write_text('{"status": "running"}')
+        with mock.patch.object(dashboard, "BASE", base):
+            self.assertIn('http-equiv="refresh"', self.page(f"/pull?id={PULL}"))
+            for path in summary.parent.rglob("*"):
+                os.utime(path, (1, 1))
+            text = self.page(f"/pull?id={PULL}")
+            self.assertIn("ended without finishing", text)
+            self.assertNotIn("http-equiv", text)
+            (base / "previous/20261224T185746Z").mkdir()
+            (base / "archive").rename(base / "previous/20261224T185746Z/archive")
+            self.page("/", 404)
+            (base / "archive").mkdir()
+            self.assertIn("/?archive=20261224T185746Z", self.page("/"))
+            text = self.page("/files?archive=20261224T185746Z")
+            self.assertIn("set aside as 20261224T185746Z", text)
+            links = [unquote(link) for link in Checker(text).links if link.startswith("/file?")]
+            self.assertTrue(links and all("archive=20261224T185746Z" in link for link in links))
+
+
+if __name__ == "__main__":
+    unittest.main()

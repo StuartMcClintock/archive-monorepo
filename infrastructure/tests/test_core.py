@@ -298,6 +298,19 @@ class MemberTests(unittest.TestCase):
                 host_core.check_members(bad, "police")
 
 
+class ProfileTests(unittest.TestCase):
+    def test_the_broker_follows_the_settings(self):
+        def profile(project, provider, backend):
+            return host_core.configured_profile(project, {"ARCHIVE_LLM_PROVIDER": provider, "ARCHIVE_LLM_BACKEND": backend})
+        self.assertEqual(profile("police", "openai", "cli"), "openai-cli")
+        self.assertIsNone(profile("police", "", ""))
+        self.assertIsNone(host_core.configured_profile("police", {}))
+        self.assertIsNone(profile("curriculum", "openai", "cli"))
+        for wrong in (("openai", ""), ("", "cli"), ("other", "cli")):
+            with self.assertRaises(host_core.Refused):
+                profile("police", *wrong)
+
+
 class PolicyTests(unittest.TestCase):
     """compose_problems on a small synthetic project. test_files.py applies it to the real files."""
     RELEASE = "/opt/archival/releases/police/abc"

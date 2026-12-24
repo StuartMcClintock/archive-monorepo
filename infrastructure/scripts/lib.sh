@@ -220,6 +220,25 @@ send_artifact() {   # <curriculum|police|host> <commit or branch>. Sets COMMIT, 
     done
 }
 
+check_release() {   # <commit or branch>. Sets RELEASE.
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || die "invalid commit: $1"
+    # The digests come from the commit, like the code, so that deploying an older commit also brings back its images.
+    RELEASE=$(git -C "$REPOSITORY" rev-parse --verify --quiet "$1^{commit}") || die "$1 is not a commit in this repository"
+    git -C "$REPOSITORY" show "$RELEASE:images/pins.conf" >"$WORK/pins.conf" 2>/dev/null || die "the commit ${RELEASE:0:12} has no images/pins.conf"
+    python3 -I "$REPOSITORY/images/pins.py" check --platform amd64 --file "$WORK/pins.conf" >/dev/null \
+        || die "the commit ${RELEASE:0:12} does not pin every image. Nothing was sent. Correct images/pins.conf and commit it"
+}
+
+install_release() {   # <project>. Needs RELEASE.
+    send_artifact "$1" "$RELEASE"
+    archival 300 install-release "$1" --commit "$COMMIT" --sha256 "$SHA256" --parts "$PARTS"
+}
+
+build_release() {   # <project>
+    say "building the images of $1 on the instance. This can take a long time, above all for curriculum"
+    archival 7200 build "$1"
+}
+
 bootstrap_instance() {
     local folder may_initialize=no
     # Only a volume that this stack created may be formatted, and the instance formats it only if it is blank.

@@ -80,7 +80,7 @@ step "set up the firewall"
 # exactly the servers listed, and containers cannot use the stub.
 ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf
 install -m 0755 "$here/firewall.sh" /usr/local/lib/archival/firewall.sh
-install -m 0644 "$here"/systemd/*.service "$here"/systemd/*.timer /etc/systemd/system/
+install -m 0644 "$here"/systemd/*.service "$here"/systemd/*.timer "$here"/systemd/*.socket /etc/systemd/system/
 sed "s/@MEMORY_PERCENT@/${option[CONTAINER_MEMORY_PERCENT]}/" "$here/systemd/archival.slice" >/etc/systemd/system/archival.slice
 systemctl daemon-reload
 systemctl enable archival-firewall.service
@@ -119,6 +119,7 @@ chmod 0700 $data
 install -d -m 0750 -o $curriculum_id -g $curriculum_id $data/curriculum $data/curriculum/evaluation $data/curriculum/data $data/curriculum/data/{archive,quarantine,state,raw,curated,reports,reports/collection}
 install -d -m 0755 -o root -g root $data/curriculum/config $data/police $data/police/config
 install -d -m 0755 -o 10001 -g 10001 $data/police/archive $data/police/quarantine   # the collector's user
+install -d -m 0755 $data/police/previous   # what "archival data" sets aside
 install -d -m 0755 /opt/archival/releases /opt/archival/current
 for project in curriculum police; do
     install -d -m 0700 /etc/archival/$project /etc/archival/$project/secrets
@@ -131,10 +132,13 @@ for name in anthropic_api_key openai_api_key brave_api_key; do secret /etc/archi
 for name in anthropic_api_key openai_api_key; do secret /etc/archival/police/secrets/$name 10005; done
 
 step "install the archival command"
-install -m 0644 "$here/host_core.py" "$here/archive_data.py" /usr/local/lib/archival/
+install -m 0644 "$here/host_core.py" "$here/archive_data.py" "$here/dashboard.py" /usr/local/lib/archival/
 install -m 0755 "$here/archival" /usr/local/sbin/archival
 systemctl enable --now archival-disk-guard.timer
 systemctl enable archival-police-firewall.service
+systemctl stop archival-dashboard.service   # the next visit starts the new version
+systemctl enable archival-dashboard.socket
+systemctl restart archival-dashboard.socket
 
 step "final checks"
 nft list table inet archival_guard >/dev/null || fail "the firewall is not loaded"
