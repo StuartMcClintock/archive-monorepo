@@ -132,6 +132,16 @@ class ComposeTests(unittest.TestCase):
         services = {**load_yaml(REPOSITORY / "police-archival/compose.yaml")["services"], **load_yaml(INFRASTRUCTURE / "compose/police.yaml")["services"]}
         self.assertEqual([name for name, service in services.items() if any("exec" in mount.split(":")[1].split(",") for mount in service.get("tmpfs", []))], ["test"])
 
+    def test_verification_expects_every_service_that_up_starts(self):
+        for project, rules in host_core.PROJECTS.items():
+            services = load_yaml(REPOSITORY / rules["folder"] / "compose.yaml")["services"]
+            self.assertEqual({name for name, service in services.items() if not service.get("profiles")}, rules["always"], project)
+
+    def test_the_live_phrase_is_the_one_that_police_checks(self):
+        phrase = re.search(r'^LIVE_PHRASE = "(.+?)"', (INFRASTRUCTURE / "host/archival").read_text(), re.M).group(1)
+        self.assertIn(f'LIVE_VALUE = "{phrase}"', (REPOSITORY / "police-archival/src/police_archive/security/preflight.py").read_text())
+        self.assertIn("\nPOLICE_ARCHIVE_LIVE=\n", (INFRASTRUCTURE / "host/templates/police.env").read_text())   # off until you set it
+
     def test_archives_are_on_the_data_volume(self):
         for project, service, target in (("curriculum", "agent", "/data/archive"), ("curriculum", "agent", "/data/state"), ("police", "collector", "/data/archive")):
             config, _ = merged_compose(project, host_core.PROJECTS[project]["folder"], VARIABLES[project])

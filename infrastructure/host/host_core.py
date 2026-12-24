@@ -15,6 +15,8 @@ PROJECTS = {
         "build": ["egress-proxy", "browser", "converter", "agent", "registry", "test"],
         "pull": ["clamd"],
         "profiles": ["cli-openai", "cli-anthropic"],
+        # Started by every "up". Verification fails if one is missing, because checks on running containers would not notice.
+        "always": {"egress-proxy", "browser", "converter", "clamav-update", "clamd"},
         "secrets": {"agent": {"anthropic_api_key", "openai_api_key", "brave_api_key"}},
         # The only services that may join a network with a route out
         "internet": {"egress-proxy", "llm-proxy"},
@@ -28,6 +30,7 @@ PROJECTS = {
         "build": ["gateway", "collector", "processor", "test"],
         "pull": ["clamd"],
         "profiles": ["openai-api", "anthropic-api", "openai-cli", "anthropic-cli"],
+        "always": {"gateway", "processor", "clamd"},
         "secrets": {"llm-openai-api": {"openai_api_key"}, "llm-anthropic-api": {"anthropic_api_key"}},
         "internet": {"gateway", "llm-openai-api", "llm-anthropic-api", "llm-openai-egress", "llm-anthropic-egress", "clamav-update"},
         "offline": {"processor", "clamd", "test"},

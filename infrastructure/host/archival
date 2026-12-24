@@ -33,6 +33,7 @@ LOGS = Path("/var/log/archival")
 DEADLINE = Path("/run/archival/deadline")
 CLEAN = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8", "COMPOSE_PARALLEL_LIMIT": "1"}
 MIB = 1024 * 1024
+LIVE_PHRASE = "I-AM-AUTHORIZED-TO-COLLECT"   # police-archival/src/police_archive/security/preflight.py
 OWNERS = {"curriculum": 10100, "police": 10005}   # who may read the project's secret files
 
 
@@ -240,6 +241,9 @@ def up(args):
     check_policy(project, current_release(project))
     profiles = [f"--profile={name}" for name in args.profile or []]
     if project == "police":
+        if parse_settings((CONFIG / "police/compose.env").read_text()).get("POLICE_ARCHIVE_LIVE") != LIVE_PHRASE:
+            raise Refused(f"the police gateway refuses to start without its live phrase. On the instance: sudo archival edit police env, and set\n"
+                          f"  POLICE_ARCHIVE_LIVE={LIVE_PHRASE}\nThis alone starts no collection: that still needs verification, your attestation and archival authorize")
         run("systemctl", "restart", "archival-police-firewall.service")
         # Scans are refused when definitions are older than three days, which is likely after a break.
         print("updating malware definitions", flush=True)
@@ -358,6 +362,8 @@ def verify(args):
             failures.append(name)
 
     details = json.loads(run("docker", "inspect", *[item["ID"] for item in running]).stdout)
+    missing = rules["always"] - {item["Config"]["Labels"].get("com.docker.compose.service") for item in details}
+    report("every service is running", not missing, ", ".join(sorted(missing)))
     problems = container_problems(details)
     report("containers are hardened and publish no port", not problems, "; ".join(problems))
     report("firewall is loaded", run("nft", "list", "table", "inet", "archival_guard", check=False).returncode == 0)
