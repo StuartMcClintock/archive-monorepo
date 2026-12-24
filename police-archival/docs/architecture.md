@@ -63,7 +63,7 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
   broker from the resolved configuration and sends an observation, model ID, effort and timeout. The
   broker owns the prompt, tools, executable and destination.
 - **The model ID comes from the collector.** This is what lets `--llm-model` work without restarting a
-  broker. `llm.allowed_models` and `llm.broker_token_ceiling` limit what a compromised collector could
+  broker. `llm.allowed_models` and `llm.broker_token_ceiling`, if set, limit what a compromised collector could
   spend.
 - **Two ways to express a decision, one validator.** API backends use native tool calls. CLI backends
   return JSON in a schema generated from the same tool definitions. `parse_call` validates both, and

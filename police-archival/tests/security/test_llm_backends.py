@@ -249,6 +249,9 @@ class ApiBackendTests(BackendCase):
             for _ in range(100):
                 await client.decide("{}")
         self.assertEqual(caught.exception.category, C.LOCAL_BUDGET_EXHAUSTED)
+        _, client = self.api("anthropic", self.anthropic_reply(), broker_token_ceiling=None)
+        for _ in range(100):  # The same requests, without a ceiling.
+            await client.decide("{}")
 
     async def test_api_mode_never_starts_a_process(self) -> None:
         with mock.patch("asyncio.create_subprocess_exec", side_effect=AssertionError("started")):

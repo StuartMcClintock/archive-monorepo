@@ -159,7 +159,7 @@ run again.
 | `unsupported_model_or_effort` | Check the model ID for this backend, or omit `--llm-effort` |
 | `subscription_exhausted` | Wait for the limit to reset. Check your credits settings |
 | `api_quota_exhausted` | Check billing and spend limits |
-| `local_budget_exhausted` | Restart the broker, or raise `llm.broker_token_ceiling` |
+| `local_budget_exhausted` | Restart the broker, or raise `llm.broker_token_ceiling`; `null` turns it off |
 | `security_violation` | Do not work around it. Read the code after the colon and review the CLI version |
 | `cli_failure` | Run the CLI's own status command in the container. Its output is not logged |
 

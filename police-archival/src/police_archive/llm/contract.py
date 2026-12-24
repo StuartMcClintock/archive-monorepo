@@ -89,7 +89,7 @@ class LlmFileSettings(Strict):
 
     # Specific to this repository; enforced by the broker and not part of the contract.
     max_output_tokens: int = Field(16_000, ge=256, le=64_000)  # API backends only.
-    broker_token_ceiling: int = Field(5_000_000, ge=1_000)
+    broker_token_ceiling: int | None = Field(5_000_000, ge=1_000)  # None: no ceiling.
     allowed_models: list[ModelId] | None = None
 
 

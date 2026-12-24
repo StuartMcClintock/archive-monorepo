@@ -15,7 +15,9 @@ llm:
 
   # Enforced by the broker; not part of the shared contract.
   max_output_tokens: 16000     # API backends only. Includes reasoning tokens.
-  broker_token_ceiling: 5000000
+  # All tokens until the broker restarts, such as 5000000. null: no ceiling, so only the plan's own
+  # limit ends a long run. Set a number before you use an API key, where every token costs money.
+  broker_token_ceiling: null
   allowed_models: null         # A list restricts what --llm-model may select.
 
 run:
@@ -24,7 +26,7 @@ run:
   user_agent: "police-archive/0.1"
   # true lifts max_pages, max_files, max_revisits, max_agent_steps, token_budget and
   # agent_timeout_seconds, here, in departments.yaml and in hard_limits. Download sizes, storage,
-  # request pacing and llm.broker_token_ceiling still apply. For one run: --limits or --no-limits.
+  # request pacing and any llm.broker_token_ceiling still apply. For one run: --limits or --no-limits.
   no_limits: true
 
 # Per-department defaults. A department may override any of these within hard_limits.
