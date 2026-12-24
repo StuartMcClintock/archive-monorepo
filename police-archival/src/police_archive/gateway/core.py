@@ -11,13 +11,13 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import Field
 
 from police_archive.config import Configuration, Limits
 from police_archive.models import Strict
-from police_archive.network.connector import Upstream, UpstreamError, UpstreamResponse
+from police_archive.network.connector import UpstreamError, UpstreamResponse
 from police_archive.network.robots import (
     ALLOW_ALL,
     DENY_ALL,
@@ -43,6 +43,22 @@ class FetchRequest(Strict):
     kind: Literal["page", "document"]
     etag: str | None = Field(None, max_length=512, pattern=r"^[\x20-\x7e]*$")
     last_modified: str | None = Field(None, max_length=100, pattern=r"^[\x20-\x7e]*$")
+
+
+class SiteUpstream(Protocol):
+    def open(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        timeout: float,
+        *,
+        render: bool = False,
+    ) -> Any:
+        """Async context manager yielding an UpstreamResponse. Never follows redirects.
+
+        With `render`, the body of a page is its content after its scripts ran.
+        """
 
 
 class GatewayError(Exception):
@@ -98,7 +114,7 @@ class GatewayCore:
     def __init__(
         self,
         configuration: Configuration,
-        upstream: Upstream,
+        upstream: SiteUpstream,
         throttle: HostThrottle | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -136,7 +152,11 @@ class GatewayCore:
                 async with (
                     asyncio.timeout(total_timeout),
                     self._upstream.open(
-                        "GET", current, self._headers(request), limits.request_timeout_seconds
+                        "GET",
+                        current,
+                        self._headers(request),
+                        limits.request_timeout_seconds,
+                        render=request.kind == "page",
                     ) as response,
                 ):
                     if response.status in _REDIRECTS:
@@ -157,12 +177,7 @@ class GatewayCore:
             raise GatewayError("timeout", "request deadline exceeded", retryable=True) from exc
 
     def _headers(self, request: FetchRequest) -> dict[str, str]:
-        headers = {
-            "User-Agent": self._user_agent,
-            "Accept": "*/*",
-            "Accept-Encoding": "identity",  # Compressed bodies would hide the real size.
-            "Connection": "close",
-        }
+        headers = {"User-Agent": self._user_agent}  # The browser adds this to its own.
         if request.etag:
             headers["If-None-Match"] = request.etag
         if request.last_modified:
@@ -251,11 +266,7 @@ class GatewayCore:
         not cached, so one bad moment does not close a host for the whole cache lifetime.
         """
         url = f"https://{host}/robots.txt"
-        headers = {
-            "User-Agent": self._user_agent,
-            "Accept-Encoding": "identity",
-            "Connection": "close",
-        }
+        headers = {"User-Agent": self._user_agent}
         for _ in range(limits.max_redirects + 1):
             await self._throttle.wait(host_of(url), limits.min_request_interval_seconds)
             try:

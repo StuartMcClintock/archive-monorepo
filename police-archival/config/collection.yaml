@@ -43,7 +43,7 @@ limits:
   max_retries: 2
   max_redirects: 5
   max_retry_after_seconds: 120
-  min_request_interval_seconds: 2.0  # Per host, across all workers.
+  min_request_interval_seconds: 2.0  # Between pages or files of a host, across all workers.
 
 # Administrator ceilings. Overrides beyond these are a configuration error.
 # min_request_interval_seconds is a floor: departments may be slower, never faster.

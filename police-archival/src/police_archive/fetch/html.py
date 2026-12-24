@@ -1,4 +1,4 @@
-"""Static HTML parsing for navigation. Nothing is rendered and no script is run.
+"""HTML parsing for navigation. The browser has run the page's scripts already; none is run here.
 
 Output that may reach the LLM is bounded and masked here. Table bodies are never included, because
 on many sites the table on the page is the call log itself.

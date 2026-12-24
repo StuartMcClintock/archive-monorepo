@@ -22,7 +22,7 @@ page or folder with fetch_page; its links are the records.
 - When a page lists call records, use register_source on that page's own link.
 - Links with status "unapproved_host" cannot be opened. If one appears to hold call records, use \
 request_domain_approval; a person will decide.
-- If a relevant source needs a login, scripts or an unsupported file type, use \
+- If a relevant source needs a login, a search form or an unsupported file type, use \
 report_unsupported.
 - State dates only when they are written in the link text, filename, row or heading. Leave them \
 out otherwise; unknown is a correct answer.

@@ -1,1 +1,1 @@
-"""Collector-side fetching through the gateway, and static HTML parsing."""
+"""Collector-side fetching through the gateway, and HTML parsing."""

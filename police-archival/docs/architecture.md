@@ -4,11 +4,12 @@
 
 | Package | Runs in | Responsibility |
 | --- | --- | --- |
-| `gateway`, `network` | gateway | URL, host, address, redirect, robots, pacing and size policy |
+| `browser` | browser | Headless Chromium, which makes every request to a source website |
+| `gateway`, `network` | gateway | URL, host, address, redirect, robots, pacing and size policy. The browser's only way out |
 | `llm` | LLM brokers (client and run-wide limits in collector) | Four backends, credentials, fixed destinations |
-| `network.egress_proxy` | CLI egress proxies | The only way out for a model CLI |
+| `network.egress_proxy` | CLI egress proxies, gateway | The only way out for a model CLI or the browser |
 | `agent` | collector | Tools, prompt, observation, workflow |
-| `fetch` | collector | Gateway client, static HTML parsing, retries |
+| `fetch` | collector | Gateway client, HTML parsing, retries |
 | `documents` | collector | Signature checks, clamd client, date evidence |
 | `processing` | processor (client in collector) | Isolated conversion through a file spool |
 | `storage` | collector | Quarantine, archive, index, handoff |
@@ -17,7 +18,7 @@
 
 ## Path of one file
 
-1. The gateway streams it from an approved host; the collector writes it to `quarantine/incoming`
+1. The browser streams it from an approved host, through the gateway; the collector writes it to `quarantine/incoming`
    while hashing. An interrupted transfer is deleted and retried from the start. There is no range
    resume, because the file may have changed between attempts.
 2. If the department already holds the same SHA-256, only the check is recorded.
@@ -34,12 +35,22 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
 
 ## Decisions
 
+- **A real browser, controlled by the gateway.** Many city websites refuse simple HTTP clients or build
+  their pages with scripts. The gateway checks an address, asks Chromium to open it, and is the proxy
+  through which Chromium connects. Chromium never follows a redirect by itself: the new address goes
+  back to the gateway. Only a page's first request is paced and checked against robots.txt; the scripts,
+  styles and data that it loads from approved hosts are not. Images, video, fonts and forms are blocked.
+- **The browser does not pretend to be a person.** It keeps Chromium's own user agent, including
+  `HeadlessChrome`, and adds `run.user_agent`. Any answer other than 200 is final, and its scripts do not
+  run, so a challenge page is not solved. A website that refuses this collector has to be asked.
+- **Pages are read after their scripts ran, files as sent.** `fetch_page` returns the page as displayed.
+  `download_document` keeps the exact bytes, also for a page that is itself a log.
+
 - **Stateless model turns.** Each turn is a fresh request containing one bounded observation. Cost
   per turn does not grow, and injected page text does not persist in a transcript. The model relies
   on the observation for memory.
 - **Link ids instead of URLs.** This removes both invented URLs and data leakage through crafted
-  query strings. The cost is that only links found in static HTML, or listed by the operator, are
-  reachable.
+  query strings. The cost is that only links on a page, or listed by the operator, are reachable.
 - **One broker per provider and backend.** Each holds one credential and is fixed to its backend, so
   falling back to another way of paying is impossible, not just disabled. The collector picks the
   broker from the resolved configuration and sends an observation, model ID, effort and timeout. The
@@ -80,7 +91,7 @@ A department is `completed`, `completed_with_gaps` (finalized safely, something 
 
 ## Limits of the MVP
 
-- The approved-link model needs static HTML. Script-only portals need `dataset_urls`.
+- Records behind a search form or a button have no link. They need `dataset_urls`.
 - Servers that ignore `Accept-Encoding: identity` and compress anyway are reported as unsupported.
 - `http://` links are requested as `https://`. Sites without HTTPS cannot be collected.
 - No OCR, legacy Office formats, archives, pagination by form submission, or range resume.
