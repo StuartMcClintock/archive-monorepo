@@ -285,6 +285,34 @@ def configured_profile(project, settings):
     return "-".join(chosen)
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def parse_models(text):
+    """The default name or None, and {name: ARCHIVE_LLM_ values}, from templates/police-models.conf."""
+    default, models = None, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = (part.strip() for part in line.partition("="))
+        words = value.split()
+        if separator and name == "default" and len(words) < 2:
+            default = value or None
+            continue
+        if not separator or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,39}", name) or name in models:
+            raise Refused(f"models: each line needs its own name, as in: name = provider backend model effort. Not: {line!r}")
+        if len(words) not in (3, 4) or "-".join(words[:2]) not in PROJECTS["police"]["profiles"]:
+            raise Refused(f"models: {name} needs a provider (anthropic, openai), a backend (cli, api) and a model. Not: {value!r}")
+        effort = words[3] if len(words) == 4 else ""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}", words[2]) or effort not in ("", *EFFORTS):
+            raise Refused(f"models: {name} has an invalid model or effort ({', '.join(EFFORTS)}): {value!r}")
+        models[name] = dict(zip(("ARCHIVE_LLM_PROVIDER", "ARCHIVE_LLM_BACKEND", "ARCHIVE_LLM_MODEL", "ARCHIVE_LLM_EFFORT"), (*words[:3], effort)))
+    if default and default not in models:
+        raise Refused(f"models: the default {default!r} is not in the list")
+    return default, models
+
+
 # ---------------------------------------------------------------- states
 def readiness(bootstrap, release, built, tested, verified, authorized):
     """The states after "Systems Manager is connected". Each needs the ones it builds on, and only for the current release."""

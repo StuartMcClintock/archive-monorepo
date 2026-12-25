@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/usr/local/lib/archival")
 import archive_data  # noqa: E402
-from host_core import (PROJECTS, Refused, check_members, compose_problems, configured_profile, container_problems, current_limit, extend, external_images, parse_duration,  # noqa: E402
+from host_core import (PROJECTS, Refused, check_members, compose_problems, configured_profile, container_problems, current_limit, extend, external_images, parse_duration, parse_models,  # noqa: E402
                        parse_settings, printable, readiness)
 
 CONFIG = Path("/etc/archival")
@@ -39,13 +39,14 @@ OWNERS = {"curriculum": 10100, "police": 10005}   # who may read the project's s
 
 
 # ---------------------------------------------------------------- basics
-def run(*command, check=True, show=False, log=None, timeout=None):
-    """Run a program with a clean environment. Returns its output, unless it is shown or goes to a log file."""
+def run(*command, check=True, show=False, log=None, timeout=None, extra=None):
+    """Run a program with a clean environment, and `extra` variables. Returns its output, unless it is shown or goes to a log file."""
+    environment = {**CLEAN, **(extra or {})}
     if log:
         with open(log, "a") as stream:
-            done = subprocess.run(command, env=CLEAN, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
+            done = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
     else:
-        done = subprocess.run(command, env=CLEAN, stdin=None if show else subprocess.DEVNULL, capture_output=not show, text=True, timeout=timeout)
+        done = subprocess.run(command, env=environment, stdin=None if show else subprocess.DEVNULL, capture_output=not show, text=True, timeout=timeout)
     if check and done.returncode:
         detail = f"see {log}" if log else (printable(done.stderr).strip()[-1500:] if not show else "")
         raise Refused(f"{' '.join(command[:4])}… failed with code {done.returncode}. {detail}")
@@ -212,15 +213,19 @@ def build(args):
     log.write_text(f"{now()} {release.name}\n")
     print(f"building {project} {release.name[:12]}. Details: {log}", flush=True)
     services = PROJECTS[project]["build"] + (args.service or [])
-    configured = _broker(project)
+    wanted = _brokers(project)
     for name, service in config["services"].items():
         options = (service.get("build") or {}).get("args") or {}
         program = options.get("CLI_NAME")
-        present = program and (release / PROJECTS[project]["folder"] / "vendor" / program).is_file()
-        if name in services or not (name == configured or (present and options.get("CLI_SHA256"))):
+        missing = None
+        if program and not (release / PROJECTS[project]["folder"] / "vendor" / program).is_file():
+            missing = f"vendor/{program} is missing"
+        elif program and not options.get("CLI_SHA256"):
+            missing = f"{program.upper()}_CLI_SHA256 is empty in: sudo archival edit {project} env"
+        if name in services or not (name in wanted or (program and not missing)):
             continue
-        if program and not present:
-            print(f"NOT built: {name}, because vendor/{program} is missing. See police-archival/docs/llm-backends.md, then: sudo archival build {project}")
+        if missing:
+            print(f"NOT built: {name}, because {missing}. See police-archival/docs/llm-backends.md, then: sudo archival build {project}")
         else:
             services.append(name)   # also a CLI that is set up but not selected, so that switching needs no build
     unknown = sorted(set(services) - set(config["services"]))
@@ -234,10 +239,73 @@ def build(args):
     print(f"built: {', '.join(services)}")
 
 
-def _broker(project, profile=None):
-    """The police service that talks to the model, or None."""
-    profile = profile or configured_profile(project, parse_settings((CONFIG / project / "compose.env").read_text()))
-    return f"llm-{profile}" if project == "police" and profile else None
+# ---------------------------------------------------------------- models
+def _models(project):
+    """The default name or None, and the models by name. Only police has them."""
+    path = CONFIG / project / "models.conf"
+    return parse_models(path.read_text()) if project == "police" and path.is_file() else (None, {})
+
+
+def _model(project, name=None):
+    """The name and the settings of the model for one command. (None, {}) leaves it to compose.env."""
+    default, models = _models(project)
+    name = name or default
+    if name and name not in models:
+        raise Refused(f"no model named {name}. There are: {', '.join(models) or 'none'}. To add one: sudo archival edit {project} models")
+    return name, models.get(name, {})
+
+
+def _service(values):
+    return f"llm-{values['ARCHIVE_LLM_PROVIDER']}-{values['ARCHIVE_LLM_BACKEND']}"
+
+
+def _brokers(project):
+    """The police services that talk to the models, without repetition. The one of the default comes first, or None if there is no default."""
+    default, models = _models(project)
+    if default:
+        first = _service(models[default])
+    else:
+        profile = configured_profile(project, parse_settings((CONFIG / project / "compose.env").read_text()))
+        first = f"llm-{profile}" if profile else None
+    return list(dict.fromkeys([first, *map(_service, models.values())]))
+
+
+def _no_key(project, broker):
+    """An API service refuses to start without its key."""
+    names = PROJECTS[project]["secrets"].get(broker, ())
+    return any(not (path := CONFIG / project / "secrets" / name).is_file() or not path.stat().st_size for name in names)
+
+
+def show_models(args):
+    """List the models of police, or make one the default."""
+    project = args.project
+    if project != "police":
+        raise Refused("only police has a list of models. For curriculum: sudo archival edit curriculum env")
+    if args.name:
+        _model(project, args.name)
+        path = CONFIG / project / "models.conf"
+        lines = [line for line in path.read_text().splitlines() if line.partition("=")[0].strip() != "default"]
+        at = next(i for i, line in enumerate(lines) if line.strip() and not line.strip().startswith("#"))
+        temporary = path.with_suffix(".new")
+        temporary.write_text("\n".join([*lines[:at], f"default = {args.name}", *lines[at:]]) + "\n")
+        temporary.chmod(0o600)
+        temporary.replace(path)
+    default, models = _models(project)
+    if not models:
+        print(f"no models yet: sudo archival edit {project} models")
+    state = read_state(f"built-{project}")
+    built = state.get("services", []) if state.get("commit") == release_of(project) else []
+    names = [item["Names"] for item in containers(project)]
+    for name, values in models.items():
+        service = _service(values)
+        ready = "ready" if _is_running(service, names) else f"not running: sudo archival up {project}" if service in built else f"not built: sudo archival build {project}"
+        print(f"{'*' if name == default else ' '} {name:<12} {' '.join(filter(None, values.values())):<44} {ready}")
+    print(f"* is the default. For one run: sudo archival find {project} --model <name> -- --live" if default
+          else f"no default, so the ARCHIVE_LLM_ lines count. To set one: sudo archival models {project} <name>")
+
+
+def _is_running(service, names):
+    return any(re.search(rf"(^|-){service}(-\d+)?$", name) for name in names)
 
 
 # ---------------------------------------------------------------- running
@@ -261,11 +329,21 @@ def up(args):
     if others and not args.alongside:
         raise Refused(f"other containers are running ({', '.join(others)}), and memory is limited. End them, or add --alongside")
     check_policy(project, current_release(project))
-    brokers = [broker for broker in ([_broker(project, name) for name in args.profile] if args.profile else [_broker(project)]) if broker]
-    for broker in brokers:
+    if args.profile:
+        needed, others = ([f"llm-{name}" for name in args.profile] if project == "police" else []), []
+    else:
+        first, *others = _brokers(project)
+        needed = [first] if first else []
+    for broker in needed:
         if broker not in built.get("services", []):   # An image of an earlier release would start without a word.
             raise Refused(f"{broker} is not built for this release: sudo archival build {project} {broker}")
-    profiles = [f"--profile={name}" for name in args.profile or [broker.removeprefix("llm-") for broker in brokers]]
+    for broker in others:   # Every model is kept ready, but only the default has to be.
+        problem = "it is not built" if broker not in built.get("services", []) else "it has no key" if _no_key(project, broker) else None
+        if problem:
+            print(f"not started: {broker}, because {problem}")
+        else:
+            needed.append(broker)
+    profiles = [f"--profile={name}" for name in args.profile or [broker.removeprefix("llm-") for broker in needed]]
     if project == "police":
         if parse_settings((CONFIG / "police/compose.env").read_text()).get("POLICE_ARCHIVE_LIVE") != LIVE_PHRASE:
             raise Refused(f"the police gateway refuses to start without its live phrase. On the instance: sudo archival edit police env, and set\n"
@@ -355,14 +433,33 @@ def start_job(args, service, command):
         raise Refused("a job of the other project is running, and memory is limited. Add --alongside to run both")
     if not containers(project):
         raise Refused(f"the services are not running: sudo archival up {project}")
+    model, values = _model(project, args.model)
+    if values and not any(word.startswith(("--llm-provider", "--llm-backend")) for word in args.arguments):
+        if not _is_running(_service(values), [item["Names"] for item in containers(project)]):
+            raise Refused(f"the service of the model {model} is not running: sudo archival up {project}. If it is not built: sudo archival build {project}")
     check_policy(project, release)
     left = (current_limit(read_deadline(), settings()) - uptime()) // 60 - settings()["STOP_GRACE_MINUTES"]
     if left < 10:
         raise Refused(f"jobs are ended in {max(0, left)} minutes. Extend the runtime first: sudo archival extend 2h")
     name = f"archival-job-{project}-{datetime.now(timezone.utc):%Y%m%dt%H%M%S}"
     alone = ["--no-deps"] if service == "job_service" else []   # the finder starts its lookup service. The others are running already
-    compose(project, "--profile", "*", "run", "--detach", *alone, "-T", "--name", name, rules[service], command, *args.arguments)
-    print(f"started {name}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}\n  sudo archival jobs\n  sudo archival stop-jobs")
+    compose(project, "--profile", "*", "run", "--detach", *alone, "-T", "--name", name, rules[service], command, *args.arguments, extra=values)
+    _watch_start(project, name)
+    print(f"started {name}{f' with the model {model}' if model else ''}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}\n  sudo archival jobs\n  sudo archival stop-jobs")
+
+
+def _watch_start(project, name):
+    """A job runs in the background, so a refusal within its own checks would only be in its log."""
+    print("checking that the job starts", flush=True)
+    for _ in range(40 if project == "police" else 5):
+        time.sleep(1)
+        done = run("docker", "logs", "--tail", "40", name, check=False)
+        text = printable(done.stdout + done.stderr).strip()
+        status = run("docker", "ps", "--all", "--filter", f"name=^{name}$", "--format", "{{.Status}}", check=False).stdout.strip()
+        if status.startswith("Exited"):
+            raise Refused(f"the job has already ended, {status}:\n{text}")
+        if "at the same time: " in text:   # police-archival/src/police_archive/cli.py prints it after all checks
+            return
 
 
 def stop_containers(items, grace):
@@ -692,6 +789,7 @@ def edit(args):
         ("curriculum", "local"): DATA / "curriculum/config/local.toml",
         ("police", "departments"): DATA / "police/config/departments.yaml",
         ("police", "agencies"): DATA / "police/finder/agencies.json",
+        ("police", "models"): CONFIG / "police/models.conf",
         ("police", "attestation"): CONFIG / "police/deployment-attestation.yaml",
     }
     path = files.get((args.project, args.file))
@@ -701,7 +799,7 @@ def edit(args):
 
 
 def compose_command(args):
-    sys.exit(compose(args.project, *args.arguments, check=False, show=True).returncode)
+    sys.exit(compose(args.project, *args.arguments, check=False, show=True, extra=_model(args.project)[1]).returncode)
 
 
 def prune(_args):
@@ -741,11 +839,14 @@ def main():
     logs = add("logs", show_logs)
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--services", action="store_true", help="the services instead of the latest job")
+    add("models", show_models).add_argument("name", nargs="?", help="make this one the default")
     add("findings", findings).add_argument("name", nargs="?")
     for name, handler in (("up", up), ("collect", collect), ("scout", scout), ("find", find)):   # all but up pass everything after "--" to the application
         command = add(name, handler)
         command.add_argument("--alongside", action="store_true", help="although the other project is running")
-        if name == "up":
+        if name != "up":
+            command.add_argument("--model", metavar="name", help='police: a name from "archival models", for this run only')
+        else:
             command.add_argument("--profile", action="append", choices=sorted({n for p in PROJECTS.values() for n in p["profiles"]}))
     add("down", down, help="end jobs and stop the services, keeping all data")
     add("test", test)

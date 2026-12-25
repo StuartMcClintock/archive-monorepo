@@ -311,6 +311,19 @@ class ProfileTests(unittest.TestCase):
                 profile("police", *wrong)
 
 
+class ModelTests(unittest.TestCase):
+    def test_the_template_and_mistakes(self):
+        default, models = host_core.parse_models((INFRASTRUCTURE / "host/templates/police-models.conf").read_text())
+        self.assertIsNone(default)
+        self.assertEqual(list(models), ["claude", "codex"])
+        self.assertEqual(host_core.parse_models(""), (None, {}))
+        good = "claude = anthropic cli claude-sonnet-5-6 medium"
+        for wrong in ("default = other", "claude", f"{good}\n{good}", "a = anthropic cli", "a = other cli m", "a = openai cli m huge",
+                      "a = openai cli --config", "A B = openai cli m", "a = openai cli m low more"):
+            with self.subTest(wrong), self.assertRaises(host_core.Refused):
+                host_core.parse_models(wrong)
+
+
 class PolicyTests(unittest.TestCase):
     """compose_problems on a small synthetic project. test_files.py applies it to the real files."""
     RELEASE = "/opt/archival/releases/police/abc"

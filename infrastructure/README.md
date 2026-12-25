@@ -228,14 +228,20 @@ sudo archival compose curriculum -- exec inference-anthropic claude auth login
 ```
 
 For police, first copy the CLI's Linux binary to `/opt/archival/current/police/police-archival/vendor/` and set its checksum. Later deployments keep
-it, and build every CLI that has both. To change from Codex to Claude Code or back, edit the `ARCHIVE_LLM_` lines, then:
+it, and build every CLI that has both.
+
+**Models of police.** They have names, one is the default, and any other can be used for one run. All that are built stay ready side by side, so
+changing needs no restart.
 
 ```sh
 # EC2
-sudo archival edit police env
-sudo archival down police
-sudo archival up police
+sudo archival models police                          # the list, and which are ready
+sudo archival models police claude                   # make it the default
+sudo archival find police --model codex -- --live    # another one for this run. Also for scout and collect
+sudo archival edit police models                     # add or change one: name = provider backend model effort
 ```
+
+A new entry for the same provider and backend works at once. For another one, run `sudo archival build police` and `sudo archival up police`.
 
 ## Collect
 

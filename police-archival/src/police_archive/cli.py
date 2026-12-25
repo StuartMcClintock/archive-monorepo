@@ -249,7 +249,7 @@ async def _collect(args: argparse.Namespace) -> int:
     departments = _selected(configuration, args.department)
     workers, llm = _parallel(args, configuration.settings)
     services = await _preflight(configuration, args.attestation, llm)
-    print(f"  departments at the same time: {workers}")
+    print(f"  departments at the same time: {workers}", flush=True)
     no_limits = configuration.settings.run.no_limits if args.limits is None else not args.limits
     print(f"work limits: {'OFF, so model use has almost no ceiling' if no_limits else 'on'}")
     model = RunModel(
@@ -286,7 +286,7 @@ async def _scout(args: argparse.Namespace) -> int:
     departments = _selected(configuration, args.department)
     workers, llm = _parallel(args, configuration.settings)
     services = await _preflight(configuration, args.attestation, llm, "scout")
-    print(f"  departments at the same time: {workers}")
+    print(f"  departments at the same time: {workers}", flush=True)
     model = RunModel(
         services.broker,
         llm,
@@ -348,7 +348,7 @@ async def _find_websites(args: argparse.Namespace) -> int:
             authentication=authentication,
             max_retry_after=settings.limits.max_retry_after_seconds,
         )
-        print(f"  agencies at the same time: {workers}")
+        print(f"  agencies at the same time: {workers}", flush=True)
         print(f"web search: {', then '.join(providers)}", flush=True)
         lookup.on_switch = lambda old, why, new: print(
             f"web search: {old} stopped ({why}), going on with {new}", flush=True

@@ -18,6 +18,7 @@ from host_core import Refused
 
 FIRST, SECOND = "1" * 40, "2" * 40
 CLI = "ARCHIVE_LLM_PROVIDER=openai\nARCHIVE_LLM_BACKEND=cli\n"
+MODELS = "default = claude\nclaude = anthropic cli claude-sonnet-5-6\ncodex = openai cli gpt-6.2-sol medium\n"
 LIVE = "POLICE_ARCHIVE_LIVE=I-AM-AUTHORIZED-TO-COLLECT\n"
 
 
@@ -38,13 +39,13 @@ class HostCommandTests(unittest.TestCase):
         for path in (self.host.CONFIG / "police", self.host.DATA / "police/config"):
             path.mkdir(parents=True)
         self.settings(CLI + LIVE)
-        self.composed = []
+        self.composed, self.extra = [], []
         services = self.services = {name: {"image": "x"} for name in ("browser", "gateway", "collector", "processor", "test", "clamd")}
-        services["llm-openai-cli"] = {"build": {"args": {"CLI_NAME": "codex"}}}
+        services["llm-openai-cli"] = {"build": {"args": {"CLI_NAME": "codex", "CLI_SHA256": "b" * 64}}}
         for name, value in {
             "need_volume": lambda: None, "enough_space": lambda: None, "fetch_images": lambda images: None, "containers": lambda *a, **k: [],
             "check_policy": lambda project, release: {"services": services}, "run": lambda *a, **k: mock.Mock(stdout="PINS=1\n", returncode=0),
-            "compose": lambda project, *arguments, **options: self.composed.append(arguments),
+            "compose": lambda project, *arguments, **options: self.composed.append(arguments) or self.extra.append(options.get("extra")),
         }.items():
             setattr(self.host, name, value)
 
@@ -129,14 +130,16 @@ class HostCommandTests(unittest.TestCase):
         (vendor / "claude").unlink()
         self.assertIn("vendor/claude is missing", self.build())
 
-    def job(self, function, project="police", running=()):
+    def job(self, function, project="police", running=(), services=("gateway",), model=None, arguments=()):
         """The services count as running, and `running` are the jobs beside them."""
         ready = dict.fromkeys(("built", "tested", "verified", "authorized"), True)
         with mock.patch.multiple(self.host, project_states=lambda project: ready, uptime=lambda: 0, read_deadline=lambda: None,
-                                 current_release=lambda project: Path("/release"), containers=lambda *a, jobs=False: list(running) if jobs else [{"Names": "gateway"}],
+                                 current_release=lambda project: Path("/release"), containers=lambda *a, jobs=False: list(running) if jobs else [{"Names": name} for name in services],
+                                 _watch_start=lambda project, name: None,
                                  settings=lambda: {"MAX_RUNTIME_MINUTES": 120, "MAX_EXTENDED_RUNTIME_MINUTES": 240, "STOP_GRACE_MINUTES": 5}):
             self.composed.clear()
-            self.call(function, project=project, alongside=False, arguments=["--live"])
+            self.extra.clear()
+            self.call(function, project=project, alongside=False, arguments=[*arguments, "--live"], model=model)
         return [argument for argument in self.composed[-1] if not str(argument).startswith("archival-job-")]
 
     def test_each_job_runs_in_its_own_container(self):
@@ -162,6 +165,82 @@ class HostCommandTests(unittest.TestCase):
                 self.job(function, project="curriculum")
             with self.assertRaisesRegex(Refused, "already running"):
                 self.job(function, running=[{"Labels": "com.docker.compose.project=police-archive"}])
+
+    def models(self, text):
+        (self.host.CONFIG / "police/models.conf").write_text(text)
+
+    def test_models_are_all_kept_ready(self):
+        self.install(FIRST)
+        vendor = self.host.CURRENT / "police/police-archival/vendor"
+        vendor.mkdir()
+        (vendor / "claude").write_text("program")
+        self.services["llm-anthropic-cli"] = {"build": {"args": {"CLI_NAME": "claude", "CLI_SHA256": "a" * 64}}}
+        self.services["llm-anthropic-api"] = {"build": {}}
+        self.models(MODELS + "opus = anthropic api claude-opus-5-6\n")
+        self.assertIn("vendor/codex is missing", self.build())
+        self.assertEqual(self.up(), ["--profile=anthropic-cli"])   # no Codex, and no key for the API
+        (vendor / "codex").write_text("program")
+        self.build()
+        (self.host.CONFIG / "police/secrets").mkdir()
+        (self.host.CONFIG / "police/secrets/anthropic_api_key").write_text("synthetic")
+        self.assertEqual(self.up(), ["--profile=anthropic-cli", "--profile=openai-cli", "--profile=anthropic-api"])
+        self.assertEqual(self.up("openai-cli"), ["--profile=openai-cli"])
+        (vendor / "claude").unlink()
+        self.build()
+        with self.assertRaisesRegex(Refused, "llm-anthropic-cli is not built"):   # the default has to be there
+            self.up()
+
+    def test_a_run_uses_the_default_or_the_named_model(self):
+        self.models(MODELS)
+        both = ("police-archive-gateway-1", "police-archive-llm-openai-cli-1", "police-archive-llm-anthropic-cli-1")
+        for name, expected in ((None, ["anthropic", "cli", "claude-sonnet-5-6", ""]), ("codex", ["openai", "cli", "gpt-6.2-sol", "medium"])):
+            self.job(self.host.collect, services=both, model=name)
+            self.assertEqual(list(self.extra[-1].values()), expected)   # an empty effort hides the one in compose.env
+        with self.assertRaisesRegex(Refused, "no model named other. There are: claude, codex"):
+            self.job(self.host.collect, services=both, model="other")
+        with self.assertRaisesRegex(Refused, "service of the model codex is not running"):
+            self.job(self.host.collect, services=both[::2], model="codex")
+        self.job(self.host.collect, services=both[:1], arguments=["--llm-provider", "openai"])   # your own choice
+        self.models("default =\n" + MODELS.partition("\n")[2])
+        self.job(self.host.collect)
+        self.assertEqual(self.extra[-1], {})   # compose.env counts, as before there was a list
+
+    def test_the_model_is_named_before_the_dashes(self):
+        called = []
+        with mock.patch.object(self.host, "find", called.append), mock.patch.object(self.host.os, "geteuid", lambda: 0), \
+                mock.patch.object(self.host.os, "umask"), mock.patch("sys.argv", ["archival", "find", "police", "--model", "codex", "--", "--live", "--workers", "4"]):
+            self.host.main()
+        self.assertEqual((called[0].model, called[0].arguments), ("codex", ["--live", "--workers", "4"]))
+
+    def test_the_list_of_models_and_its_default(self):
+        self.models("# note\n" + MODELS)
+        self.install(FIRST)
+        self.host.write_state("built-police", commit=FIRST, services=["llm-openai-cli"])
+        self.host.containers = lambda *a, **k: [{"Names": "police-archive-llm-anthropic-cli-1"}]
+        shown = self.call(self.host.show_models, project="police", name=None).splitlines()
+        self.assertRegex(shown[0], r"^\* claude +anthropic cli claude-sonnet-5-6 +ready$")
+        self.assertRegex(shown[1], r"^  codex +openai cli gpt-6.2-sol medium +not running")
+        self.assertIn("* codex", self.call(self.host.show_models, project="police", name="codex"))
+        self.assertEqual((self.host.CONFIG / "police/models.conf").read_text(), "# note\n" + MODELS.replace("= claude\n", "= codex\n"))
+        for project, name in (("police", "other"), ("curriculum", None)):
+            with self.assertRaises(Refused):
+                self.call(self.host.show_models, project=project, name=name)
+
+    def watch(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.host._watch_start("police", "job")
+
+    def test_a_job_that_ends_at_once_is_reported(self):
+        for status, text, problem in (("Exited (2) 1 second ago", "error: unrecognized\x1b[2J arguments: --wrong", "unrecognized"),
+                                      ("Up 1 second", "agencies at the same time: 4", None)):
+            answers = lambda *command, **k: mock.Mock(stdout=text if command[1] == "logs" else status, stderr="")
+            with mock.patch.object(self.host, "run", answers), mock.patch.object(self.host.time, "sleep"):
+                if problem:
+                    with self.assertRaisesRegex(Refused, problem) as caught:
+                        self.watch()
+                    self.assertNotIn("\x1b", str(caught.exception))
+                else:
+                    self.watch()
 
     def test_the_finder_counts_as_a_job(self):
         def listed(*command, **options):

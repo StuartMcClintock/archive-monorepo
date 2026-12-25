@@ -127,6 +127,7 @@ for project in curriculum police; do
     install -d -m 0700 /etc/archival/$project /etc/archival/$project/secrets
     [[ -e /etc/archival/$project/compose.env ]] || install -m 0600 "$here/templates/$project.env" /etc/archival/$project/compose.env
 done
+[[ -e /etc/archival/police/models.conf ]] || install -m 0600 "$here/templates/police-models.conf" /etc/archival/police/models.conf
 [[ -e $data/curriculum/config/local.toml ]] || install -m 0644 "$here/templates/curriculum.local.toml" $data/curriculum/config/local.toml
 # Compose needs the files to exist. They are empty until ./infra connect and "archival set-secret".
 secret() { [[ -e $1 ]] || install -m 0400 -o "$2" -g "$2" /dev/null "$1"; }
