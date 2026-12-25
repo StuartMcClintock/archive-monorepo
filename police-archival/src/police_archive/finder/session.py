@@ -36,9 +36,6 @@ MAX_TEXT = 200_000
 class Lookup(Protocol):
     searches: Counter[str]
 
-    @property
-    def provider(self) -> str | None: ...
-
     async def search(self, query: str) -> list[dict[str, str]]: ...
 
     async def open(self, result: str) -> tuple[str, str | None, bytes]: ...
@@ -135,7 +132,7 @@ class FinderSession:
                 item["url"],
                 clean_metadata(item["title"], 200) or "",
                 clean_metadata(item["description"], 400) or "",
-                self._lookup.provider,
+                item.get("search"),
             )
         return True, f"new_results:{len(fresh)}"
 

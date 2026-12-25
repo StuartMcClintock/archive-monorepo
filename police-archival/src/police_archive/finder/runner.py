@@ -53,24 +53,29 @@ async def run_finder(
     model: RunModel,
     folder: Path,
     *,
+    workers: int = 1,
     sleep: Sleep = asyncio.sleep,
     report: Callable[[Proposal | NotFound], None] = lambda _: None,
 ) -> tuple[Path, FinderResults]:
-    """One agency after the other. The file is rewritten after each, so nothing is lost."""
+    """Up to `workers` agencies at a time. The file is rewritten after each, so nothing is lost."""
     results = FinderResults(run_id=new_run_id(), started_at=iso(), model=model.config.model)
     path = folder / f"{results.run_id}.json"
     log = EventLog(folder / "logs" / f"{results.run_id}.jsonl")
-    for agency in agencies:
-        log.write("phase", phase="find", target=agency.ori)
+    waiting = iter(agencies)  # Shared, so each agency goes to one worker.
+
+    async def one(agency: Agency) -> None:
+        own = log.bind(agency=agency.ori)
+        own.write("phase", phase="find", target=agency.ori)
+        stopped = None
         try:
-            outcome = await _find(settings, agency, lookup, model, log, sleep, results)
+            outcome = await _find(settings, agency, lookup, model, own, sleep, results)
         except LookupStopped as exc:
-            results.stopped_by = str(exc)
+            stopped = str(exc)
         except LlmError as exc:
             if exc.category not in RUN_FATAL and not model.halted:
-                log.write("stop", reason=exc.label)
-                continue  # Not settled, so the next run tries this agency again.
-            results.stopped_by = exc.label
+                own.write("stop", reason=exc.label)
+                return  # Not settled, so the next run tries this agency again.
+            stopped = (model.halted or exc).label
         else:
             if isinstance(outcome, Proposal):
                 results.proposals.append(outcome)
@@ -78,11 +83,19 @@ async def run_finder(
                 results.not_found.append(outcome)
             if outcome:
                 report(outcome)
+        if stopped:
+            own.write("stop", reason=stopped)
+            results.stopped_by = results.stopped_by or stopped
         results.searches = dict(lookup.searches)
         atomic_write_json(path, results.model_dump(mode="json"))
-        if results.stopped_by:
-            log.write("stop", reason=results.stopped_by)
-            break
+
+    async def worker() -> None:
+        for agency in waiting:
+            if results.stopped_by:
+                return  # The others finish the agency they are at, as far as they still can.
+            await one(agency)
+
+    await asyncio.gather(*(worker() for _ in range(workers)))
     return path, results
 
 

@@ -37,8 +37,9 @@ services:
 
   llm-openai-api: {mem_limit: 512m, memswap_limit: 512m}
   llm-anthropic-api: {mem_limit: 512m, memswap_limit: 512m}
-  llm-openai-cli: {mem_limit: 1g, memswap_limit: 1g}
-  llm-anthropic-cli: {mem_limit: 1g, memswap_limit: 1g}
+  # One process for each model request, and as many at once as --workers.
+  llm-openai-cli: {mem_limit: 1536m, memswap_limit: 1536m}
+  llm-anthropic-cli: {mem_limit: 1536m, memswap_limit: 1536m}
 
   # The project's own tests, which normally need a Python environment. No network, no credentials, no data.
   test:

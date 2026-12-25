@@ -99,8 +99,9 @@ agency never published.
 
 - **No limits.** `run.no_limits` is on, so pages, files, revisits, turns, tokens and time per
   department are unlimited, whatever the settings below say. Add `--limits` to a `collect` command to
-  apply them, or set it to `false`. Download sizes, storage, request pacing and
-  `llm.broker_token_ceiling` always apply.
+  apply them, or set it to `false`. Download sizes, storage and request pacing
+  always apply. `llm.broker_token_ceiling` is off as well (`null`), so only your plan's own limit ends
+  a collection that uses too many tokens. The scout and the finder keep their budgets.
 - **Limits.** `limits` holds the per-department defaults, and a department can override them up to
   `hard_limits`. Raise a hard limit deliberately; if you raise `max_download_bytes`, keep the clamd
   limits in `docker/clamd.conf` above it.

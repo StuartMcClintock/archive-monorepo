@@ -3,8 +3,10 @@
 The model decides which links to open and download. You choose how that model is reached. The shared
 option definitions are in [llm-contract.md](llm-contract.md); this page covers this repository.
 
-**Nothing here has run against a real provider or CLI yet.** Tests use scripted responses. The first
-authorized pilot is also the first real test of authentication, billing and output formats.
+**Only Codex with a ChatGPT login has run for real.** Claude Code 2.1.358 was run on a Mac with these
+options against a fake local model: it offered no tools and answered all three agents correctly. Its login,
+billing and Linux binary are unproven until your first run. The API backends have only been tested with
+scripted responses.
 
 | Provider | Backend | Compose profile | Authentication | Paid by |
 | --- | --- | --- | --- | --- |
@@ -24,7 +26,9 @@ authorized pilot is also the first real test of authentication, billing and outp
   says plan logins are for ordinary use of Claude Code, and does not allow a product to route other
   people's requests through them. Neither explicitly addresses a personal tool like this one. Use only
   your own login, for your own runs, and read the current terms first.
-- **Limits are shared** with your other use of the same plan.
+- **Limits are shared** with your other use of the same plan. That includes `claude -p` with a plan login,
+  [according to Anthropic](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+  in December 2026.
 
 ## Set up an API backend
 
@@ -40,7 +44,9 @@ It refuses to start if the other provider's key is present, or if both the varia
 1. Download the official **Linux** binary for your CPU architecture, and its published checksum:
    [Codex releases](https://github.com/openai/codex/releases) or
    [Claude Code setup](https://code.claude.com/docs/en/setup). Verify it, then save it as `vendor/codex`
-   or `vendor/claude`.
+   or `vendor/claude`. Claude Code is at
+   `https://downloads.claude.ai/claude-code-releases/<version>/linux-x64/claude`, and its checksum is in
+   `manifest.json` in the folder of that version.
 2. Put the binary's SHA-256 in `.env` as `CODEX_CLI_SHA256` or `CLAUDE_CLI_SHA256`. The image build
    fails if it does not match.
 3. Build: `docker compose --profile openai-cli build` (or `anthropic-cli`).
@@ -59,7 +65,7 @@ It refuses to start if the other provider's key is present, or if both the varia
 
 To log out, use the same command with `logout`, or `auth logout` for Claude, or delete the volume.
 
-The code was written against Codex 0.169.0 and Claude Code 2.1.357. Repeat the checks whenever you
+The code was written against Codex 0.169.0 and Claude Code 2.1.358. Repeat the checks whenever you
 change a binary.
 
 ## Commands
@@ -77,16 +83,26 @@ docker compose run --rm collector collect --live --mode backfill \
 docker compose run --rm collector collect --live --mode backfill \
   --llm-provider anthropic --llm-backend api --llm-model <model-id> --llm-effort medium
 
-docker compose run --rm collector collect --live --mode incremental --workers 8 \
-  --llm-provider anthropic --llm-backend cli --llm-model <model-id> --llm-max-concurrency 2
+docker compose run --rm collector collect --live --mode incremental --workers 4 \
+  --llm-provider anthropic --llm-backend cli --llm-model <model-id>
 ```
 
 You can set the same options as `ARCHIVE_LLM_*` in `.env` or under `llm` in `config/collection.yaml`.
 Flags win over variables, and variables win over the file. To use a provider's default effort, leave
 effort unset in all three places.
 
-Time spent waiting for a free model slot counts toward a department's `agent_timeout_seconds`. With many
-workers and a concurrency of 1, raise that limit or use fewer workers.
+### Several at once
+
+`--workers N` works on N departments at a time in `collect` and `scout`, and on N agencies in
+`find-websites`. It also allows N model requests at once, unless you set `--llm-max-concurrency` or
+`ARCHIVE_LLM_MAX_CONCURRENCY` yourself. Without `--workers`, `run.workers` jobs take turns at the model.
+The ceiling is `run.max_workers`.
+
+- A plan's limit is used up faster, not further: the tokens per department stay the same.
+- OpenAI advises against sharing one Codex login between simultaneous jobs. If Codex reports
+  `authentication_failure` after a parallel run, log in again and use fewer workers.
+- Requests to one website or search service keep their pace, and the browser opens four pages at a time.
+- Waiting for a free model slot counts toward a department's `agent_timeout_seconds`.
 
 ## Reasoning effort
 
@@ -159,7 +175,7 @@ run again.
 | `unsupported_model_or_effort` | Check the model ID for this backend, or omit `--llm-effort` |
 | `subscription_exhausted` | Wait for the limit to reset. Check your credits settings |
 | `api_quota_exhausted` | Check billing and spend limits |
-| `local_budget_exhausted` | Restart the broker, or raise `llm.broker_token_ceiling` |
+| `local_budget_exhausted` | Restart the broker, or raise `llm.broker_token_ceiling`; `null` turns it off |
 | `security_violation` | Do not work around it. Read the code after the colon and review the CLI version |
 | `cli_failure` | Run the CLI's own status command in the container. Its output is not logged |
 

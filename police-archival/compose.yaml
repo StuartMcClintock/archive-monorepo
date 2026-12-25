@@ -46,6 +46,7 @@ x-llm-api: &llm-api
 x-llm-cli: &llm-cli
   <<: *hardening
   user: "10006:10006"
+  pids_limit: 512  # Counts threads. Each request is a process with about 15, and --workers allows 8.
   mem_limit: 2g
   memswap_limit: 2g
   tmpfs: ["/tmp:size=512m,mode=1777,noexec,nosuid,nodev"]

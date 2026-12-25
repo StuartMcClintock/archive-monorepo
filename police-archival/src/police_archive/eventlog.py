@@ -15,7 +15,7 @@ from police_archive.util import iso
 
 _ALLOWED_FIELDS = frozenset(
     "url host code status tool target tokens_in tokens_out bytes sha256 version_id phase reason "
-    "count attempt format category".split()
+    "count attempt format category agency".split()
 )
 _SECRETS = re.compile(
     r"(sk-[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{8,}[A-Za-z0-9_.-]*|"
@@ -29,11 +29,18 @@ def redact(text: str) -> str:
 
 
 class EventLog:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, **always: str) -> None:
+        """`always` is added to every line."""
         self._path = path
+        self._always = always
         path.parent.mkdir(parents=True, exist_ok=True)
 
+    def bind(self, **always: str) -> EventLog:
+        """The same file, for one of several jobs that write to it at the same time."""
+        return EventLog(self._path, **self._always, **always)
+
     def write(self, event: str, **fields: Any) -> None:
+        fields = self._always | fields
         unknown = set(fields) - _ALLOWED_FIELDS
         if unknown:
             raise ValueError(f"log fields not allowed: {sorted(unknown)}")

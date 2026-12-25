@@ -52,7 +52,7 @@ LOGIN_DIR = Path("/auth")  # Matches CODEX_HOME and CLAUDE_CONFIG_DIR in compose
 
 
 class Broker:
-    """Policy that applies to every backend: permitted models and a token ceiling."""
+    """Policy that applies to every backend: permitted models and an optional token ceiling."""
 
     def __init__(
         self, provider: str, backend_name: str, settings: LlmFileSettings, backend: Backend
@@ -78,7 +78,8 @@ class Broker:
 
     async def decide(self, request: ModelRequest) -> Decision:
         self._permit(request)
-        if self._spent >= self._settings.broker_token_ceiling:
+        ceiling = self._settings.broker_token_ceiling
+        if ceiling is not None and self._spent >= ceiling:
             raise LlmError(
                 ErrorCategory.LOCAL_BUDGET_EXHAUSTED,
                 "broker_token_ceiling",
