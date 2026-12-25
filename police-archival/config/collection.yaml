@@ -85,7 +85,9 @@ finder:
   max_turns: 10
   token_budget: 60000
   timeout_seconds: 600
-  search_ceiling: 1000         # All searches until the lookup service restarts. They can cost money.
+  # All searches until the lookup service restarts, such as 1000. null: no ceiling, so only the search
+  # provider's own limit ends a long run. Set a number if your plan there can charge you for more.
+  search_ceiling: null
 
 # Container paths. The Compose file mounts dedicated project locations here.
 storage:

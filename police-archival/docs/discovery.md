@@ -47,8 +47,8 @@ Set at least one, and leave the other files empty. Then choose with `--search` f
 
 Have one account for each search. The program cannot see your plan, so check there that nothing can charge you.
 Each result names the search that found it, and each result file has the number of searches and model tokens. To compare
-searches, repeat a small batch with `--again`. `finder.search_ceiling` limits the searches of all together until the
-lookup service restarts, and the model costs extra.
+searches, repeat a small batch with `--again`. `finder.search_ceiling` can limit the searches of all together until
+the lookup service restarts. It is off (`null`), so only the provider's own limit ends a long run. The model costs extra.
 
 ```sh
 mkdir -p data/finder/results                                          # On Linux, results/ owned by uid 10010

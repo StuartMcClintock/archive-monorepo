@@ -97,7 +97,7 @@ class LookupCore:
     async def search(self, name: SearchProvider, query: str) -> list[dict[str, str]]:
         if name not in self._keys:
             raise LookupFailure("no_search_key", f"{secret_name(name)} is empty")
-        if self._searches >= self._ceiling:
+        if self._ceiling is not None and self._searches >= self._ceiling:
             raise LookupFailure(
                 "search_ceiling", "restart the lookup service to reset finder.search_ceiling"
             )
