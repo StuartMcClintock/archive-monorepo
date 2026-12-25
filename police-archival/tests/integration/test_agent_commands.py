@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import io
 import json
@@ -12,7 +13,8 @@ from typing import Any
 from unittest import mock
 
 from police_archive import cli
-from police_archive.llm.base import ErrorCategory, LlmError
+from police_archive.config import ConfigError
+from police_archive.llm.base import Decision, ErrorCategory, LlmError
 from police_archive.security import preflight
 from tests.support.fakes import OfflineCase, ScriptedModel
 
@@ -88,6 +90,40 @@ class CommandTests(OfflineCase):
         stopped = LlmError(ErrorCategory.API_QUOTA_EXHAUSTED)
         code, text = await self.run_command(Broker([stopped]), "scout", "--workers", "1")
         self.assertEqual((code, "api_quota_exhausted" in text), (4, True))
+
+    def test_workers_also_set_the_model_requests(self) -> None:
+        select = ["--llm-provider", "anthropic", "--llm-backend", "cli", "--llm-model", "m"]
+        settings = self.configuration.settings
+        for command in (["collect", "--mode", "backfill"], ["scout"], ["find-websites"]):
+            for extra, expected in (
+                ([], (settings.run.workers, 1)),
+                (["--workers", "3"], (3, 3)),
+                (["--workers", "3", "--llm-max-concurrency", "2"], (3, 2)),
+            ):
+                args = cli.build_parser().parse_args([*command, *select, *extra])
+                workers, llm = cli._parallel(args, settings)
+                self.assertEqual((workers, llm.max_concurrency), expected, (command, extra))
+            for wrong in ("0", str(settings.run.max_workers + 1)):
+                args = cli.build_parser().parse_args([*command, *select, "--workers", wrong])
+                with self.assertRaisesRegex(ConfigError, "--workers must be between"):
+                    cli._parallel(args, settings)
+
+    async def test_several_departments_at_once(self) -> None:
+        active = peak = 0
+
+        class Slow(Broker):
+            async def decide(self, observation: str) -> Decision:
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.05)
+                active -= 1
+                return await super().decide(observation)
+
+        code, text = await self.run_command(Slow(SCOUT * 3), "scout", "--workers", "3")
+        self.assertEqual((code, peak), (0, 3), text)
+        self.assertEqual(len(list((self.archive / "maps").glob("*.json"))), 3)
+        self.assertIn("3 of 3 department(s) surveyed", text)
 
     async def test_find_websites(self) -> None:
         folder = self.tmp / "finder"

@@ -55,7 +55,7 @@ mkdir -p data/finder/results                                          # On Linux
 python3 -m registry check --state TX                                  # first, so that dead addresses count as missing
 python3 -m registry missing --state TX --limit 50 > data/finder/agencies.json
 docker compose --profile anthropic-api up -d                          # the model broker, as for the collector
-docker compose run --rm finder find-websites --live $LLM              # In zsh, write ${=LLM}
+docker compose run --rm finder find-websites --live $LLM              # In zsh, write ${=LLM}. --workers 4: four at a time
 python3 -m registry add-proposals data/finder/results/<run>.json
 ```
 
@@ -110,8 +110,8 @@ departments that the OpenPoliceData project lists with calls for service.
 ```sh
 sudo archival set-secret police tavily_api_key         # and any of the others
 sudo archival edit police agencies                     # paste the output of "missing"
-sudo archival find police -- --live --search free
-sudo archival scout police -- --live --department <id>
+sudo archival find police -- --live --search free --workers 4
+sudo archival scout police -- --live --workers 4
 sudo archival findings police                          # lists results and maps; add a name to print one
 ```
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
+from collections import Counter
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,6 +16,7 @@ from police_archive.finder.client import LookupClient
 from police_archive.finder.models import Agency, FinderResults
 from police_archive.finder.places import names_place, names_state
 from police_archive.finder.runner import load_agencies, run_finder, tried_before
+from police_archive.llm.base import Decision, ToolCall
 from police_archive.llm.session import RunModel
 from police_archive.fetch.client import FetchError
 from police_archive.lookup.providers import PROVIDERS
@@ -201,6 +204,73 @@ class FinderTests(OfflineCase):
         self.assertEqual(results.searches, {"youcom": 2})
         self.assertEqual(self.switches, [("tavily", "search_quota", "exa"),
                                          ("exa", "search_key_refused", "youcom")])
+
+    async def parallel(self, count: int, workers: int, act: Any) -> tuple[FinderResults, int]:
+        """`act` gives the calls for an observation. Also returns the most requests at once."""
+        agencies = [AGENCY.model_copy(update={"ori": f"TX{n:07}", "name": f"Agency {n}"})
+                    for n in range(count)]
+        active = peak = 0
+
+        class Model:
+            async def decide(self, observation: str) -> Decision:
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.005)
+                active -= 1
+                calls = [ToolCall(name=name, arguments=arguments)
+                         for name, arguments in act(json.loads(observation))]
+                return Decision(calls=calls, input_tokens=10, output_tokens=5)
+
+        client = self.lookup()
+        self.switches = []
+        client.on_switch = lambda *switch: self.switches.append(switch)
+        await client.check(self.search, self.settings.finder.free_searches)
+        llm = self.llm.model_copy(update={"max_concurrency": workers})
+        self.path, results = await run_finder(
+            self.settings, agencies, client, RunModel(Model(), llm, sleep=no_sleep),
+            self.tmp / "results", workers=workers, sleep=no_sleep)
+        return results, peak
+
+    @staticmethod
+    def steps(seen: dict[str, Any]) -> list[Any]:
+        """Search, open the first result, propose it."""
+        if not seen["results"]:
+            return [("search_web", {"query": f"{seen['agency']['name']} Texas"})]
+        first = seen["results"][0]
+        if first["status"] == "new":
+            return [("open_result", {"result_id": first["id"]})]
+        return [("propose_website", {"result_id": first["id"], "basis": seen["agency"]["name"]})]
+
+    async def test_several_agencies_at_once(self) -> None:
+        results, peak = await self.parallel(10, 4, self.steps)
+        self.assertEqual(peak, 4)
+        self.assertEqual({item.ori: item.basis for item in results.proposals},
+                         {f"TX{n:07}": f"Agency {n}" for n in range(10)})
+        self.assertEqual((len(results.proposals), results.tokens), (10, 10 * 3 * 15))
+        self.assertEqual(json.loads(self.path.read_text()), results.model_dump(mode="json"))
+        log = self.path.parent / "logs" / f"{results.run_id}.jsonl"
+        lines = Counter(json.loads(line)["agency"] for line in log.read_text().splitlines())
+        self.assertEqual(set(lines.values()), {8})  # Start, three decisions, three calls, end.
+        self.assertEqual(len(lines), 10)
+
+    async def test_several_at_once_move_on_to_the_next_search_together(self) -> None:
+        self.keys, self.search = KEYS, "free"
+        self.internet.answers = {"tavily": Reply(b"{}", status=432)}
+        results, _ = await self.parallel(8, 4, self.steps)
+        self.assertEqual(self.switches, [("tavily", "search_quota", "exa")])  # Not past exa.
+        self.assertEqual((results.stopped_by, results.searches), (None, {"exa": 8}))
+        self.assertEqual({item.search for item in results.proposals}, {"exa"})
+        self.keys = {name: KEYS[name] for name in ("tavily", "exa")}  # The next one is the last.
+        results, _ = await self.parallel(8, 4, self.steps)
+        self.assertEqual((results.stopped_by, results.searches), (None, {"exa": 8}))
+
+    async def test_a_stop_ends_all_workers_and_settles_nothing(self) -> None:
+        self.internet.answer = Reply(b"{}", status=401)
+        results, _ = await self.parallel(20, 4, self.steps)
+        self.assertEqual(results.stopped_by, "search_key_refused")
+        self.assertEqual((results.proposals, results.not_found), ([], []))
+        self.assertLessEqual(len(self.internet.asked()), 4)
 
     async def test_free_stops_when_nothing_is_left_and_never_uses_brave(self) -> None:
         self.keys, self.search = KEYS, "free"

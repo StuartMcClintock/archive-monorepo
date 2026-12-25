@@ -11,7 +11,7 @@ llm:
   # effort: medium             # low | medium | high | xhigh | max. Omit for the default.
   timeout_seconds: 180
   max_retries: 2
-  max_concurrency: 1           # Simultaneous model requests in the whole run.
+  max_concurrency: 1           # Simultaneous model requests in the whole run. --workers raises it to match.
 
   # Enforced by the broker; not part of the shared contract.
   max_output_tokens: 16000     # API backends only. Includes reasoning tokens.
@@ -21,7 +21,7 @@ llm:
   allowed_models: null         # A list restricts what --llm-model may select.
 
 run:
-  workers: 2                   # Departments collected at the same time.
+  workers: 2                   # Departments, or agencies for the finder, at the same time.
   max_workers: 8               # Ceiling for --workers.
   user_agent: "police-archive/0.1"
   # true lifts max_pages, max_files, max_revisits, max_agent_steps, token_budget and

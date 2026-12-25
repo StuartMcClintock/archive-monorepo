@@ -338,7 +338,7 @@ large, and its own guide suggests 32 GB. The defaults are cautious guesses for o
 | --- | --- |
 | All containers together | 85% of memory, so that the host stays reachable |
 | Curriculum | converter 4 GiB, clamd 3 GiB, browser 2 GiB, agent 1.5 GiB; one school, one browser job and one conversion at a time |
-| Police | clamd 4 GiB, browser, collector and processor 1.5 GiB each, gateway and model broker 0.5 GiB each; use `--workers 1` at first |
+| Police | clamd 4 GiB, browser, collector and processor 1.5 GiB each, gateway 0.5 GiB, model broker 0.5 GiB or 1.5 GiB for a CLI; start with `--workers 2`, and watch `sudo docker stats --no-stream` |
 
 The single limits add up to more than the machine has. That works while they do not all peak together. If they do, the kernel ends one process, and the file is reported as failed.
 

@@ -19,6 +19,7 @@ from police_archive.config import (
     Department,
     Mode,
     SearchProvider,
+    Settings,
     load_configuration,
     load_settings,
 )
@@ -58,6 +59,15 @@ DEFAULT_DEPARTMENTS = "config/departments.yaml"
 DEFAULT_ATTESTATION = "config/deployment-attestation.yaml"
 
 
+def _add_workers(command: argparse.ArgumentParser, what: str) -> None:
+    command.add_argument(
+        "--workers",
+        type=int,
+        help=f"How many {what} to work on at the same time, each with its own model requests. "
+        "The default is run.workers in the settings file, taking turns at the model.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="police-archive", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -71,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     collect = add("collect", "Collect records from the configured departments (live).")
     collect.add_argument("--mode", type=Mode, choices=list(Mode), required=True)
-    collect.add_argument("--workers", type=int)
+    _add_workers(collect, "departments")
     collect.add_argument("--department", action="append", help="Limit to one id; repeatable.")
     collect.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
     collect.add_argument(
@@ -85,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     scout = add("scout", "Map where departments publish records (live). No downloads.")
     scout.add_argument("--department", action="append", help="Limit to one id; repeatable.")
-    scout.add_argument("--workers", type=int)
+    _add_workers(scout, "departments")
     scout.add_argument("--again", action="store_true", help="Include departments with a map.")
     scout.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
     scout.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
@@ -96,6 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
         departments=False,
     )
     find.add_argument("--limit", type=int, help="Stop after this many agencies.")
+    _add_workers(find, "agencies")
     find.add_argument(
         "--search",
         choices=["auto", "free", *get_args(SearchProvider)],
@@ -169,6 +180,18 @@ class LiveServices:
         await self.broker.aclose()
 
 
+def _parallel(args: argparse.Namespace, settings: Settings) -> tuple[int, LlmConfig]:
+    """How many jobs run at once, and the model selection. --workers also allows as many model
+    requests at once, unless --llm-max-concurrency or its variable says otherwise."""
+    workers = settings.run.workers if args.workers is None else args.workers
+    if not 1 <= workers <= settings.run.max_workers:
+        raise ConfigError(f"--workers must be between 1 and {settings.run.max_workers}")
+    file = settings.llm
+    if args.workers is not None:
+        file = file.model_copy(update={"max_concurrency": workers})
+    return workers, resolve_llm(llm_arguments(args), os.environ, file)
+
+
 def _show_llm(llm: LlmConfig) -> None:
     print("LLM configuration for this run:")
     print(f"  provider: {llm.provider}")
@@ -224,8 +247,9 @@ async def _collect(args: argparse.Namespace) -> int:
     require_live_opt_in(os.environ)
     configuration = load_configuration(args.settings, args.config)
     departments = _selected(configuration, args.department)
-    llm = resolve_llm(llm_arguments(args), os.environ, configuration.settings.llm)
+    workers, llm = _parallel(args, configuration.settings)
     services = await _preflight(configuration, args.attestation, llm)
+    print(f"  departments at the same time: {workers}")
     no_limits = configuration.settings.run.no_limits if args.limits is None else not args.limits
     print(f"work limits: {'OFF, so model use has almost no ceiling' if no_limits else 'on'}")
     model = RunModel(
@@ -240,7 +264,7 @@ async def _collect(args: argparse.Namespace) -> int:
             departments,
             args.mode,
             Dependencies(services.gateway, model, services.scanner, services.extractor),
-            args.workers,
+            workers,
             no_limits=no_limits,
         )
     finally:
@@ -260,8 +284,9 @@ async def _scout(args: argparse.Namespace) -> int:
     require_live_opt_in(os.environ)
     configuration = load_configuration(args.settings, args.config)
     departments = _selected(configuration, args.department)
-    llm = resolve_llm(llm_arguments(args), os.environ, configuration.settings.llm)
+    workers, llm = _parallel(args, configuration.settings)
     services = await _preflight(configuration, args.attestation, llm, "scout")
+    print(f"  departments at the same time: {workers}")
     model = RunModel(
         services.broker,
         llm,
@@ -276,7 +301,7 @@ async def _scout(args: argparse.Namespace) -> int:
     try:
         maps = await run_scout(
             configuration, departments, services.gateway, model,
-            workers=args.workers, again=args.again, report=report,
+            workers=workers, again=args.again, report=report,
         )
     finally:
         await services.aclose()
@@ -299,7 +324,7 @@ async def _find_websites(args: argparse.Namespace) -> int:
     if not agencies:
         print("every agency in the list was tried before; use --again to repeat")
         return 0
-    llm = resolve_llm(llm_arguments(args), os.environ, settings.llm)
+    workers, llm = _parallel(args, settings)
     _check_environment(args.attestation, llm)
     broker = BrokerClient.connect(settings.services.llm_broker_url, llm, "finder")
     lookup = LookupClient.connect(settings.services.lookup_url)
@@ -323,12 +348,13 @@ async def _find_websites(args: argparse.Namespace) -> int:
             authentication=authentication,
             max_retry_after=settings.limits.max_retry_after_seconds,
         )
+        print(f"  agencies at the same time: {workers}")
         print(f"web search: {', then '.join(providers)}", flush=True)
         lookup.on_switch = lambda old, why, new: print(
             f"web search: {old} stopped ({why}), going on with {new}", flush=True
         )
         path, results = await run_finder(
-            settings, agencies, lookup, model, folder / "results",
+            settings, agencies, lookup, model, folder / "results", workers=workers,
             report=lambda item: print(
                 f"{item.ori}: {item.url if isinstance(item, Proposal) else 'not found'}", flush=True
             ),

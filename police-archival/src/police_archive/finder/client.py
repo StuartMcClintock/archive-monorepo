@@ -69,6 +69,8 @@ class LookupClient:
                 response = await self._post("/v1/search", {"provider": name, "query": query})
                 break
             except FetchError as exc:
+                if self.provider != name and exc.code in _NEXT | _TROUBLE:
+                    continue  # Another agency's search failed too, and moved on in the meantime.
                 self._trouble += exc.code in _TROUBLE
                 useless = exc.code in _NEXT or self._trouble >= _MAX_TROUBLE
                 if not useless or len(self._order) < 2:
@@ -80,7 +82,8 @@ class LookupClient:
         self.searches[str(name)] += 1
         try:
             return [
-                {name: str(item[name]) for name in ("id", "url", "title", "description")}
+                {key: str(item[key]) for key in ("id", "url", "title", "description")}
+                | {"search": str(name)}
                 for item in response.json()["results"]
             ]
         except (ValueError, KeyError, TypeError) as exc:

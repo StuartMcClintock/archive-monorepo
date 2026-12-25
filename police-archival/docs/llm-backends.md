@@ -83,16 +83,26 @@ docker compose run --rm collector collect --live --mode backfill \
 docker compose run --rm collector collect --live --mode backfill \
   --llm-provider anthropic --llm-backend api --llm-model <model-id> --llm-effort medium
 
-docker compose run --rm collector collect --live --mode incremental --workers 8 \
-  --llm-provider anthropic --llm-backend cli --llm-model <model-id> --llm-max-concurrency 2
+docker compose run --rm collector collect --live --mode incremental --workers 4 \
+  --llm-provider anthropic --llm-backend cli --llm-model <model-id>
 ```
 
 You can set the same options as `ARCHIVE_LLM_*` in `.env` or under `llm` in `config/collection.yaml`.
 Flags win over variables, and variables win over the file. To use a provider's default effort, leave
 effort unset in all three places.
 
-Time spent waiting for a free model slot counts toward a department's `agent_timeout_seconds`. With many
-workers and a concurrency of 1, raise that limit or use fewer workers.
+### Several at once
+
+`--workers N` works on N departments at a time in `collect` and `scout`, and on N agencies in
+`find-websites`. It also allows N model requests at once, unless you set `--llm-max-concurrency` or
+`ARCHIVE_LLM_MAX_CONCURRENCY` yourself. Without `--workers`, `run.workers` jobs take turns at the model.
+The ceiling is `run.max_workers`.
+
+- A plan's limit is used up faster, not further: the tokens per department stay the same.
+- OpenAI advises against sharing one Codex login between simultaneous jobs. If Codex reports
+  `authentication_failure` after a parallel run, log in again and use fewer workers.
+- Requests to one website or search service keep their pace, and the browser opens four pages at a time.
+- Waiting for a free model slot counts toward a department's `agent_timeout_seconds`.
 
 ## Reasoning effort
 
