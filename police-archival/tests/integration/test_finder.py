@@ -339,6 +339,14 @@ class FinderTests(OfflineCase):
         self.assertEqual((len(results.not_found), results.stopped_by), (1, "search_ceiling"))
         self.assertEqual(len(self.internet.searches()), 1)
 
+    async def test_the_search_ceiling_can_be_off(self) -> None:
+        finder = self.settings.finder.model_copy(update={"search_ceiling": None})
+        self.settings = self.settings.model_copy(update={"finder": finder})
+        end = [("give_up", {"reason": "none"})]
+        results = await self.find([SEARCH], end, [SEARCH], end, agencies=(AGENCY, SECOND))
+        self.assertEqual((len(results.not_found), results.stopped_by), (2, None))
+        self.assertEqual(len(self.internet.searches()), 2)
+
     async def test_the_service_opens_only_its_own_results(self) -> None:
         client = self.lookup()
         for body in ({"result": "R1"}, {"result": f"{SITE}/"}, {"url": f"{SITE}/"}):

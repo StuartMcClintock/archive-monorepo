@@ -243,7 +243,7 @@ class FinderSettings(Strict):
     token_budget: int = Field(60_000, ge=1_000, le=500_000)
     timeout_seconds: float = Field(600, gt=0, le=3600)
     # Enforced by the lookup service until it restarts, because each search can cost money.
-    search_ceiling: int = Field(1_000, ge=1)
+    search_ceiling: int | None = Field(1_000, ge=1)  # None: no ceiling.
 
 
 class Settings(Strict):
