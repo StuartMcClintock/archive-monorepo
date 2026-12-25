@@ -39,7 +39,7 @@ class HostCommandTests(unittest.TestCase):
             path.mkdir(parents=True)
         self.settings(CLI + LIVE)
         self.composed = []
-        services = {name: {"image": "x"} for name in ("browser", "gateway", "collector", "processor", "test", "clamd")}
+        services = self.services = {name: {"image": "x"} for name in ("browser", "gateway", "collector", "processor", "test", "clamd")}
         services["llm-openai-cli"] = {"build": {"args": {"CLI_NAME": "codex"}}}
         for name, value in {
             "need_volume": lambda: None, "enough_space": lambda: None, "fetch_images": lambda images: None, "containers": lambda *a, **k: [],
@@ -111,6 +111,23 @@ class HostCommandTests(unittest.TestCase):
                 self.up()
             self.build()
             self.assertEqual(self.up(), ["--profile=openai-cli"])
+
+    def test_every_cli_that_is_set_up_is_built(self):
+        """So that changing from one to the other needs no build."""
+        self.install(FIRST)
+        vendor = self.host.CURRENT / "police/police-archival/vendor"
+        vendor.mkdir()
+        for name in ("codex", "claude"):
+            (vendor / name).write_text("program")
+        claude = self.services["llm-anthropic-cli"] = {"build": {"args": {"CLI_NAME": "claude", "CLI_SHA256": ""}}}
+        self.assertNotIn("llm-anthropic-cli", self.build())   # no checksum, so it is not set up
+        claude["build"]["args"]["CLI_SHA256"] = "a" * 64
+        self.assertIn("llm-openai-cli, llm-anthropic-cli", self.build())
+        self.assertEqual(self.up(), ["--profile=openai-cli"])
+        self.settings(CLI.replace("openai", "anthropic") + LIVE)
+        self.assertEqual(self.up(), ["--profile=anthropic-cli"])
+        (vendor / "claude").unlink()
+        self.assertIn("vendor/claude is missing", self.build())
 
     def job(self, function, project="police", running=()):
         """The services count as running, and `running` are the jobs beside them."""

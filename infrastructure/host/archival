@@ -212,13 +212,17 @@ def build(args):
     log.write_text(f"{now()} {release.name}\n")
     print(f"building {project} {release.name[:12]}. Details: {log}", flush=True)
     services = PROJECTS[project]["build"] + (args.service or [])
-    broker = _broker(project)
-    if broker and broker not in services:
-        program = (config["services"][broker]["build"].get("args") or {}).get("CLI_NAME")
-        if program and not (release / PROJECTS[project]["folder"] / "vendor" / program).is_file():
-            print(f"NOT built: {broker}, because vendor/{program} is missing. See police-archival/docs/llm-backends.md, then: sudo archival build {project}")
+    configured = _broker(project)
+    for name, service in config["services"].items():
+        options = (service.get("build") or {}).get("args") or {}
+        program = options.get("CLI_NAME")
+        present = program and (release / PROJECTS[project]["folder"] / "vendor" / program).is_file()
+        if name in services or not (name == configured or (present and options.get("CLI_SHA256"))):
+            continue
+        if program and not present:
+            print(f"NOT built: {name}, because vendor/{program} is missing. See police-archival/docs/llm-backends.md, then: sudo archival build {project}")
         else:
-            services.append(broker)
+            services.append(name)   # also a CLI that is set up but not selected, so that switching needs no build
     unknown = sorted(set(services) - set(config["services"]))
     if unknown:
         raise Refused(f"{project} has no service named {', '.join(unknown)}")

@@ -227,7 +227,15 @@ sudo archival up curriculum --profile cli-anthropic
 sudo archival compose curriculum -- exec inference-anthropic claude auth login
 ```
 
-For police, first copy the CLI's Linux binary to `/opt/archival/current/police/police-archival/vendor/` and set its checksum. A deployment of another commit needs it again.
+For police, first copy the CLI's Linux binary to `/opt/archival/current/police/police-archival/vendor/` and set its checksum. Later deployments keep
+it, and build every CLI that has both. To change from Codex to Claude Code or back, edit the `ARCHIVE_LLM_` lines, then:
+
+```sh
+# EC2
+sudo archival edit police env
+sudo archival down police
+sudo archival up police
+```
 
 ## Collect
 

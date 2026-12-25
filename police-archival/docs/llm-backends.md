@@ -3,8 +3,10 @@
 The model decides which links to open and download. You choose how that model is reached. The shared
 option definitions are in [llm-contract.md](llm-contract.md); this page covers this repository.
 
-**Nothing here has run against a real provider or CLI yet.** Tests use scripted responses. The first
-authorized pilot is also the first real test of authentication, billing and output formats.
+**Only Codex with a ChatGPT login has run for real.** Claude Code 2.1.358 was run on a Mac with these
+options against a fake local model: it offered no tools and answered all three agents correctly. Its login,
+billing and Linux binary are unproven until your first run. The API backends have only been tested with
+scripted responses.
 
 | Provider | Backend | Compose profile | Authentication | Paid by |
 | --- | --- | --- | --- | --- |
@@ -24,7 +26,9 @@ authorized pilot is also the first real test of authentication, billing and outp
   says plan logins are for ordinary use of Claude Code, and does not allow a product to route other
   people's requests through them. Neither explicitly addresses a personal tool like this one. Use only
   your own login, for your own runs, and read the current terms first.
-- **Limits are shared** with your other use of the same plan.
+- **Limits are shared** with your other use of the same plan. That includes `claude -p` with a plan login,
+  [according to Anthropic](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+  in December 2026.
 
 ## Set up an API backend
 
@@ -40,7 +44,9 @@ It refuses to start if the other provider's key is present, or if both the varia
 1. Download the official **Linux** binary for your CPU architecture, and its published checksum:
    [Codex releases](https://github.com/openai/codex/releases) or
    [Claude Code setup](https://code.claude.com/docs/en/setup). Verify it, then save it as `vendor/codex`
-   or `vendor/claude`.
+   or `vendor/claude`. Claude Code is at
+   `https://downloads.claude.ai/claude-code-releases/<version>/linux-x64/claude`, and its checksum is in
+   `manifest.json` in the folder of that version.
 2. Put the binary's SHA-256 in `.env` as `CODEX_CLI_SHA256` or `CLAUDE_CLI_SHA256`. The image build
    fails if it does not match.
 3. Build: `docker compose --profile openai-cli build` (or `anthropic-cli`).
@@ -59,7 +65,7 @@ It refuses to start if the other provider's key is present, or if both the varia
 
 To log out, use the same command with `logout`, or `auth logout` for Claude, or delete the volume.
 
-The code was written against Codex 0.169.0 and Claude Code 2.1.357. Repeat the checks whenever you
+The code was written against Codex 0.169.0 and Claude Code 2.1.358. Repeat the checks whenever you
 change a binary.
 
 ## Commands
