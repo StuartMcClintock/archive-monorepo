@@ -103,6 +103,8 @@ systemctl enable docker.service
 if [[ ${docker_changed:-no} == yes ]]; then
     systemctl restart docker.service
 fi
+# Docker needs the firewall, so restarting that above restarts Docker too, in the background. This waits until it is ready.
+systemctl start docker.service || fail "Docker does not start: journalctl -u docker.service"
 systemctl is-active --quiet docker.service || fail "Docker is not running"
 # Before version 26, containers on internal networks could still send name lookups to the internet.
 engine=$(docker version --format '{{.Server.Version}}')
