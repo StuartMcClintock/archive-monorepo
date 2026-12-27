@@ -1,6 +1,6 @@
 # Troubleshooting
 
-`./infra` ends with 1 for errors, 2 for wrong usage, 10 for an expired sign-in, 11 for a missing permission, 12 for other AWS errors, and 20 if a command failed on the
+`./infra` ends with 1 for errors, 2 for wrong usage, 10 for a sign-in that has expired or is too old, 11 for a missing permission, 12 for other AWS errors, and 20 if a command failed on the
 instance. **M** = on your Mac. **E** = on the EC2 instance.
 
 ## Before and during provisioning
@@ -8,6 +8,7 @@ instance. **M** = on your Mac. **E** = on the EC2 instance.
 | Problem | What to do |
 | --- | --- |
 | The sign-in has expired | `aws login --profile archival`, then repeat. Work on the instance and in CloudFormation goes on without you |
+| "AWS refused to deliver" a command, `AccessDenied` | The command did not run. Usually the sign-in is more than 12 hours old. `./infra start` and `connect` can still work then. Sign out of the AWS console in the browser, then `aws logout --profile archival` and `aws login --profile archival`. To see since when you are signed in, look at `creationDate` of a recent event in CloudTrail |
 | Signed in to another account | Nothing was done. Check the profile, and `ACCOUNT_ID` in `local.env` |
 | `iam:CreateRole` or `iam:PassRole` is refused | See [Permissions](deployment.md#permissions). There is no workaround |
 | The instance type or quota is refused | The free plan may exclude it. Choose another x86_64 type with at least 8 GiB that `./infra preflight` lists as Free Tier eligible. Do not upgrade the plan without deciding to |

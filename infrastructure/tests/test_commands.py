@@ -36,8 +36,11 @@ def online(status="Online"):
     return {"InstanceInformationList": [{"InstanceId": INSTANCE, "PingStatus": status}]}
 
 
-def invocation(status="Success", out="", err=""):
-    return {"Status": status, "StandardOutputContent": out, "StandardErrorContent": err}
+def invocation(status="Success", out="", err="", details=None):
+    return {"Status": status, "StatusDetails": details or status, "StandardOutputContent": out, "StandardErrorContent": err}
+
+
+REFUSED = invocation("Failed", details="AccessDenied")   # as AWS answered on 2026-12-27, 12 hours after a sign-in
 
 
 def ready(**changes):
@@ -116,6 +119,15 @@ class IdentityTests(Commands):
     def test_sign_in_that_expires_later(self):
         text = self.infra("runtime", code=10, answers=ready(ssm__get_command_invocation=[EXPIRED]))
         self.assertIn("may still be running", text)
+
+    def test_commands_refused_after_12_hours(self):
+        for arguments in (("runtime",), ("update", "police"), ("deploy", "police"), ("dashboard",)):
+            with self.subTest(arguments):
+                text = self.infra(*arguments, code=10, answers=ready(ssm__get_command_invocation=[REFUSED]))
+                for part in ("AccessDenied", "did not run", "aws logout --profile archival", "aws login --profile archival"):
+                    self.assertIn(part, text)
+                self.assertNotIn("bootstrap", text)
+                self.assertEqual(self.sandbox.names().count("ssm send-command"), 1)
 
     def test_wrong_account(self):
         text = self.infra("provision", code=1, answers=new(), local="ACCOUNT_ID=999988887777\n", typed=CONFIRMED)
@@ -244,6 +256,13 @@ class LifecycleTests(Commands):
         self.assertIn("still stopping", self.infra("start", code=1, answers=ready(ec2__describe_instances=[instance("stopping")])))
         self.assertIn("cannot be started", self.infra("start", code=1, answers=ready(ec2__describe_instances=[instance("terminated")])))
 
+    def test_start_says_that_it_runs_if_the_check_fails(self):
+        for answer, code in ((REFUSED, 10), (invocation("Failed"), 20)):
+            text = self.infra("start", code=code, answers=ready(ec2__describe_instances=[instance("stopped")], ec2__start_instances=[{}],
+                                                                ssm__get_command_invocation=[answer]))
+            self.assertIn("is being charged", text)
+            self.assertIn("./infra stop", text)
+
     def test_stop_ends_jobs_first(self):
         self.infra("stop", answers=ready(ec2__stop_instances=[{}]))
         names = self.sandbox.names()
@@ -305,6 +324,8 @@ class RemoteTests(Commands):
 
     def test_failure_on_the_instance_is_passed_on(self):
         self.assertIn("ended with Failed", self.infra("test", "police", code=20, answers=ready(ssm__get_command_invocation=[invocation("Failed", err="archival: x")])))
+        text = self.infra("test", "police", code=20, answers=ready(ssm__get_command_invocation=[invocation("TimedOut", details="Execution Timed Out")]))
+        self.assertIn("ended with TimedOut (Execution Timed Out)", text)
 
 
 class DeployTests(Commands):

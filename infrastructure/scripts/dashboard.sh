@@ -6,7 +6,10 @@ command -v session-manager-plugin >/dev/null || die "the Session Manager plugin 
 load_settings
 check_account read
 need_online
-run_on_instance "look for the dashboard" 60 >/dev/null 2>&1 <<<"systemctl is-active archival-dashboard.socket" || die "the dashboard is not installed on the instance yet. Run ./infra bootstrap"
+code=0
+run_on_instance "look for the dashboard" 60 >/dev/null 2>"$WORK/dashboard.error" <<<"systemctl is-active archival-dashboard.socket" || code=$?
+[[ $code != 20 ]] || die "the dashboard is not installed on the instance yet. Run ./infra bootstrap"
+[[ $code == 0 ]] || { cat "$WORK/dashboard.error" >&2; exit "$code"; }   # AWS failed, which says nothing about the dashboard
 say "Open this in your browser:  http://localhost:$port"
 say "Keep this window open. Ctrl+C ends the connection, but nothing on the instance. After 20 quiet minutes AWS ends it too"
 trap - EXIT

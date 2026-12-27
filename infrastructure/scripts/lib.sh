@@ -1,5 +1,5 @@
 # Shared by the scripts in this folder, which are run through ./infra. Works with the Bash 3.2 that comes with macOS.
-# Exit codes: 1 error, 2 usage, 10 sign-in expired, 11 permission missing, 12 other AWS error, 20 command failed on the instance.
+# Exit codes: 1 error, 2 usage, 10 sign-in expired or too old, 11 permission missing, 12 other AWS error, 20 command failed on the instance.
 set -euo pipefail
 umask 077
 
@@ -155,7 +155,7 @@ run_on_instance() {   # <description> <time limit in seconds>, with the script o
 }
 
 wait_for_command() {   # <command id> <description> <time limit>
-    local deadline=$((SECONDS + $3 + 180)) errors=$WORK/invocation.error status code
+    local deadline=$((SECONDS + $3 + 180)) errors=$WORK/invocation.error status details code
     while :; do
         if aws_raw ssm get-command-invocation --command-id "$1" --instance-id "$InstanceId" >"$WORK/invocation.json" 2>"$errors"; then
             status=$(core get Status <"$WORK/invocation.json") || return
@@ -176,10 +176,21 @@ wait_for_command() {   # <command id> <description> <time limit>
     done
     core get StandardOutputContent <"$WORK/invocation.json" | clean
     core get StandardErrorContent <"$WORK/invocation.json" | clean >&2
-    if [[ $status != Success ]]; then
-        note "error: \"$2\" ended with $status on the instance"
-        return 20
+    [[ $status != Success ]] || return 0
+    details=$(core get StatusDetails --default "$status" <"$WORK/invocation.json" | clean) || return
+    if [[ ${details// /} == AccessDenied ]]; then
+        # AWS accepts the request and refuses it afterwards. Seen exactly 12 hours after a sign-in, while all other requests still worked.
+        note "error: AWS refused to deliver \"$2\" to the instance (AccessDenied). This command did not run"
+        note "The usual cause is a sign-in that is more than 12 hours old, even if other commands still work. Sign out of the AWS console in your"
+        note "browser, so that the old session is not used again. Then sign in and repeat the command:"
+        note "    aws logout --profile $PROFILE"
+        note "    aws login --profile $PROFILE"
+        note "If a new sign-in does not help, see \"Permissions\" in infrastructure/docs/deployment.md"
+        return 10
     fi
+    [[ $details == "$status" ]] || status="$status ($details)"
+    note "error: \"$2\" ended with $status on the instance"
+    return 20
 }
 
 archival() {   # <time limit> <command> [arguments]: run /usr/local/sbin/archival on the instance
