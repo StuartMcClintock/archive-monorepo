@@ -304,30 +304,71 @@ def summarize(found, kind=None):
     for item in found["documents"]:
         if kind in (None, item["kind"]):
             lines.append(f"{_describe(item)}\n      {item['page_url']}")
-            for word, field in (("what", "description"), ("interest", "historical_interest")):
+            for word, field in (("what", "description"), ("interest", "historical_interest"),
+                                ("notes", "notes")):
                 if item.get(field):
-                    lines[-1] += f"\n      {word}: {clean(item[field], 600)}"
+                    lines[-1] += f"\n      {word}: {clean(item[field], 1500)}"
+            if item.get("described_from"):
+                lines[-1] += f"\n      described from: {BASES.get(item['described_from'])}"
+            for example in item.get("examples") or []:
+                roles = "/".join(example.get("roles") or []) or "example"
+                lines[-1] += f"\n      {roles}: {clean(example['url'], 2000)}"
             if item.get("archive_gap"):
                 lines[-1] += (f"\n      missing from web archives: {item['archive_gap']}. "
                               f"{clean(item.get('archive_gap_reason'), 600)}")
     return lines
 
 
+# What the scout's description of a series rests on.
+BASES = {"file": "a file it read", "scanned_file": "a scan it read, so expect misread words",
+         "page": "records on the page", "link": "the link and the page only"}
 SERIES = ["ori", "state", "agency", "kind", "name", "description", "historical_interest",
-          "archive_gap", "archive_gap_reason", "access", "updates", "keeps_only_recent", "oldest",
-          "newest", "page_title", "page_url", "example_url", "example_label"]
+          "described_from", "archive_gap", "archive_gap_reason", "access", "updates",
+          "keeps_only_recent", "oldest", "newest", "page_title", "page_url", "example_url",
+          "example_label", "example_file", "oldest_url", "newest_url", "other_urls", "notes",
+          "other_descriptions"]
+
+
+def _examples(item):
+    """The example links by role. Whatever has no role, or a second one, is under other_urls."""
+    row, left = {}, []
+    for example in item.get("examples") or []:
+        used = False
+        # Older maps have no roles, and only typical links.
+        for role in example.get("roles") or (["typical"] if not row else []):
+            field = "example_url" if role == "typical" else f"{role}_url"
+            if field not in row:
+                row[field], used = example["url"], True
+                if role == "typical":
+                    row["example_label"] = example.get("label")
+                    row["example_file"] = _file(example.get("file"))
+        if not used:
+            left.append(example["url"])
+    if "example_url" not in row and item.get("examples"):  # Always something to click on.
+        first = item["examples"][0]
+        row.update(example_url=first["url"], example_label=first.get("label"),
+                   example_file=_file(first.get("file")))
+    return {**row, "other_urls": " ".join(left)}
+
+
+def _file(file):
+    if not file:
+        return "not opened"
+    if not file.get("read"):
+        return f"not readable: {file.get('problem')}"
+    return f"read, {file.get('format')}, {file.get('detail') or 'no details'}"
 
 
 def series(ori, agency, found):
     """A row for each series of records in a map, also on outside hosts, to classify them."""
     for item in found["documents"] + [host for host in found["outside_hosts"] if host.get("kind")]:
-        example = (item.get("examples") or [{}])[0]
-        row = {"example_url": example.get("url"), "example_label": example.get("label")}
+        row = _examples(item)
+        row["other_descriptions"] = " | ".join(item.get("other_descriptions") or [])
         if "example_url" in item:  # On an outside host, which the scout did not open.
             row = {"page_url": item["linked_from"], "example_url": item["example_url"],
                    "example_label": item["label"], "access": "outside host, not opened"}
         row = {**item, **row, "ori": ori, "state": agency["state"], "agency": agency["name"]}
-        yield {field: clean(row.get(field), 600) for field in SERIES}
+        yield {field: clean(row.get(field), 8000) for field in SERIES}
 
 
 # ---- decisions

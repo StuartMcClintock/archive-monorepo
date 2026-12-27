@@ -33,6 +33,7 @@ class ProcessorJob(Strict):
     sha256: Sha256
     size: int = Field(ge=1)
     input_path: str = Field(max_length=400)  # Relative to the quarantine root.
+    preview: bool = False  # Only the start of the document, with text recognition if needed.
 
 
 class ProcessorOutput(Strict):

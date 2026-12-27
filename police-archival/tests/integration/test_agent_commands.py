@@ -55,6 +55,7 @@ class Lookup:
 class CommandTests(OfflineCase):
     def setUp(self) -> None:
         super().setUp()
+        self.extractor.service.heartbeat()
         live = {preflight.LIVE_VARIABLE: preflight.LIVE_VALUE}
         for patch in (
             mock.patch.dict("os.environ", live),
@@ -62,6 +63,8 @@ class CommandTests(OfflineCase):
             mock.patch.object(cli, "load_settings", return_value=self.configuration.settings),
             mock.patch.object(cli, "collector_problems", return_value=[]),
             mock.patch.object(cli.GatewayClient, "connect", lambda url: self.gateway_client()),
+            mock.patch.object(cli, "ClamdScanner", return_value=self.scanner),
+            mock.patch.object(cli, "SpoolExtractor", return_value=self.extractor),
         ):
             self.enterContext(patch)
 

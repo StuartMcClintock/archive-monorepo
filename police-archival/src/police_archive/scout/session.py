@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable
 from datetime import date
-from typing import Any
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel
 
@@ -24,11 +24,24 @@ from police_archive.fetch.retry import Sleep
 from police_archive.llm.base import MAX_OBSERVATION_CHARS
 from police_archive.network.url_policy import host_of
 from police_archive.scout import tools
-from police_archive.scout.models import Example, FoundDocuments, OutsideHost, PageProblem
+from police_archive.scout.models import (
+    Basis,
+    Example,
+    FileReading,
+    FoundDocuments,
+    OutsideHost,
+    PageProblem,
+)
+from police_archive.scout.reader import WEBPAGE, FileReader
 from police_archive.util import clean_metadata
 
 LINK_WINDOW, OUTSIDE_WINDOW, ELSEWHERE_WINDOW = 60, 15, 20
-MAX_SEEDS, MAX_EXAMPLES, MAX_FINDINGS, MAX_OUTSIDE = 4, 5, 60, 20
+MAX_SEEDS, MAX_EXAMPLES, MAX_FINDINGS, MAX_OUTSIDE, MAX_OTHER = 4, 8, 60, 20, 5
+TEXT_CHARS = 1_500
+SHOWN_EXCERPTS = 3
+ROLES = ("typical", "oldest", "newest")
+BASES: tuple[str, ...] = get_args(Basis)
+OUT_OF_SCOPE = "records_about_named_people_are_out_of_scope"
 
 _POLICE = re.compile(r"\b(police|sheriff\w*|public safety|law enforcement|\w*pd)\b", re.I)
 _RECORDS = re.compile(
@@ -64,6 +77,10 @@ def about_people(*texts: str | None) -> bool:
     return bool(_PEOPLE.search(words)) and not _NOT_PEOPLE.search(words)
 
 
+def _labels(record: LinkRecord) -> tuple[str | None, ...]:
+    return record.link.text, record.link.heading, record.filename
+
+
 def _score(record: LinkRecord) -> int:
     words = re.sub(r"[_%+./-]+", " ", f"{record.link.text} {record.filename}")
     return 2 * bool(_POLICE.search(words)) + bool(_RECORDS.search(words))
@@ -75,7 +92,9 @@ class ScoutSession:
         department: Department,
         limits: Limits,
         max_pages: int,
+        max_files: int,
         fetcher: Fetcher,
+        reader: FileReader,
         sleep: Sleep,
     ) -> None:
         self.finished = False
@@ -86,6 +105,12 @@ class ScoutSession:
         self.problems: list[PageProblem] = []
         self.summary: str | None = None
         self.pages_used = 0
+        self.files_used = 0
+        self.files: dict[str, FileReading] = {}  # By link id.
+        self._excerpts: dict[str, str] = {}  # Read, but not recorded yet.
+        self._dated: dict[tuple[str, str], dict[str, LinkRecord]] = {}
+        self._max_files = max_files
+        self._reader = reader
         self._max_pages = max_pages
         self._fetcher = fetcher
         self._sleep = sleep
@@ -103,8 +128,9 @@ class ScoutSession:
     def progress(self) -> Hashable:
         return (
             len(self.state.pages), len(self.state.viewed), len(self.findings), len(self.outside),
-            len(self.problems), self.police_page and self.police_page.id,
-            sum(len(found.examples) for found in self.findings.values()),
+            len(self.problems), len(self.files), self.police_page and self.police_page.id,
+            sum(len(found.examples) + len(found.other_descriptions) + len(found.notes or "")
+                + bool(found.description) for found in self.findings.values()),
         )
 
     # ---- what the model may do
@@ -123,12 +149,14 @@ class ScoutSession:
         if isinstance(call, tools.Finish):
             self.finished, self.summary = True, clean_metadata(call.summary, 500)
             return True, "finished"
-        if isinstance(call, tools.OpenPage | tools.NoteOutsideHost):
+        if isinstance(call, tools.OpenPage | tools.ReadFile | tools.NoteOutsideHost):
             link = state.links.get(call.link_id)
             if link is None:
                 return False, "unknown_link_id"
             if isinstance(call, tools.NoteOutsideHost):
                 return self._note_outside(link, call.kind, call.series_name)
+            if isinstance(call, tools.ReadFile):
+                return await self._read_file(link)
             return await self._open(link)
         page = state.pages.get(getattr(call, "page_id", ""))
         if page is None:
@@ -152,7 +180,7 @@ class ScoutSession:
         if link.status != NEW:
             return False, "already_opened"
         if link.link.kind != "page_or_unknown":
-            return False, "not_a_page"  # The scout only maps files. It never requests them.
+            return False, "not_a_page_use_read_file"
         if self.pages_used >= self._max_pages:
             return False, "page_budget_exhausted"
         self.pages_used += 1
@@ -161,6 +189,9 @@ class ScoutSession:
                 self._fetcher, state.department.id, link.url, state.limits, self._sleep
             )
         except FetchError as exc:
+            if exc.code == "not_a_page":  # Many websites link to files without an extension.
+                link.status = "is_a_file"
+                return False, "not_a_page_use_read_file"
             link.status = "failed"
             self.problems.append(PageProblem(url=link.url, code=exc.code))
             if exc.code == "redirect_not_approved" and exc.url:
@@ -173,16 +204,60 @@ class ScoutSession:
             self.problems.append(PageProblem(url=page.url, code="seems_empty_without_scripts"))
         return True, f"page:{page.id}"
 
+    async def _read_file(self, link: LinkRecord) -> tuple[bool, str]:
+        if link.status == UNAPPROVED:
+            return False, "host_not_approved"
+        if link.id in self.files:
+            return False, "already_read"
+        page = self.state.pages.get(link.page_id or "")
+        # Separately, so that a harmless title cannot excuse the link, or the other way around.
+        if about_people(*_labels(link)) or about_people(page.page.title if page else None):
+            return False, OUT_OF_SCOPE
+        if link.link.kind == "unsupported_file":
+            self.files[link.id] = FileReading(
+                read=False, problem="unsupported_type", format=link.link.extension)
+            return False, "not_readable:unsupported_type"
+        if self.files_used >= self._max_files:
+            return False, "file_budget_exhausted"
+        self.files_used += 1
+        try:
+            reading, text = await self._reader.read(link.url)
+        except FetchError as exc:
+            self.files[link.id], link.status = FileReading(read=False, problem=exc.code), "failed"
+            if exc.code == "redirect_not_approved" and exc.url:
+                self._add_outside(exc.url, link.url, link.link.text, None, None)
+            return False, f"not_readable:{exc.code}"
+        # Only where open_page would accept the link. A dead link to a file often shows a webpage.
+        if reading.problem == WEBPAGE and link.status == NEW and (
+            link.link.kind == "page_or_unknown"
+        ):
+            return False, "is_a_webpage_use_open_page"
+        self.files[link.id], link.status = reading, "read" if reading.read else "not_readable"
+        if not reading.read:
+            return False, f"not_readable:{reading.problem}"
+        # Some logs only say inside what they are.
+        if about_people(text[:200]):
+            reading.read, reading.problem = False, OUT_OF_SCOPE
+            return False, OUT_OF_SCOPE
+        self._excerpts[link.id] = text
+        return True, "read_by_text_recognition" if reading.by_ocr else "read"
+
     def _record(self, page: PageRecord, call: tools.RecordDocuments) -> tuple[bool, str]:
-        example = self.state.links.get(call.example_link) if call.example_link else None
-        if call.example_link and (example is None or example.id not in page.link_ids):
-            return False, "example_link_is_not_on_that_page"
-        label = (example.link.text, example.link.heading, example.filename) if example else (
-            page.page.title,
-        )
-        # Separately, so that a harmless name cannot excuse the label, or the other way around.
-        if about_people(*label) or about_people(call.series_name):
-            return False, "records_about_named_people_are_out_of_scope"
+        chosen: dict[str, LinkRecord] = {}
+        remarks = []
+        for role in ROLES:
+            link_id = getattr(call, f"{role}_link" if role != "typical" else "example_link")
+            if link := self.state.links.get(link_id or ""):
+                chosen[role] = link
+            elif link_id:
+                remarks.append(f"{role} link ignored, unknown id")
+        # Separately, so that a harmless name cannot excuse a label, or the other way around.
+        if (
+            about_people(call.series_name)
+            or any(about_people(*_labels(link)) for link in chosen.values())
+            or (not chosen and about_people(page.page.title))
+        ):
+            return False, OUT_OF_SCOPE
         name = clean_metadata(call.series_name, 200)
         if name is None:
             return False, "name_is_empty"
@@ -192,14 +267,9 @@ class ScoutSession:
         if found is None:
             if len(self.findings) >= MAX_FINDINGS:
                 return False, "too_many_findings"
-            found = FoundDocuments(
-                kind=call.kind, name=name, page_url=page.url, page_title=page.page.title,
-                description=clean_metadata(call.description, 600),
-                historical_interest=clean_metadata(call.historical_interest, 600),
-                archive_gap=call.archive_gap,
-                archive_gap_reason=clean_metadata(call.archive_gap_reason, 600),
-            )
-            self.findings[key] = found
+            found = self.findings[key] = FoundDocuments(
+                kind=call.kind, name=name, page_url=page.url, page_title=page.page.title)
+        self._describe_finding(found, name, call, self._basis(call, chosen.values()))
         if call.access != "unknown":
             found.access = call.access
         if call.updates != "unknown":
@@ -208,15 +278,88 @@ class ScoutSession:
             call.kind == "calls_for_service" and _RETENTION.search(page.page.excerpt)
         ):
             found.keeps_only_recent = True
-        if example and len(found.examples) < MAX_EXAMPLES:
-            entry = Example(url=example.url, label=example.link.text)
-            if entry not in found.examples:
-                found.examples.append(entry)
-        self._read_dates(found, page, example)
-        return True, "recorded"
+        for role, link in chosen.items():
+            self._add_example(found, link, role, "model")
+            self._excerpts.pop(link.id, None)
+        example = chosen.get("typical") or next(iter(chosen.values()), None)
+        self._read_dates(key, found, page, example)
+        missing = [field for field in ("description", "historical_interest")
+                   if not getattr(found, field)]
+        if missing:
+            remarks.append(f"call again to add {' and '.join(missing)}")
+        return True, "; ".join(["recorded", *remarks])
+
+    def _basis(self, call: tools.RecordDocuments, links: Iterable[LinkRecord]) -> Basis:
+        read = [file for link in links if (file := self.files.get(link.id)) and file.read]
+        if read:
+            return "scanned_file" if all(file.by_ocr for file in read) else "file"
+        return "page" if call.access == "table_on_page" else "link"
+
+    def _describe_finding(
+        self, found: FoundDocuments, name: str, call: tools.RecordDocuments, basis: Basis
+    ) -> None:
+        """The description with the best basis leads. What it replaces, or adds to, is kept."""
+        said = clean_metadata(call.description, TEXT_CHARS)
+        better = BASES.index(basis) > BASES.index(found.described_from)
+        if said and found.description and said != found.description:
+            other = f"{found.name}: {found.description}" if better else f"{name}: {said}"
+            if other not in found.other_descriptions and len(found.other_descriptions) < MAX_OTHER:
+                found.other_descriptions.append(other)
+        elif name != found.name and len(found.other_descriptions) < MAX_OTHER:
+            found.other_descriptions.append(f"also called: {name}")
+        if said and (better or not found.description):
+            found.name, found.description, found.described_from = name, said, basis
+        interest = clean_metadata(call.historical_interest, TEXT_CHARS)
+        if interest and (better or not found.historical_interest):
+            found.historical_interest = interest
+        reason = clean_metadata(call.archive_gap_reason, TEXT_CHARS)
+        if call.archive_gap != "unknown" and (better or found.archive_gap == "unknown"):
+            found.archive_gap, found.archive_gap_reason = call.archive_gap, reason
+        found.archive_gap_reason = found.archive_gap_reason or reason
+        notes = clean_metadata(call.notes, TEXT_CHARS)
+        if notes and notes not in (found.notes or ""):
+            found.notes = clean_metadata(f"{found.notes or ''} {notes}", 2 * TEXT_CHARS)
+
+    def _add_example(
+        self, found: FoundDocuments, link: LinkRecord, role: str,
+        chosen_by: Literal["model", "dates"],
+    ) -> None:
+        for example in found.examples:
+            if example.url == link.url:
+                if role not in example.roles:
+                    example.roles.append(role)
+                return
+        if len(found.examples) < MAX_EXAMPLES:
+            found.examples.append(self._example(link, [role], chosen_by))
+
+    def _example(
+        self, link: LinkRecord, roles: list[str], chosen_by: Literal["model", "dates"] = "model"
+    ) -> Example:
+        page = self.state.pages.get(link.page_id or "")
+        return Example(
+            url=link.url, label=link.link.text, roles=roles, chosen_by=chosen_by,
+            heading=link.link.heading, found_on=page.url if page else None,
+            file=self.files.get(link.id),
+        )
+
+    def documents(self) -> list[FoundDocuments]:
+        """The findings, completed with what ordinary code knows about the links."""
+        for key, found in self.findings.items():
+            named = {role for example in found.examples for role in example.roles}
+            for role, link in self._dated.get(key, {}).items():
+                if role not in named:
+                    self._add_example(found, link, role, "dates")
+            for example in found.examples:  # A file can be read after it was recorded.
+                link_id = self.state.link_id_of(example.url)
+                example.file = self.files.get(link_id or "")
+        return list(self.findings.values())
+
+    def files_opened(self) -> list[Example]:
+        return [self._example(self.state.links[link_id], []) for link_id in self.files]
 
     def _read_dates(
-        self, found: FoundDocuments, page: PageRecord, example: LinkRecord | None
+        self, key: tuple[str, str], found: FoundDocuments, page: PageRecord,
+        example: LinkRecord | None,
     ) -> None:
         """How far back the records go, from the labels of the links that belong together."""
         today = date.today()
@@ -231,8 +374,14 @@ class ScoutSession:
             for span in extract_spans(text) if alike else []:
                 if span.start > today:
                     continue
-                found.oldest = min(found.oldest or span.start, span.start)
-                found.newest = max(found.newest or span.start, min(span.end, today))
+                # Without an example, the page can mix several series, so no link is picked.
+                ends = self._dated.setdefault(key, {}) if (
+                    example and not about_people(*_labels(record))) else {}
+                if not found.oldest or span.start < found.oldest:
+                    found.oldest, ends["oldest"] = span.start, record
+                end = min(span.end, today)
+                if not found.newest or end > found.newest:
+                    found.newest, ends["newest"] = end, record
 
     def _note_outside(
         self, link: LinkRecord, kind: tools.DocumentKind, name: str
@@ -240,7 +389,7 @@ class ScoutSession:
         if link.status != UNAPPROVED:
             return False, "host_is_already_approved"
         if about_people(link.link.text, link.link.heading) or about_people(name):
-            return False, "records_about_named_people_are_out_of_scope"
+            return False, OUT_OF_SCOPE
         page = self.state.pages.get(link.page_id or "")
         if page is None or not self._add_outside(
             link.url, page.url, link.link.text, kind, clean_metadata(name, 200)
@@ -289,10 +438,14 @@ class ScoutSession:
             "department": {
                 "name": department.name, "city": department.city, "state": department.state,
             },
-            "remaining": {"turns": turns_left, "pages": self._max_pages - self.pages_used},
+            "remaining": {
+                "turns": turns_left, "pages": self._max_pages - self.pages_used,
+                "files": self._max_files - self.files_used,
+            },
             "police_page": self.police_page.id if self.police_page else None,
             "recorded_so_far": [
-                {"kind": found.kind, "name": found.name[:80], "page_title": found.page_title[:80]}
+                {"kind": found.kind, "name": found.name[:80], "page_title": found.page_title[:80],
+                 "described_from": found.described_from}
                 for found in self.findings.values()
             ],
             "outside_hosts_noted": [
@@ -301,6 +454,10 @@ class ScoutSession:
             ],
             "opened_pages": [
                 {"id": page.id, "title": page.page.title[:80]} for page in state.pages.values()
+            ],
+            "files_read_but_not_recorded": [
+                _describe(state.links[link_id]) | {"start_of_text": text}
+                for link_id, text in list(self._excerpts.items())[-SHOWN_EXCERPTS:]
             ],
             "current_page": self._page_view(focus, window) if focus else None,
             "promising_links_on_other_pages": [

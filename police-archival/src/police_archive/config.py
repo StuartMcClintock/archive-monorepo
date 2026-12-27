@@ -222,8 +222,10 @@ class ScoutSettings(Strict):
     """Budgets for looking at one department. run.no_limits does not lift them."""
 
     max_pages: int = Field(20, ge=1, le=60)
-    max_turns: int = Field(25, ge=1, le=100)
-    token_budget: int = Field(150_000, ge=1_000, le=1_000_000)
+    max_files: int = Field(10, ge=0, le=50)  # Only the start is read, and nothing is kept.
+    max_file_bytes: int = Field(20_000_000, ge=1_000)
+    max_turns: int = Field(30, ge=1, le=100)
+    token_budget: int = Field(250_000, ge=1_000, le=1_000_000)
     timeout_seconds: float = Field(900, gt=0, le=7200)
 
 

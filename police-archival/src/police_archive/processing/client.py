@@ -51,7 +51,9 @@ class ExtractionResult:
 
 
 class Extractor(Protocol):
-    def process(self, source: Path, file_format: FileFormat, sha256: str, size: int) -> Any:
+    def process(
+        self, source: Path, file_format: FileFormat, sha256: str, size: int, preview: bool = False
+    ) -> Any:
         """Async context manager yielding an ExtractionResult; its files expire on exit."""
 
 
@@ -88,7 +90,7 @@ class SpoolExtractor:
 
     @asynccontextmanager
     async def process(
-        self, source: Path, file_format: FileFormat, sha256: str, size: int
+        self, source: Path, file_format: FileFormat, sha256: str, size: int, preview: bool = False
     ) -> AsyncIterator[ExtractionResult]:
         job = ProcessorJob(
             job_id=secrets.token_hex(16),
@@ -96,6 +98,7 @@ class SpoolExtractor:
             sha256=sha256,
             size=size,
             input_path=source.relative_to(self._quarantine).as_posix(),
+            preview=preview,
         )
         job_path = self._jobs / f"{job.job_id}.json"
         atomic_write_json(job_path, job.model_dump(mode="json"))

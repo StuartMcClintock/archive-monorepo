@@ -19,7 +19,13 @@ import yaml
 
 from police_archive.config import DepartmentsFile
 from police_archive.finder.models import AgencyList
-from police_archive.scout.models import DepartmentMap, FoundDocuments, OutsideHost
+from police_archive.scout.models import (
+    DepartmentMap,
+    Example,
+    FileReading,
+    FoundDocuments,
+    OutsideHost,
+)
 from registry import build, check, findings, match, sources
 from registry import __main__ as cli
 from police_archive.finder.places import names_state
@@ -380,7 +386,13 @@ class BuildTests(unittest.TestCase):
                 FoundDocuments(kind="calls_for_service", name="Call log", page_url=f"{site}/logs",
                                page_title="L", keeps_only_recent=True),
                 FoundDocuments(kind="other", name="=Force reports", page_url=f"{site}/force",
-                               page_title="F", archive_gap="likely", archive_gap_reason="Form."),
+                               page_title="F", archive_gap="likely", archive_gap_reason="Form.",
+                               described_from="file", examples=[
+                                   Example(url=f"{site}/1", label="1", roles=["oldest"]),
+                                   Example(url=f"{site}/2", label="2", roles=["typical", "newest"],
+                                           file=FileReading(read=True, format="pdf",
+                                                            detail="pages:3")),
+                                   Example(url=f"{site}/3", label="3", roles=["typical"])]),
             ],
             outside_hosts=[OutsideHost(host="files.vendor.example", example_url=vendor,
                                        linked_from=f"{site}/logs", label="=cmd()", kind=None)],
@@ -404,6 +416,15 @@ class BuildTests(unittest.TestCase):
                          [("Call log", f"{site}/logs"), ("Force reports", f"{site}/force"),
                           ("Stops", f"{site}/logs")])
         self.assertEqual(listed[2]["example_url"], vendor)
+        self.assertEqual([listed[1][name] for name in (
+            "example_url", "example_file", "oldest_url", "newest_url", "other_urls")],
+            [f"{site}/2", "read, pdf, pages:3", f"{site}/1", f"{site}/2", f"{site}/3"])
+        self.assertIn(f"typical/newest: {site}/2", findings.summarize(saved)[1])
+        older = saved | {"outside_hosts": [], "documents": [{
+            "kind": "other", "name": "Old", "page_url": site,
+            "examples": [{"url": f"{site}/{n}", "label": ""} for n in "12"]}]}
+        (row,) = findings.series("OH0220100", {"state": "OH", "name": "Huron"}, older)
+        self.assertEqual((row["example_url"], row["other_urls"]), (f"{site}/1", f"{site}/2"))
         old = {"kind": "use_of_force", "access": "files", "updates": "yearly", "page_url": site}
         self.assertTrue(findings.summarize({"documents": [old]})[0].startswith("use_of_force, "))
 

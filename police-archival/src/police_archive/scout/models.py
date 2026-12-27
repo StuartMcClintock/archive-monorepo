@@ -11,9 +11,30 @@ from police_archive.models import Strict
 from police_archive.scout.tools import Access, ArchiveGap, DocumentKind, Updates
 
 
+class FileReading(Strict):
+    """What reading the start of a file led to. The file and its text are not kept."""
+
+    read: bool
+    by_ocr: bool = False
+    problem: str | None = None  # Why it could not be read.
+    format: str | None = None
+    size: int | None = None
+    detail: str | None = None  # Such as "pages:12". From the processor.
+
+
 class Example(Strict):
     url: str
     label: str
+    # Any of typical, oldest and newest. Empty: an example of no particular kind.
+    roles: list[str] = Field(default_factory=list)
+    chosen_by: Literal["model", "dates"] = "model"  # "dates": code compared the link labels.
+    heading: str | None = None
+    found_on: str | None = None  # The page with the link, which can be another than page_url.
+    file: FileReading | None = None  # None: the scout did not try to open it.
+
+
+# What a description rests on, the weakest first.
+Basis = Literal["link", "page", "scanned_file", "file"]
 
 
 class FoundDocuments(Strict):
@@ -24,6 +45,10 @@ class FoundDocuments(Strict):
     historical_interest: str | None = None
     archive_gap: ArchiveGap = "unknown"  # An estimate. Nobody looked in an archive.
     archive_gap_reason: str | None = None
+    described_from: Basis = "link"
+    # Whatever did not fit elsewhere, and what other calls said about the same series.
+    notes: str | None = None
+    other_descriptions: list[str] = Field(default_factory=list)
     page_url: str
     page_title: str
     examples: list[Example] = Field(default_factory=list)
@@ -66,6 +91,7 @@ class DepartmentMap(Strict):
     documents: list[FoundDocuments] = Field(default_factory=list)
     outside_hosts: list[OutsideHost] = Field(default_factory=list)
     problems: list[PageProblem] = Field(default_factory=list)
+    files_opened: list[Example] = Field(default_factory=list)  # Also those of no finding.
     summary: str | None = None  # The model's words. Shown, never acted on.
     pages_opened: int = 0
     turns: int = 0

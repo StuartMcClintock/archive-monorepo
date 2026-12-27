@@ -1,7 +1,8 @@
 """Conversions run only inside the offline processor.
 
-No macros, no formula evaluation, no external references, no rendering, no archive extraction to
-disk. Outputs go to fixed names chosen here, never to names taken from the document.
+No macros, no formula evaluation, no external references, no archive extraction to disk. Only a
+preview draws pages, to recognize the text of a scan. Outputs go to fixed names chosen here, never
+to names taken from the document.
 """
 
 from __future__ import annotations
@@ -12,12 +13,15 @@ import json
 import re
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from police_archive.models import ExtractionStatus, FileFormat
+from police_archive.processing import ocr
 
 MAX_TEXT_CHARS = 50_000_000
 MAX_PDF_PAGES = 5_000
@@ -27,6 +31,9 @@ MAX_ZIP_RATIO = 200
 MAX_SHEETS = 50
 MAX_CELLS = 20_000_000
 SOFT_DEADLINE_SECONDS = 150
+PREVIEW_PAGES, PREVIEW_ROWS = 3, 200
+MIN_PAGE_CHARS = 40  # With less, a page is probably a scan with a stamp or a page number.
+MIN_CONFIDENCE = 50  # Below this, recognized text is mostly noise.
 _FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
@@ -54,17 +61,20 @@ def neutralize_cell(value: Any) -> Any:
     return value
 
 
-def extract(file_format: FileFormat, source: Path, output_dir: Path) -> Extraction:
-    handler = {
-        FileFormat.PDF: _pdf,
+def extract(
+    file_format: FileFormat, source: Path, output_dir: Path, preview: bool = False
+) -> Extraction:
+    """A preview reads only the start of a PDF or workbook, and recognizes scanned pages."""
+    handlers: dict[FileFormat, Callable[[Path, Path], Extraction]] = {
+        FileFormat.PDF: _pdf_preview if preview else _pdf,
         FileFormat.HTML: _html,
-        FileFormat.XLSX: _xlsx,
+        FileFormat.XLSX: partial(_xlsx, max_rows=PREVIEW_ROWS) if preview else _xlsx,
         FileFormat.CSV: _csv,
         FileFormat.JSON: _json,
         FileFormat.TEXT: _text,
-    }[file_format]
+    }
     try:
-        return handler(source, output_dir)
+        return handlers[file_format](source, output_dir)
     except Rejected as exc:
         return Extraction(ExtractionStatus.REJECTED, str(exc))
     except Unsupported as exc:
@@ -104,9 +114,35 @@ def _pdf(source: Path, output_dir: Path) -> Extraction:
                 raise Unsupported(f"time_limit_at_page:{number}")
             parts.append(f"--- page {number} of {page_count} ---\n{text}\n")
     if not has_text:
-        raise Unsupported("no_text_layer:ocr_not_implemented")
+        raise Unsupported("no_text_layer:ocr_only_in_previews")
     name = _write_text(output_dir, "text.txt", "".join(parts))
     return Extraction(ExtractionStatus.EXTRACTED, f"pages:{page_count}", [name])
+
+
+def _pdf_preview(source: Path, output_dir: Path) -> Extraction:
+    from pypdf import PdfReader
+
+    with source.open("rb") as handle:
+        reader = PdfReader(handle, strict=False)
+        if reader.is_encrypted:
+            raise Rejected("encrypted_pdf")
+        page_count = len(reader.pages)
+        first = range(min(page_count, PREVIEW_PAGES))
+        texts = [reader.pages[number].extract_text() or "" for number in first]
+    detail = f"pages:{page_count}"
+    scanned = [n for n, text in enumerate(texts) if len("".join(text.split())) < MIN_PAGE_CHARS]
+    if scanned:
+        seen = ocr.read_pages(source, scanned) if ocr.available() else {}
+        good = {n: found for n, found in seen.items() if found[1] >= MIN_CONFIDENCE}
+        for number, (text, _) in good.items():
+            if len(text.split()) > len(texts[number].split()):
+                texts[number] = text
+        if good:
+            detail += f";ocr_confidence:{min(confidence for _, confidence in good.values())}"
+    if not any(text.strip() for text in texts):
+        raise Unsupported(f"{detail};no_readable_text")
+    name = _write_text(output_dir, "text.txt", "\n".join(texts))
+    return Extraction(ExtractionStatus.EXTRACTED, detail, [name])
 
 
 def _html(source: Path, output_dir: Path) -> Extraction:
@@ -158,7 +194,7 @@ def inspect_xlsx_container(source: Path) -> list[str]:
     return ["external_links_ignored"] if any("/externallinks/" in name for name in names) else []
 
 
-def _xlsx(source: Path, output_dir: Path) -> Extraction:
+def _xlsx(source: Path, output_dir: Path, max_rows: int | None = None) -> Extraction:
     notes = inspect_xlsx_container(source)
     from openpyxl import load_workbook
 
@@ -177,7 +213,7 @@ def _xlsx(source: Path, output_dir: Path) -> Extraction:
             name = f"sheet-{index:02d}.csv"
             with (output_dir / name).open("w", encoding="utf-8", newline="") as output:
                 writer = csv.writer(output)
-                for row in sheet.iter_rows(values_only=True):
+                for row in sheet.iter_rows(values_only=True, max_row=max_rows):
                     cells += len(row)
                     if cells > MAX_CELLS:
                         raise Unsupported("too_many_cells")

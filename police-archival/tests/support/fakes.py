@@ -141,7 +141,7 @@ class FixtureScanner:
 
 
 def in_process_worker(job: ProcessorJob, source: Path, output_dir: Path) -> None:
-    result = extract(job.format, source, output_dir)
+    result = extract(job.format, source, output_dir, job.preview)
     (output_dir / STATUS_FILE).write_text(
         json.dumps({"status": result.status, "detail": result.detail, "outputs": result.outputs})
     )

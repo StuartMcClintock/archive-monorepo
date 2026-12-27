@@ -1,4 +1,4 @@
-"""The scout's complete tool surface. It has no way to download, to archive or to name a URL."""
+"""The scout's complete tool surface. It has no way to archive or to name a URL."""
 
 from __future__ import annotations
 
@@ -24,8 +24,19 @@ SeriesName = Annotated[str, Field(
 )]
 
 
+# Not a LinkId: a bad example is ignored, and must not cost the whole finding.
+ExampleLink = Annotated[str | None, Field(
+    max_length=2_000, description="A link id such as L12, or nothing if there is none.")]
+
+
 class OpenPage(Strict):
     """Open a link as a webpage. It becomes the current page."""
+
+    link_id: LinkId
+
+
+class ReadFile(Strict):
+    """Read the start of a linked file, also of a scan. Nothing is saved."""
 
     link_id: LinkId
 
@@ -37,23 +48,34 @@ class SetPolicePage(Strict):
 
 
 class RecordDocuments(Strict):
-    """Record that an opened page publishes one series of records, with a typical link from it."""
+    """Record that an opened page publishes one series of records, with up to three example links.
+
+    Calling it again for the same series adds to it.
+    """
 
     page_id: PageId
     kind: DocumentKind
     series_name: SeriesName
-    description: Annotated[str, Field(
+    # Expected, but a finding without them is worth more than none. The answer asks for them.
+    description: Annotated[str | None, Field(
         max_length=5_000,
-        description="What the records are and what they contain, as far as seen.")]
-    historical_interest: Annotated[str, Field(
+        description="Always give this: what the records are and contain, as far as seen.")] = None
+    historical_interest: Annotated[str | None, Field(
         max_length=5_000,
-        description="What a historian could learn about the community, and about the department.",
-    )]
+        description="Always give this: what a historian could learn about the community, and "
+                    "about the department.")] = None
     archive_gap: Annotated[ArchiveGap, Field(
-        description="How likely it is that general web archives do not have these records.")]
-    archive_gap_reason: Annotated[str, Field(
-        max_length=5_000, description="What about the website suggests that.")]
-    example_link: Annotated[LinkId | None, Field(description="A typical link on that page.")] = None
+        description="Always give this: how likely it is that general web archives do not have "
+                    "these records.")] = "unknown"
+    archive_gap_reason: Annotated[str | None, Field(
+        max_length=5_000, description="What about the website suggests that.")] = None
+    example_link: ExampleLink = None
+    oldest_link: ExampleLink = None
+    newest_link: ExampleLink = None
+    notes: Annotated[str | None, Field(
+        max_length=5_000,
+        description="Anything else worth keeping that fits nowhere else, such as gaps, changes "
+                    "of format, or why there is no example.")] = None
     access: Annotated[Access, Field(description="How the records are offered.")] = "unknown"
     updates: Annotated[Updates, Field(description="How often new ones appear.")] = "unknown"
     keeps_only_recent: Annotated[
@@ -77,6 +99,7 @@ class Finish(Strict):
 
 TOOLS: dict[str, type[BaseModel]] = {
     "open_page": OpenPage,
+    "read_file": ReadFile,
     "list_links": ListLinks,
     "set_police_page": SetPolicePage,
     "record_documents": RecordDocuments,

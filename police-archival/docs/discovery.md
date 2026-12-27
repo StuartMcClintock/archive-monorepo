@@ -16,7 +16,7 @@ registry: updated entry              --> collector
 | --- | --- | --- |
 | Question | What is this agency's official website? | Where does this department publish which records? |
 | May open | Results of its own web searches, without scripts | The department's approved hosts, through the gateway |
-| Never | Downloads files, names an address, sees the archive or the approved list | Downloads files, leaves the approved hosts |
+| Never | Downloads files, names an address, sees the archive or the approved list | Keeps files, leaves the approved hosts |
 | Leaves | `data/finder/results/<run>.json` | `maps/<department-id>.json` in the archive |
 | Budget | `finder` in `config/collection.yaml`, per agency | `scout` in `config/collection.yaml`, per department |
 
@@ -108,6 +108,23 @@ fixed kind. **There are no other categories, on purpose:** the scout names and d
 words, and you derive the types from the results of many departments. `maps --csv` lists them all for that. **The
 collector still collects only call records.** Records about named people, such as arrest logs and jail rosters, are
 refused by the code.
+
+To describe a series, the scout reads the start of one typical file: the first 3 pages of a PDF, or 200 rows of each sheet. The
+file takes the same way as in a collection, through the gateway, the malware scan and the offline processor, and is
+then deleted. Scanned PDFs go through text recognition (OCR), in English. `scout.max_files` sets how many files per
+department, and `0` turns this off.
+
+What to look at in `maps --csv`, and in the JSON files, which hold more:
+
+| Column | Meaning |
+| --- | --- |
+| `described_from` | What the description rests on: `file`, `scanned_file` (expect misread words), `page`, or only the `link` |
+| `example_url`, `oldest_url`, `newest_url` | A typical file, and both ends of the series. The model names them. Otherwise the dates in the link labels decide, and the JSON says `"chosen_by": "dates"` |
+| `example_file` | Whether that file was read, or why not |
+| `other_urls`, `notes`, `other_descriptions` | Whatever did not fit elsewhere. A better description never deletes the earlier one |
+
+A finding without examples or details is kept, and so is every file that the scout opened (`files_opened` in the JSON).
+Word files, images and old Excel files cannot be read. They are listed as `unsupported_type`.
 
 - `archive_gap` is the model's estimate from how the website offers the records. Nobody looked in the Internet Archive, so
   check a sample there before you decide on a type.
