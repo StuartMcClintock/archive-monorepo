@@ -27,6 +27,7 @@ Changes AWS or can cost money (asks first where it matters)
 
 On the instance, through Systems Manager
   connect                      open a terminal
+  pull-findings police [--checks]  copy finder results or verification reports to this Mac
   dashboard [--port <n>]       look at the police archive in your browser, view only
   update <project>             after a commit: deploy, build, test, start and verify in one step
   deploy <project|all> [--ref <commit>] [--no-build]
@@ -43,7 +44,7 @@ TEXT
 command=${1:-help}
 [[ $# -eq 0 ]] || shift
 case $command in
-    preflight|validate|plan|provision|bootstrap|status|start|stop|connect|dashboard|deploy|update|costs|destroy|delete-archive-volume)
+    preflight|validate|plan|provision|bootstrap|status|start|stop|connect|pull-findings|dashboard|deploy|update|costs|destroy|delete-archive-volume)
         exec /bin/bash "$scripts/$command.sh" "$@" ;;
     up|down|test|verify|logs|jobs|disk-usage|runtime|extend)
         exec /bin/bash "$scripts/remote.sh" "$command" "$@" ;;

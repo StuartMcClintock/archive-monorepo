@@ -35,6 +35,12 @@ services:
       - {type: bind, source: /etc/archival/police/deployment-attestation.yaml, target: /config/deployment-attestation.yaml, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: /srv/archival/police/finder, target: /data/finder, bind: {create_host_path: false}}
 
+  verifier:
+    volumes:
+      - {type: bind, source: /etc/archival/police/deployment-attestation.yaml, target: /config/deployment-attestation.yaml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/finder/results, target: /data/results, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/verifications, target: /data/checks, bind: {create_host_path: false}}
+
   llm-openai-api: {mem_limit: 512m, memswap_limit: 512m}
   llm-anthropic-api: {mem_limit: 512m, memswap_limit: 512m}
   # One process for each model request, and as many at once as --workers.

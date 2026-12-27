@@ -166,6 +166,23 @@ class HostCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "already running"):
                 self.job(function, running=[{"Labels": "com.docker.compose.project=police-archive"}])
 
+    def test_check_findings_is_an_authorized_job_without_a_model(self):
+        self.models(MODELS)
+        with self.assertRaisesRegex(Refused, "--live"):
+            self.call(self.host.check_findings, project="police", arguments=[])
+        with self.assertRaisesRegex(Refused, "only police"):
+            self.job(self.host.check_findings, project="curriculum")
+        with self.assertRaisesRegex(Refused, "no finder results"):
+            self.job(self.host.check_findings)
+        results = self.host.DATA / "police/finder/results"
+        results.mkdir(parents=True)
+        (results / "one.json").touch()
+        with self.assertRaisesRegex(Refused, "already running"):
+            self.job(self.host.check_findings, running=[{"Labels": "com.docker.compose.project=police-archive"}])
+        self.assertEqual(self.job(self.host.check_findings), [
+            "--profile", "*", "run", "--detach", "--no-deps", "-T", "--name", "verifier", "police_archive.lookup.verify", "--live"])
+        self.assertEqual(self.extra, [{}])
+
     def models(self, text):
         (self.host.CONFIG / "police/models.conf").write_text(text)
 
@@ -245,10 +262,10 @@ class HostCommandTests(unittest.TestCase):
     def test_the_finder_counts_as_a_job(self):
         def listed(*command, **options):
             labels = "com.docker.compose.project=police-archive,com.docker.compose.service="
-            rows = [f'{{"Names": "{name}", "Labels": "{labels}{name}"}}' for name in ("gateway", "lookup", "finder", "collector")]
+            rows = [f'{{"Names": "{name}", "Labels": "{labels}{name}"}}' for name in ("gateway", "lookup", "finder", "collector", "verifier")]
             return mock.Mock(stdout="\n".join(rows))
         with mock.patch.object(self.host, "run", listed):
-            self.assertEqual([item["Names"] for item in self.real_containers(jobs=True)], ["finder", "collector"])
+            self.assertEqual([item["Names"] for item in self.real_containers(jobs=True)], ["finder", "collector", "verifier"])
 
     def test_findings_are_printed_without_control_characters(self):
         self.assertIn("nothing yet", self.call(self.host.findings, project="police", name=None))

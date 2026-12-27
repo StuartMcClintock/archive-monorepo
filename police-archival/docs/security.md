@@ -17,6 +17,7 @@ attack on one component gains little. Containers reduce risk; they do not remove
 | clamd | none | none | its socket |
 | finder | broker and lookup only | none | its own results |
 | lookup | internet, finder | search keys | nothing |
+| verifier | dedicated outbound network | none | verification reports only |
 | clamav-update | internet | none | definitions |
 
 Only one LLM broker needs to run: the one you selected. API brokers contact provider URLs fixed in code.
@@ -38,7 +39,7 @@ AWS credentials do not belong anywhere in this deployment.
 | Malware | Signature checks, clamd, quarantine. Any error means no release |
 | Parser exploits | Separate no-network container, one limited process per document, output re-verified |
 | Path tricks | Names built only from controlled values; relative paths validated; symlinks refused |
-| A wrong or hostile website is found | The finder can only propose. The registry checks again, and approves only a registered .gov domain by itself |
+| A wrong or hostile website is found | Offline import keeps proposals pending. EC2 checks public HTTPS destinations. `--approve-official` requires a matching .gov registration. `approve --all` skips the review and all these checks, if you choose it |
 | Misled finder | No route to the collector, gateway or archive. The lookup service opens only what a search returned, or what that redirects to, at public addresses and without scripts |
 | Key or login theft | Each credential exists only in its broker or the lookup service; callers name one of three known agents, and cannot choose the prompt, tools, executable, arguments or URL |
 | A model CLI acting on its own | Tools switched off, event stream watched, process group killed at the first tool event, no route out except the proxy |
@@ -74,6 +75,9 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
   much smaller attack surface.
 - **The finder reads unknown websites.** It parses their HTML in its own container. What it leaves is text from
   strangers: the registry strips control characters, but a convincing false website can still convince a reviewer.
+- **Verification reports.** The verifier has read-only access to finder results and no access to the
+  registry, archive or search keys. Its public HTTPS client validates DNS answers at each hop.
+  A compromised instance could still forge observations. Keep automatic approvals off when in doubt.
 - **Subscription charges.** The application cannot see or cap paid credits on a plan.
 - **Personal data.** Masking is pattern-based and does not recognize names. Link labels, headings and
   a short excerpt from each page are sent to the LLM provider.

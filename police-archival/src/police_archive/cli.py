@@ -365,7 +365,7 @@ async def _find_websites(args: argparse.Namespace) -> int:
     print(f"{len(results.proposals)} proposed, {len(results.not_found)} not found")
     used = ", ".join(f"{count} with {name}" for name, count in results.searches.items())
     print(f"searches: {used or 'none'}. Model tokens: {results.tokens}")
-    print(f"results are in {path}. Add them to the registry, which checks them again")
+    print(f"results are in {path}. Import them offline with registry add-proposals")
     if results.stopped_by:
         print(f"stopped early: {results.stopped_by}", file=sys.stderr)
         return 4

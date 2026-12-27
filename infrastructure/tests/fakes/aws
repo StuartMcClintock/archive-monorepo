@@ -37,4 +37,7 @@ answer = available[min(sum(item["name"] == name for item in earlier), len(availa
 if isinstance(answer, dict) and set(answer) == {"error"}:
     print(answer["error"], file=sys.stderr)
     sys.exit(254)
-print(json.dumps(answer))
+if name == "ssm start-session" and isinstance(answer, str):
+    print(answer)  # Session Manager streams terminal output.
+else:
+    print(json.dumps(answer))

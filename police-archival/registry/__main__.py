@@ -3,7 +3,8 @@
 import argparse
 import json
 import sys
-
+import tempfile
+from collections import Counter
 from pathlib import Path
 
 from registry import findings, sources
@@ -16,16 +17,51 @@ def ascii_only(text):
     return str(text or "").encode("ascii", "backslashreplace").decode("ascii")
 
 
-def _add_proposals(registry, path):
+def _import_finder(registry, paths, *, checks=False, approve_official=False):
+    """Use cached federal sources only, and publish decisions after a successful rebuild."""
     rows = findings.read(FINDINGS)
     agencies = registry.rows("SELECT * FROM agency")
-    domains = sources.read_domains(DATA / "raw")
-    counts = findings.add_proposals(path, rows, agencies, domains)
-    findings.write(FINDINGS, rows)
-    build(log=lambda _: None)
+    known = {a["ori"] for a in agencies}
+    cache = DATA / "finder"
+    cache.mkdir(exist_ok=True)
+    counts = Counter()
+    with tempfile.TemporaryDirectory(dir=cache) as staging:
+        if checks:
+            domains = sources.read_domains(DATA / "raw")
+            for path in paths:
+                counts.update(findings.apply_checks(
+                    path, cache, rows, agencies, domains, approve_official))
+        else:
+            for path in paths:
+                batch = findings.load_batch(path)
+                name = batch["run_id"] + ".json"
+                target, staged = cache / name, Path(staging) / name
+                if target.is_symlink():
+                    raise SourceError(f"unsafe cached result: {name}")
+                if target.exists() or staged.exists():
+                    old = target if target.exists() else staged
+                    if old.read_bytes() != path.read_bytes():
+                        raise SourceError(f"conflicting finder results: {name}")
+                else:
+                    staged.write_bytes(path.read_bytes())
+                counts.update(findings.add_proposals(batch, rows, known))
+        new = []
+        try:
+            for path in Path(staging).glob("*.json"):
+                target = cache / path.name
+                path.replace(target)
+                new.append(target)
+            with tempfile.TemporaryDirectory(dir=FINDINGS.parent) as folder:
+                proposed = Path(folder) / FINDINGS.name
+                findings.write(proposed, rows)
+                build(DATA, proposed, offline=True, log=lambda _: None)
+                proposed.replace(FINDINGS)
+        except Exception:
+            for path in new:
+                path.unlink(missing_ok=True)
+            raise
     print(", ".join(f"{count} {name}" for name, count in counts.items()))
-    if counts["proposed"]:
-        print("look at the proposed ones: python3 -m registry review")
+    print("Review pending websites with python3 -m registry review")
 
 
 def _add_maps(registry, paths, ori):
@@ -37,21 +73,49 @@ def _add_maps(registry, paths, ori):
         name, new = findings.add_map(path, rows, known, MAPS, ori)
         print(f"{name}: map saved, {new} new proposal(s)")
     findings.write(FINDINGS, rows)
-    build(log=lambda _: None)
+    build(offline=True, log=lambda _: None)
 
 
-def _review(registry, state):
-    rows, last = registry.findings(status="proposed", state=state), None
-    for row in rows:
-        if row["ori"] != last:
-            last = row["ori"]
-            print(f"\n{last}  {row['state']}  {row['name']}")
-        print(f"  {row['use']:<13} {ascii_only(row['url'])}")
-        if row["evidence_url"] != row["url"]:
-            print(f"      seen on {ascii_only(row['evidence_url'])}")
-        print(f"      {ascii_only(row['note'])}")
-    print(f"\n{len(rows)} proposal(s). Open each address yourself, then: approve ORI [URL ...], "
-          "or reject ORI [URL ...]")
+def _result(word):
+    """The word for the command line. In the file, "unchecked" is an empty field."""
+    return "" if word == "unchecked" else word
+
+
+def _tally(rows):
+    counts = Counter(row["result"] for row in rows)
+    return ", ".join(f"{counts[result]} {result or 'unchecked'}"
+                     for result in findings.RESULTS if counts[result]) or "none"
+
+
+def _review(registry, state, result):
+    rows = registry.findings(status="proposed", state=state, result=_result(result))
+    for group, meaning in findings.RESULTS.items():
+        members, last = [row for row in rows if row["result"] == group], None
+        if members:
+            print(f"\n== {group or 'unchecked'}: {meaning} ({len(members)})")
+        for row in members:
+            if row["ori"] != last:
+                last = row["ori"]
+                print(f"\n{last}  {row['state']}  {row['name']}")
+            print(f"  {row['use']:<13} {ascii_only(row['url'])}")
+            if row["evidence_url"] != row["url"]:
+                print(f"      seen on {ascii_only(row['evidence_url'])}")
+            print(f"      {ascii_only(row['note'])}")
+    print(f"\n{len(rows)} proposal(s): {_tally(rows)}")
+    print("Review in isolation, then approve ORI [URL ...] or reject ORI [URL ...]. "
+          "approve --all takes everything")
+
+
+def _approve_all(registry, state, result):
+    rows = findings.read(FINDINGS)
+    oris = {row["ori"] for row in registry.rows(
+        "SELECT ori FROM agency WHERE ?1 IS NULL OR state = ?1", [state])}
+    chosen, outside = findings.approve_all(rows, oris, _result(result))
+    findings.write(FINDINGS, rows)
+    build(offline=True, log=lambda _: None)
+    print(f"approved {len(chosen)} proposal(s): {_tally(chosen)}")
+    if outside:
+        print(f"{outside} outside host(s) left: approve these by name, with approve ORI URL")
 
 
 def _maps(registry, state, kind):
@@ -75,7 +139,7 @@ def main(arguments=None):
     update = commands.add_parser("update", help="download missing source files and rebuild")
     update.add_argument("--refresh", action="store_true", help="download everything again")
     check = commands.add_parser(
-        "check", help="open listed homepages once each, largest agencies first")
+        "check", help="contact listed websites from this computer, largest agencies first")
     check.add_argument("--state", type=str.upper)
     check.add_argument("--limit", type=int, default=200, help="number of websites (default 200)")
     check.add_argument("--again", action="store_true", help="include websites checked before")
@@ -96,18 +160,30 @@ def main(arguments=None):
     missing.add_argument("--state", type=str.upper)
     missing.add_argument("--limit", type=int, default=50)
     proposals = commands.add_parser(
-        "add-proposals", help="check the finder's results and add them")
-    proposals.add_argument("path", type=Path)
+        "add-proposals", help="save finder proposals offline, without approving them")
+    proposals.add_argument("paths", type=Path, nargs="+")
+    reports = commands.add_parser("add-verifications", help="apply EC2 checks offline")
+    reports.add_argument("paths", type=Path, nargs="+")
+    reports.add_argument("--approve-official", action="store_true",
+                         help="approve only confirmed, registered .gov homepages")
     maps = commands.add_parser("add-maps", help="add maps from the scout")
     maps.add_argument("paths", type=Path, nargs="+")
     maps.add_argument("--ori", type=str.upper, help="if the department ID does not end in it")
     review = commands.add_parser("review", help="show what waits for a decision, with evidence")
     review.add_argument("--state", type=str.upper)
+    results = [result or "unchecked" for result in findings.RESULTS]
+    review.add_argument("--result", choices=results, help="only what the EC2 check rated so")
     for word in ("approve", "reject"):
         decision = commands.add_parser(
             word, help=f"{word} an agency's proposals: the named ones, or all")
-        decision.add_argument("ori", type=str.upper)
+        decision.add_argument("ori", type=str.upper, nargs="?" if word == "approve" else None)
         decision.add_argument("urls", nargs="*")
+        if word == "approve":
+            decision.add_argument("--all", action="store_true",
+                                  help="approve every proposal of every agency, without review")
+            decision.add_argument("--state", type=str.upper, help="with --all: only this state")
+            decision.add_argument("--result", choices=results,
+                                  help="with --all: only what the EC2 check rated so")
     seen = commands.add_parser("maps", help="which records the scout saw, and where")
     seen.add_argument("--state", type=str.upper)
     seen.add_argument("--kind", help="such as use_of_force or stop_data")
@@ -115,6 +191,11 @@ def main(arguments=None):
     entry.add_argument("ori", nargs="+")
     options = vars(parser.parse_args(arguments))
     command = options.pop("command")
+    everything = options.pop("all", False)
+    if command == "approve":
+        filtered = options["state"] or options["result"]
+        if everything == bool(options["ori"]) or (filtered and not everything):
+            parser.error("approve needs an ORI, or --all with an optional --state and --result")
 
     try:
         if command == "update":
@@ -152,20 +233,24 @@ def main(arguments=None):
         elif command == "missing":
             print(json.dumps(registry.missing(**options), indent=1))
         elif command == "add-proposals":
-            _add_proposals(registry, **options)
+            _import_finder(registry, **options)
+        elif command == "add-verifications":
+            _import_finder(registry, checks=True, **options)
         elif command == "add-maps":
             _add_maps(registry, **options)
         elif command == "review":
             _review(registry, **options)
         elif command == "maps":
             _maps(registry, **options)
+        elif everything:
+            _approve_all(registry, options["state"], options["result"])
         elif command in ("approve", "reject"):
             rows = findings.read(FINDINGS)
             status = {"approve": "approved", "reject": "rejected"}[command]
             for row in findings.decide(rows, options["ori"], options["urls"], status):
                 print(f"{status}: {row['use']} {ascii_only(row['url'])}")
             findings.write(FINDINGS, rows)
-            build(log=lambda _: None)
+            build(offline=True, log=lambda _: None)
     except SourceError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

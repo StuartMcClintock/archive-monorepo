@@ -56,11 +56,13 @@ _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 
 class LookupFailure(Exception):
     def __init__(
-        self, code: str, detail: str, *, retryable: bool = False, retry_after: float | None = None
+        self, code: str, detail: str, *, retryable: bool = False, retry_after: float | None = None,
+        status: int | None = None,
     ) -> None:
         super().__init__(f"{code}: {detail}")
         self.code, self.detail = code, detail
         self.retryable, self.retry_after = retryable, retry_after
+        self.status = status  # The website's HTTP status, if that is the failure.
 
 
 class SearchRequest(Strict):
@@ -149,6 +151,11 @@ class LookupCore:
         url = self._known.get(result)
         if url is None:
             raise LookupFailure("unknown_result", "only results of a search can be opened")
+        return await self.fetch_page(url)
+
+    async def fetch_page(self, address: str) -> tuple[dict[str, object], bytes]:
+        """Shared with the standalone verifier. No route exposes this to a finder."""
+        url = normalize_url(address)
         redirects: list[str] = []
         while True:
             await self._check_robots(url)
@@ -161,7 +168,7 @@ class LookupCore:
                 raise LookupFailure("too_many_redirects", "redirect limit reached")
             url = _follow(url, sent)
         if status != 200:
-            raise LookupFailure("http_error", f"the website returned {status}")
+            raise LookupFailure("http_error", f"the website returned {status}", status=status)
         meta = {
             "final_url": url,
             "redirects": redirects,

@@ -29,11 +29,19 @@ python3 -m registry show TX1391000
 python3 -m registry draft TX1391000             # an entry for departments.yaml
 ```
 
-`check` makes a request to each listed website, up to three more ways if it fails, for 200 websites unless you
+`check` makes a request to each listed website, with one alternate www spelling if it fails, for 200 websites unless you
 pass `--limit`. It saves the results, so repeat it to continue with the next ones.
 
-**Run `check` before `draft`, and look at each site yourself before you approve it.** Many Census addresses are
+**Review unfamiliar websites in isolation before approval.** Many Census addresses are
 old. In a random sample, some lapsed town domains led to pornography and gambling sites.
+
+## Finder imports
+
+`python3 -m registry add-proposals data/finder/results/*.json` saves guesses locally in one offline rebuild.
+`python3 -m registry add-verifications data/verifications/*.json` applies EC2 reports offline.
+Neither approves anything by default. `python3 -m registry approve --all` approves everything proposed, without review. The separate `check` command makes direct HTTPS requests from your Mac
+for listed sites, validates the resolved addresses and pins a public destination at each redirect.
+See [discovery](../docs/discovery.md#on-the-instance) for the isolated verification workflow.
 
 ## How far to trust a website
 
@@ -49,7 +57,8 @@ old. In a random sample, some lapsed town domains led to pornography and gamblin
 | --- | --- |
 | `confirmed` | The site answers, and its title or address names the place |
 | `refused` | The site is there but refused the check. It may refuse the collector too |
-| `unconfirmed` | The site answers, but its title does not name the place, or it is a placeholder page |
+| `unconfirmed` | The site answers, but its title does not name the place, or it is a placeholder page. Also an approved finder website that did not pass the EC2 check |
+| `unchecked` | Not checked yet |
 | `elsewhere` | Leads to an unrelated site. Never offered |
 | `unreachable` | No answer over HTTPS. Never offered |
 

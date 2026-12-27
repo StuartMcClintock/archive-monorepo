@@ -39,10 +39,14 @@ CREATE TABLE website (
   checked_on TEXT, title TEXT,
   PRIMARY KEY (ori, rank)
 );
+CREATE TABLE finder_proposal (
+  run_id TEXT NOT NULL, position INTEGER NOT NULL, ori TEXT NOT NULL, url TEXT NOT NULL,
+  evidence_url TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY (run_id, position)
+);
 CREATE TABLE finding (           -- registry/findings.csv: see findings.py
   ori TEXT NOT NULL REFERENCES agency, url TEXT NOT NULL, host TEXT NOT NULL, use TEXT NOT NULL,
   status TEXT NOT NULL, evidence_url TEXT NOT NULL, found_by TEXT NOT NULL, checked_on TEXT,
-  note TEXT
+  result TEXT NOT NULL, note TEXT
 );
 CREATE INDEX finding_ori ON finding (ori);
 CREATE VIEW agencies AS
@@ -74,6 +78,13 @@ def _ranked(sites, checks):
         site["certainty"] == "shared_host"))
 
 
+def _approved_check(row):
+    """An approval says that a website is official, not that it answered."""
+    if not row["result"]:
+        return "unchecked" if row["found_by"].startswith("finder, ") else "confirmed"
+    return "confirmed" if row["result"] == "match" else "unconfirmed"
+
+
 def check_websites(folder=DATA, state=None, limit=200, again=False, log=print):
     """Check the listed websites of the largest agencies, then rebuild with the results."""
     registry = Registry(folder)
@@ -94,9 +105,9 @@ def check_websites(folder=DATA, state=None, limit=200, again=False, log=print):
     build(folder, log=log)
 
 
-def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print):
+def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print, *, offline=False):
     """Rebuild the database. The old one is replaced only if everything succeeds."""
-    records = sources.download(folder / "raw", refresh, log)
+    records = sources.download(folder / "raw", refresh, log, offline=offline)
     agencies = sources.read_agencies(folder / "raw")
     units = sources.read_governments(folder / "raw")
     domains = sources.read_domains(folder / "raw")
@@ -117,7 +128,13 @@ def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print):
                 "INSERT INTO source VALUES (:file, :url, :retrieved_at, :sha256)", records)
             database.executemany(
                 "INSERT INTO finding VALUES (:ori, :url, :host, :use, :status, :evidence_url, "
-                ":found_by, :checked_on, :note)", found)
+                ":found_by, :checked_on, :result, :note)", found)
+            # Preserve even ineligible guesses without making them usable websites.
+            for path in sorted((folder / "finder").glob("*.json")):
+                batch = findings.load_batch(path)
+                database.executemany("INSERT INTO finder_proposal VALUES (?,?,?,?,?,?)", (
+                    (batch["run_id"], i, item["ori"], item["url"], item["evidence_url"],
+                     batch["model"]) for i, item in enumerate(batch["proposals"])))
             decided = {}
             for row in found:
                 decided.setdefault(row["ori"], []).append(row)
@@ -134,10 +151,13 @@ def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print):
                 refused = {row["host"].removeprefix("www.") for row in mine
                            if row["status"] == "rejected"}
                 # Proposals are left out: until somebody approves one, it is not a website.
-                sites = [{"url": row["url"], "host": row["host"], "source": "curated",
-                          "certainty": "curated", "evidence": row["evidence_url"],
-                          "checked_on": row["checked_on"], "check_status": "confirmed"}
-                         for row in mine if row["status"] == "approved"] + [
+                # The best one first, because only the first of two www spellings is kept.
+                sites = sorted((
+                    {"url": row["url"], "host": row["host"], "source": "curated",
+                     "certainty": "curated", "evidence": row["evidence_url"],
+                     "checked_on": row["checked_on"], "check_status": _approved_check(row)}
+                    for row in mine if row["status"] == "approved"),
+                    key=lambda site: USABLE.index(site["check_status"])) + [
                     site for site in sites if site["host"].removeprefix("www.") not in refused]
                 for rank, site in enumerate(_ranked(sites, checks), 1):
                     database.execute(
@@ -186,12 +206,13 @@ class Registry:
         sites = self.rows("SELECT * FROM website WHERE ori = ? ORDER BY rank", [ori.upper()])
         return found[0], sites
 
-    def findings(self, ori=None, status=None, state=None):
+    def findings(self, ori=None, status=None, state=None, result=None):
         return self.rows(
             "SELECT f.*, a.name, a.state FROM finding f JOIN agency a USING (ori) "
             "WHERE (?1 IS NULL OR f.ori = ?1) AND (?2 IS NULL OR f.status = ?2) "
-            "AND (?3 IS NULL OR a.state = ?3) "
-            "ORDER BY a.population DESC NULLS LAST, f.ori, f.use DESC", [ori, status, state])
+            "AND (?3 IS NULL OR a.state = ?3) AND (?4 IS NULL OR f.result = ?4) "
+            "ORDER BY a.population DESC NULLS LAST, f.ori, f.use DESC",
+            [ori, status, state, result])
 
     def missing(self, state=None, limit=50):
         """The largest city and county agencies without a usable website or an open proposal."""

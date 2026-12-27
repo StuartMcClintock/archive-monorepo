@@ -9,10 +9,13 @@ import datetime
 import html
 import json
 import re
+import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-from registry import match, sources
+from registry import match
+from src.police_archive.network.ip_policy import is_public_address
+from src.police_archive.network.url_policy import PolicyError, host_of, normalize_url
 
 AGENT = "Mozilla/5.0 (compatible; link-check)"
 _PLACEHOLDER = re.compile("maintenance|coming soon|for sale|not found|^index of", re.I)
@@ -20,21 +23,45 @@ MARK = "\n--registry-check--"
 
 
 def variants(url):
-    """The address as listed, then with or without www, then over http, which may redirect."""
+    """Try the two common HTTPS spellings."""
     scheme, rest = url.split("://", 1)
     other = rest[4:] if rest.startswith("www.") else "www." + rest
-    return [url, f"{scheme}://{other}", f"http://{rest}"]
+    return [url, f"{scheme}://{other}"]
 
 
 def fetch(url):
-    """Return (HTTP status or 0, final URL, page text)."""
-    command = ["curl", "--silent", "--location", "--max-redirs", "5", "--max-time", "12",
-               "--proto", "=http,https", "--max-filesize", "5000000", "--user-agent", AGENT,
-               "--write-out", MARK + "%{http_code} %{url_effective}", "--", url]
-    output = subprocess.run(command, capture_output=True).stdout.decode("utf-8", "replace")
-    body, _, result = output.rpartition(MARK)
-    status, _, final = result.partition(" ")
-    return int(status or 0), final, body
+    """For the separate registry check command only. Pin a public address at every hop."""
+    failed = (0, "", "")
+    for _ in range(6):
+        try:
+            url = normalize_url(url)
+            host = host_of(url)
+            if not match.website(url):
+                return failed
+            answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        except (PolicyError, OSError):
+            return failed
+        addresses = [answer[4][0] for answer in answers]
+        if not addresses or not all(map(is_public_address, addresses)):
+            return failed
+        address = addresses[0]
+        if ":" in address:
+            address = f"[{address}]"
+        command = ["curl", "--disable", "--silent", "--globoff", "--noproxy", "*",
+                   "--resolve", f"{host}:443:{address}", "--max-time", "12", "--proto", "=https",
+                   "--max-filesize", "5000000", "--user-agent", AGENT,
+                   "--write-out", MARK + "%{http_code} %{redirect_url}", "--", url]
+        done = subprocess.run(command, capture_output=True)
+        if done.returncode:
+            return failed
+        body, _, result = done.stdout.decode("utf-8", "replace").rpartition(MARK)
+        code, _, redirect = result.partition(" ")
+        if not re.fullmatch("[0-9]{3}", code):
+            return failed
+        if int(code) not in (301, 302, 303, 307, 308):
+            return int(code), url, body
+        url = redirect
+    return failed
 
 
 def check(url, places, fetch=fetch):
@@ -64,28 +91,6 @@ def check(url, places, fetch=fetch):
         # A redirect can add a session or search query, which is no place to start from.
         return {**result, "status": state, "final_url": site[0].split("?")[0], "title": title}
     return result
-
-
-def names_state(text, state):
-    """The state's name, or its code where an address would have it: "Reno, TX" or "TX 75462"."""
-    if re.search(rf",\s*{state}\b|\b{state}\.?\s+\d{{5}}\b", text):
-        return True
-    before = "(?<!west )" if state == "VA" else ""
-    return re.search(rf"{before}\b{sources.STATES[state]}\b", text, re.I) is not None
-
-
-def verify(url, places, state, fetch=fetch):
-    """As `check`, and whether the page names the state, because towns share names."""
-    pages = []
-
-    def keep(address):
-        pages.append(fetch(address))
-        return pages[-1]
-
-    result = check(url, places, keep)
-    body = re.sub(r"(?is)<(script|style)\b.*?</\1", " ", pages[-1][2] if pages else "")
-    text = html.unescape(re.sub(r"<[^>]*>", " ", body))
-    return {**result, "names_state": names_state(text, state)}
 
 
 def run(rows, path, log=print):
