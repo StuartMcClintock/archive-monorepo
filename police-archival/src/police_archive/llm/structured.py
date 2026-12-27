@@ -23,12 +23,23 @@ def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _fields() -> dict[str, set[str]]:
+    """The fields of every tool. Agents that share the name of a tool share its entry."""
+    fields: dict[str, set[str]] = {}
+    for role in ROLES.values():
+        for tool in role.definitions():
+            fields.setdefault(tool["name"], set()).update(tool["schema"].get("properties", {}))
+    return fields
+
+
 def decision_schema(agent: AgentName = "collector") -> dict[str, Any]:
     """Every property is required and nullable, because strict schemas allow no optional ones."""
     tools = ROLES[agent].definitions()
     properties: dict[str, Any] = {"name": {"type": "string", "enum": [t["name"] for t in tools]}}
     for tool in tools:
         for name, schema in tool["schema"].get("properties", {}).items():
+            if name == "name":
+                raise ValueError(f"{tool['name']} has a field that hides the name of the tool")
             properties.setdefault(name, _nullable(schema))
     call = {
         "type": "object",
@@ -64,13 +75,21 @@ def structured_prompt(agent: AgentName = "collector") -> str:
 
 
 def decode_calls(data: Any) -> list[ToolCall]:
-    """Raises ValueError, KeyError or TypeError when the object does not have the agreed shape."""
+    """Raises ValueError, KeyError or TypeError when the object does not have the agreed shape.
+
+    All tools share one object, so models sometimes fill a field that belongs to another tool. Such
+    a field is dropped, as if it were null. Anything unknown stays, and parse_call refuses it.
+    """
     if not isinstance(data, dict) or set(data) != {"calls"} or not isinstance(data["calls"], list):
         raise ValueError("unexpected decision shape")
+    fields = _fields()
+    known = set().union(*fields.values())
+
+    def arguments(item: dict[str, Any]) -> dict[str, Any]:
+        foreign = known - fields.get(item["name"], known)
+        return {k: v for k, v in item.items() if k != "name" and k not in foreign and v is not None}
+
     return [
-        ToolCall(
-            name=item["name"],
-            arguments={k: v for k, v in item.items() if k != "name" and v is not None},
-        )
+        ToolCall(name=item["name"], arguments=arguments(item))
         for item in data["calls"][:MAX_CALLS_PER_DECISION]
     ]
