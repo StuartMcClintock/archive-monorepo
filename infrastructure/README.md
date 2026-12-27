@@ -151,6 +151,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | --- | --- | --- |
 | M | `./infra start` | Starts the instance. **Charges begin** |
 | M | `./infra dashboard` | The police archive in your browser, view only |
+| M | `./infra pull-findings police` | Download and verify all police finder result files. Leaves the registry unchanged |
 | M | `./infra status`, `runtime`, `jobs`, `disk-usage`, `logs <project>` | Read only |
 | M | `./infra update <project>` | After a commit: everything from deploying to `verify`, and `bootstrap` if the host tools changed. Refuses while a collection runs. Afterwards only `sudo archival authorize` is left |
 | M | `./infra up <project>` | Starts the services, but no collection. Updates malware definitions first. Police: with the model broker that its settings select |
@@ -166,6 +167,17 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 
 When the sign-in expires, commands end with code 10 and tell you to run `aws login --profile archival`. What was already running on the
 instance goes on. Repeat the command, or look at `./infra status`.
+
+### Bring finder results back to your Mac
+
+After the finder finishes, run `./infra pull-findings police` from the repository root while the instance is online.
+It uses the Session Manager plugin to copy the JSON files from `/srv/archival/police/finder/results/` to
+`police-archival/data/finder/results/` (ignored by Git). It checks each SHA-256 checksum and run ID before saving
+any new files. Run it again to pick up later runs. Identical files are left alone. If a local file differs,
+inspect it and move it aside before retrying. The command leaves all files on EC2 in place.
+
+The [separate registry import](../police-archival/docs/discovery.md#on-the-instance) visits the proposed websites
+from your Mac and updates the local database.
 
 ### Automatic stop
 

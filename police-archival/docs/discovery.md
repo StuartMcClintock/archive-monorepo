@@ -116,6 +116,21 @@ sudo archival findings police                          # lists results and maps;
 ```
 
 `find` and `scout` have the same conditions as `collect`: built, tested, verified and authorized, and one job at a time.
-Copy the printed JSON into a file on your computer for `add-proposals` or `add-maps`. An instance that was set up
+After the finder finishes, leave the instance running. From the repository root on your Mac, download the result
+files with `./infra pull-findings police`. This verifies each file and leaves the registry unchanged. Keep the JSON
+files for the full record, including agencies where the finder found nothing.
+
+To import all downloaded runs for the first time, run the following on your Mac. This rechecks websites and
+rebuilds the local registry after each file. For later imports, pass only the new files to avoid repeated checks.
+
+```sh
+cd police-archival
+for file in data/finder/results/*.json; do
+    python3 -m registry add-proposals "$file" || break
+done
+python3 -m registry review
+```
+
+For scout maps, copy the printed JSON into a file on your computer for `add-maps`. An instance that was set up
 before this feature needs `./infra bootstrap` once, for the new folder and the empty key files.
 `archival verify` looks only at running containers, so it does not test the finder's.

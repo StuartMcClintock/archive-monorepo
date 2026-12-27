@@ -276,6 +276,15 @@ class LifecycleTests(Commands):
 
 
 class RemoteTests(Commands):
+    def test_pull_findings(self):
+        text = self.infra("pull-findings", "police", answers=ready(ssm__start_session=["FINDER 0\r\nEND-FINDER\r\n"]))
+        self.assertIn("Verified 0 files", text)
+        self.assertEqual(self.changes(), ["ssm start-session"])
+        args = self.sandbox.requests()[-1]["arguments"]
+        self.assertEqual(args[args.index("--target") + 1], INSTANCE)
+        self.assertIn("AWS-StartInteractiveCommand", args)
+        self.assertIn("no finder output", self.infra("pull-findings", "police", code=1, answers=ready(ssm__start_session=["session ended"])))
+
     def test_arguments(self):
         for arguments, expected in ((("extend", "2h"), "extend 2h"), (("disk-usage",), "disk"), (("logs", "police", "--lines", "50"), "logs police --lines 50"),
                                     (("up", "police", "--profile", "anthropic-api"), "up police --profile anthropic-api")):
@@ -285,7 +294,8 @@ class RemoteTests(Commands):
     def test_wrong_arguments_are_not_sent(self):
         for arguments in (("extend", "2h;reboot"), ("extend",), ("extend", ""), ("logs", "$(id)"), ("logs", "police", "--lines", "1;id"), ("up", "all"),
                           ("up", "police", "--profile", "a b"), ("test",), ("runtime", "x"), ("deploy",), ("deploy", "other"), ("collect", "police"),
-                          ("delete-archive-volume",), ("delete-archive-volume", "all")):
+                          ("delete-archive-volume",), ("delete-archive-volume", "all"), ("pull-findings",), ("pull-findings", "curriculum"),
+                          ("pull-findings", "police", "../file")):
             with self.subTest(arguments):
                 self.infra(*arguments, code=2, answers=ready())
                 self.assertEqual(self.sandbox.requests(), [])
