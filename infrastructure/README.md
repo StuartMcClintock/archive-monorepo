@@ -163,6 +163,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | E | `sudo archival find police -- <options>` | Searches the web for missing department websites, in the background. `--search free` uses the free searches in turn, and `--search <name>` one of them |
 | E | `sudo archival check-findings police -- --live --workers 4` | Verify finder homepages from an isolated container, without search or model keys |
 | M | `./infra pull-findings police --checks` | Download verification reports to `police-archival/data/verifications/` |
+| M | `./infra pull-findings police --maps` | Download the scout's maps to `police-archival/data/maps/`. A later map replaces an earlier one |
 | E | `sudo archival findings police [name]` | Lists what these two left, or prints one file |
 | E | `sudo archival stop-jobs` | Ends collections cleanly |
 | E | `sudo archival --help` | Everything else |

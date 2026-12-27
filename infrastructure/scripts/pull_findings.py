@@ -1,4 +1,4 @@
-"""Transfer police finder JSON over a Session Manager terminal, without printing website text."""
+"""Transfer police finder results, verification reports or scout maps over a Session Manager terminal, without printing website text."""
 import base64
 import gzip
 import hashlib
@@ -14,7 +14,9 @@ from pathlib import Path
 
 NAME = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json"
 LIMIT = 64 * 1024 * 1024
-REMOTE = "/srv/archival/police/finder/results"
+MAP_NAME = r"[a-z0-9][a-z0-9-]{1,62}\.json"   # the department ID
+REMOTE = {"results": "/srv/archival/police/finder/results", "checks": "/srv/archival/police/verifications",
+          "maps": "/srv/archival/police/archive/maps"}
 
 # No installation on the instance. Only regular result files, never logs, links or arbitrary paths.
 # Each line is ASCII so the terminal can translate newlines without changing the original bytes.
@@ -39,18 +41,40 @@ print("END-FINDER")
 """
 
 
-def parameters(checks=False):
-    folder = "/srv/archival/police/verifications" if checks else REMOTE
-    command = shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT, folder, NAME, str(LIMIT)])
+def parameters(what="results"):
+    command = shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT, REMOTE[what], _pattern(what), str(LIMIT)])
     return json.dumps({"command": [command]})
 
 
-def verify_file(name, digest, payload, checks=False):
+def _pattern(what):
+    return MAP_NAME if what == "maps" else NAME
+
+
+def _verify_map(name, doc):
+    if (not isinstance(doc, dict) or doc.get("schema_version") != 1 or doc.get("department_id") != name[:-5]
+            or not all(isinstance(doc.get(key), str) for key in ("status", "model", "scouted_at"))
+            or not all(isinstance(doc.get(key), list) for key in ("documents", "outside_hosts"))):
+        raise ValueError(f"{name} is not the map of this department")
+    return len(doc["documents"]), len(doc["outside_hosts"])
+
+
+def _newer_map(data, target):
+    """The scout can look at a department again. Then the later map replaces the copy on this Mac."""
+    try:
+        return json.loads(data)["scouted_at"] > json.loads(target.read_bytes())["scouted_at"]
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def verify_file(name, digest, payload, what="results"):
     with gzip.GzipFile(fileobj=io.BytesIO(base64.b64decode(payload, validate=True))) as stream:
         data = stream.read(LIMIT + 1)
     if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{name} failed checksum or size verification")
     doc = json.loads(data.decode("utf-8"))
+    if what == "maps":
+        return data, *_verify_map(name, doc)
+    checks = what == "checks"
     if (not isinstance(doc, dict) or doc.get("schema_version") != 1 or doc.get("run_id") != name[:-5]
             or not isinstance(doc.get("checks" if checks else "proposals"), list)):
         raise ValueError(f"wrong file type or run: {name}")
@@ -70,7 +94,7 @@ def verify_file(name, digest, payload, checks=False):
     return data, len(doc["proposals"]), len(doc["not_found"])
 
 
-def receive(stream, destination, checks=False):
+def receive(stream, destination, what="results"):
     # Session Manager adds a greeting and a goodbye. Require a complete, counted transfer between them.
     for line in stream:
         header = re.fullmatch(rb"FINDER ([0-9]+)", line.strip())
@@ -80,26 +104,30 @@ def receive(stream, destination, checks=False):
         raise ValueError("no finder output received. Check the results directory and Session Manager access")
     count = int(header[1])
     destination.mkdir(parents=True, exist_ok=True)
-    saved, proposals, missing = [], 0, 0
+    saved, replaced, proposals, missing = [], [], 0, 0
     seen = set()
     with tempfile.TemporaryDirectory(dir=destination) as staging:
         for _ in range(count):
             parts = stream.readline(2 * LIMIT).strip().split()
-            if len(parts) != 3 or not re.fullmatch(NAME.encode(), parts[0]):
+            if len(parts) != 3 or not re.fullmatch(_pattern(what).encode(), parts[0]):
                 raise ValueError("invalid or incomplete finder transfer")
             name = parts[0].decode()
             if name in seen:
                 raise ValueError(f"duplicate result {name}")
             seen.add(name)
-            data, found, absent = verify_file(name, parts[1].decode("ascii"), parts[2], checks)
+            data, found, absent = verify_file(name, parts[1].decode("ascii"), parts[2], what)
             proposals += found
             missing += absent
             target = destination / name
             if target.is_symlink():
                 raise ValueError(f"unsafe local link: {name}")
             if target.exists():
-                if not target.is_file() or target.stat().st_size != len(data) or target.read_bytes() != data:
+                if target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
+                    continue
+                if what != "maps" or not target.is_file() or not _newer_map(data, target):
                     raise ValueError(f"local copy differs: {name}. Move it aside and retry")
+                (Path(staging) / name).write_bytes(data)
+                replaced.append(name)
                 continue
             (Path(staging) / name).write_bytes(data)
             saved.append(name)
@@ -108,23 +136,27 @@ def receive(stream, destination, checks=False):
         for name in saved:
             # Atomic publication, even if another pull has created the same file in the meantime.
             os.link(Path(staging) / name, destination / name)
-    print(f"Verified {count} files ({len(saved)} new, {count - len(saved)} unchanged) in {destination}")
-    if checks:
+        for name in replaced:
+            os.replace(Path(staging) / name, destination / name)
+    newer = f"{len(replaced)} replaced by a newer map, " if replaced else ""
+    print(f"Verified {count} files ({len(saved)} new, {newer}{count - len(saved) - len(replaced)} unchanged) in {destination}")
+    if what == "maps":
+        print(f"{proposals} series of records, {missing} notes on outside websites. The registry is unchanged.")
+        return
+    if what == "checks":
         print(f"{proposals} website checks. The registry is unchanged.")
         return
     print(f"{proposals} proposals, {missing} not found across all runs. The registry is unchanged.")
 
 
 if __name__ == "__main__":
-    checks = sys.argv[-1] == "--checks"
-    if checks:
-        sys.argv.pop()
+    what = sys.argv.pop()[2:] if sys.argv[-1] in ("--checks", "--maps") else "results"
     if sys.argv[1:] == ["parameters"]:
-        print(parameters(checks))
+        print(parameters(what))
     elif len(sys.argv) == 3 and sys.argv[1] == "verify":
         try:
-            receive(sys.stdin.buffer, Path(sys.argv[2]), checks)
+            receive(sys.stdin.buffer, Path(sys.argv[2]), what)
         except (OSError, EOFError, ValueError, RecursionError, zlib.error) as exc:
             sys.exit(f"error: {exc}")
     else:
-        sys.exit("usage: ./infra pull-findings police")
+        sys.exit("usage: ./infra pull-findings police [--checks|--maps]")

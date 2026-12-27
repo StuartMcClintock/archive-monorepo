@@ -35,7 +35,10 @@ _RECORDS = re.compile(
     r"\b(records?|transparen\w+|open data|data|reports?|statistics|stats|logs?|calls?|dispatch|"
     r"polic(?:y|ies)|general orders?|procedures?|manual|use of force|force|stops?|racial profiling|"
     r"complaints?|internal affairs|oversight|accountability|surveillance|drones?|alpr|"
-    r"military equipment|ab ?481|crime|archives?|documents?|foia|public information)\b",
+    r"military equipment|ab ?481|crime|archives?|documents?|foia|public information|"
+    r"histor(?:y|ical)|newsletters?|bulletins?|directives?|memos?|memorand\w+|minutes|agendas?|"
+    r"commission|audits?|inspections?|agreements?|contracts?|mous?|budgets?|plans?|studies|study|"
+    r"surveys?|maps?|dashboards?|publications?|library)\b",
     re.I,
 )
 # Records about named people stay out of the map, unless the label also names something wanted.
@@ -46,7 +49,8 @@ _PEOPLE = re.compile(
 )
 _NOT_PEOPLE = re.compile(
     r"\b(calls?|dispatch|incidents?|use of force|force|stops?|polic(?:y|ies)|annual|statistics|"
-    r"stats|complaints?|demographics?|surveillance|equipment)\b",
+    r"stats|complaints?|demographics?|surveillance|equipment|inspections?|audits?|histor(?:y|ical)|"
+    r"agreements?|contracts?|budgets?)\b",
     re.I,
 )
 _RETENTION = re.compile(
@@ -78,7 +82,7 @@ class ScoutSession:
         self.state = AgentState(department, limits, Mode.BACKFILL)
         self.police_page: PageRecord | None = None
         self.findings: dict[tuple[str, str], FoundDocuments] = {}
-        self.outside: dict[str, OutsideHost] = {}
+        self.outside: dict[tuple[str, str], OutsideHost] = {}
         self.problems: list[PageProblem] = []
         self.summary: str | None = None
         self.pages_used = 0
@@ -124,7 +128,7 @@ class ScoutSession:
             if link is None:
                 return False, "unknown_link_id"
             if isinstance(call, tools.NoteOutsideHost):
-                return self._note_outside(link, call.kind)
+                return self._note_outside(link, call.kind, call.name)
             return await self._open(link)
         page = state.pages.get(getattr(call, "page_id", ""))
         if page is None:
@@ -160,7 +164,7 @@ class ScoutSession:
             link.status = "failed"
             self.problems.append(PageProblem(url=link.url, code=exc.code))
             if exc.code == "redirect_not_approved" and exc.url:
-                self._add_outside(exc.url, link.url, link.link.text, None)
+                self._add_outside(exc.url, link.url, link.link.text, None, None)
             return False, exc.code
         link.status = "opened"
         parsed = parse_page(data, fetched.final_url, fetched.content_type)
@@ -176,14 +180,26 @@ class ScoutSession:
         label = (example.link.text, example.link.heading, example.filename) if example else (
             page.page.title,
         )
-        if about_people(*label):
+        # Separately, so that a harmless name cannot excuse the label, or the other way around.
+        if about_people(*label) or about_people(call.name):
             return False, "records_about_named_people_are_out_of_scope"
-        found = self.findings.get((page.url, call.kind))
+        name = clean_metadata(call.name, 200)
+        if name is None:
+            return False, "name_is_empty"
+        # A page can hold several series. Call logs are one, whatever they are called.
+        key = (page.url, "" if call.kind == "calls_for_service" else name.casefold())
+        found = self.findings.get(key)
         if found is None:
             if len(self.findings) >= MAX_FINDINGS:
                 return False, "too_many_findings"
-            found = FoundDocuments(kind=call.kind, page_url=page.url, page_title=page.page.title)
-            self.findings[page.url, call.kind] = found
+            found = FoundDocuments(
+                kind=call.kind, name=name, page_url=page.url, page_title=page.page.title,
+                description=clean_metadata(call.description, 600),
+                historical_interest=clean_metadata(call.historical_interest, 600),
+                archive_gap=call.archive_gap,
+                archive_gap_reason=clean_metadata(call.archive_gap_reason, 600),
+            )
+            self.findings[key] = found
         if call.access != "unknown":
             found.access = call.access
         if call.updates != "unknown":
@@ -218,26 +234,32 @@ class ScoutSession:
                 found.oldest = min(found.oldest or span.start, span.start)
                 found.newest = max(found.newest or span.start, min(span.end, today))
 
-    def _note_outside(self, link: LinkRecord, kind: tools.DocumentKind) -> tuple[bool, str]:
+    def _note_outside(
+        self, link: LinkRecord, kind: tools.DocumentKind, name: str
+    ) -> tuple[bool, str]:
         if link.status != UNAPPROVED:
             return False, "host_is_already_approved"
-        if about_people(link.link.text, link.link.heading):
+        if about_people(link.link.text, link.link.heading) or about_people(name):
             return False, "records_about_named_people_are_out_of_scope"
         page = self.state.pages.get(link.page_id or "")
-        if page is None or not self._add_outside(link.url, page.url, link.link.text, kind):
+        if page is None or not self._add_outside(
+            link.url, page.url, link.link.text, kind, clean_metadata(name, 200)
+        ):
             return False, "too_many_hosts"
         return True, "recorded_for_manual_review"
 
     def _add_outside(
-        self, url: str, linked_from: str, label: str, kind: tools.DocumentKind | None
+        self, url: str, linked_from: str, label: str, kind: tools.DocumentKind | None,
+        name: str | None,
     ) -> bool:
         host = host_of(url)
-        if host not in self.outside and len(self.outside) >= MAX_OUTSIDE:
+        key = (host, (name or "").casefold())  # One host can hold several series.
+        if key not in self.outside and len(self.outside) >= MAX_OUTSIDE:
             return False
         found = OutsideHost(
-            host=host, example_url=url, linked_from=linked_from, label=label, kind=kind
+            host=host, example_url=url, linked_from=linked_from, label=label, kind=kind, name=name
         )
-        self.outside.setdefault(host, found)
+        self.outside.setdefault(key, found)
         return True
 
     # ---- what the model sees
@@ -270,10 +292,13 @@ class ScoutSession:
             "remaining": {"turns": turns_left, "pages": self._max_pages - self.pages_used},
             "police_page": self.police_page.id if self.police_page else None,
             "recorded_so_far": [
-                {"kind": found.kind, "page_title": found.page_title[:80]}
+                {"kind": found.kind, "name": found.name[:80], "page_title": found.page_title[:80]}
                 for found in self.findings.values()
             ],
-            "outside_hosts_noted": sorted(self.outside),
+            "outside_hosts_noted": [
+                {"host": found.host, "name": (found.name or "")[:80]}
+                for found in self.outside.values()
+            ],
             "opened_pages": [
                 {"id": page.id, "title": page.page.title[:80]} for page in state.pages.values()
             ],

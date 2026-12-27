@@ -77,9 +77,12 @@ _WORK_LIMITS = (
 )
 
 
-def without_work_limits(limits: Limits) -> Limits:
-    """The agent may work as long and as much as it wants. Sizes, retries and pacing stay."""
-    return limits.model_copy(update=dict.fromkeys(_WORK_LIMITS, UNLIMITED))
+def without_work_limits(limits: Limits, token_ceiling: int | None) -> Limits:
+    """The agent may work as long as it wants, up to run.token_ceiling. Sizes and pacing stay."""
+    lifted: dict[str, float] = dict.fromkeys(_WORK_LIMITS, UNLIMITED)
+    if token_ceiling is not None:
+        lifted["token_budget"] = token_ceiling
+    return limits.model_copy(update=lifted)
 
 
 # For this field a larger value is the more conservative one.
@@ -173,6 +176,8 @@ class RunSettings(Strict):
     workers: int = Field(2, ge=1)
     max_workers: int = Field(8, ge=1, le=64)
     no_limits: bool = False
+    # For each department in one run, when no_limits lifts its token_budget. None: no ceiling.
+    token_ceiling: int | None = Field(3_000_000, ge=1_000)
     user_agent: str = Field("police-archive/0.1", pattern=r"^[\x20-\x7e]{3,200}$")
 
     @model_validator(mode="after")

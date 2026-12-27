@@ -95,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     scout = add("scout", "Map where departments publish records (live). No downloads.")
     scout.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    scout.add_argument("--limit", type=int, help="Stop after this many departments.")
     _add_workers(scout, "departments")
     scout.add_argument("--again", action="store_true", help="Include departments with a map.")
     scout.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
@@ -251,7 +252,9 @@ async def _collect(args: argparse.Namespace) -> int:
     services = await _preflight(configuration, args.attestation, llm)
     print(f"  departments at the same time: {workers}", flush=True)
     no_limits = configuration.settings.run.no_limits if args.limits is None else not args.limits
-    print(f"work limits: {'OFF, so model use has almost no ceiling' if no_limits else 'on'}")
+    ceiling = configuration.settings.run.token_ceiling
+    tokens = f"at most {ceiling:,} tokens" if ceiling else "no token ceiling"
+    print(f"work limits: {f'OFF, {tokens} per department' if no_limits else 'on'}")
     model = RunModel(
         services.broker,
         llm,
@@ -301,7 +304,7 @@ async def _scout(args: argparse.Namespace) -> int:
     try:
         maps = await run_scout(
             configuration, departments, services.gateway, model,
-            workers=workers, again=args.again, report=report,
+            workers=workers, again=args.again, limit=args.limit, report=report,
         )
     finally:
         await services.aclose()

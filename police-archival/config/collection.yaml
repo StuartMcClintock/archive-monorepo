@@ -26,8 +26,12 @@ run:
   user_agent: "police-archive/0.1"
   # true lifts max_pages, max_files, max_revisits, max_agent_steps, token_budget and
   # agent_timeout_seconds, here, in departments.yaml and in hard_limits. Download sizes, storage,
-  # request pacing and any llm.broker_token_ceiling still apply. For one run: --limits or --no-limits.
+  # request pacing, token_ceiling and any llm.broker_token_ceiling still apply. For one run: --limits
+  # or --no-limits.
   no_limits: true
+  # With no_limits, the most tokens that the collector may use for one department in one run. It
+  # stops a website that never ends, not a large one: ten times limits.token_budget. null: none.
+  token_ceiling: 3000000
 
 # Per-department defaults. A department may override any of these within hard_limits.
 limits:

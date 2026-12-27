@@ -55,7 +55,7 @@ class FinderTransfer(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.receive(transfer)
         with contextlib.redirect_stdout(io.StringIO()):
-            pull_findings.receive(io.BytesIO(transfer), self.destination, checks=True)
+            pull_findings.receive(io.BytesIO(transfer), self.destination, "checks")
         self.assertEqual(self.file.read_bytes(), self.target.read_bytes())
 
     def test_existing_file_is_preserved(self):
@@ -91,3 +91,28 @@ class FinderTransfer(unittest.TestCase):
         (self.source / "other").write_text("private")
         with self.assertRaises(subprocess.CalledProcessError):
             self.export()
+
+    def test_maps_and_newer_maps(self):
+        self.file.unlink()
+        file, target = self.source / "huron-pd-oh0220100.json", self.destination / "huron-pd-oh0220100.json"
+        doc = {"schema_version": 1, "department_id": "huron-pd-oh0220100", "status": "mapped", "model": "m",
+               "scouted_at": "2026-12-28T01:00:00Z", "documents": [{}], "outside_hosts": []}
+
+        def pull(**changes):
+            file.write_text(json.dumps({**doc, **changes}))
+            args = shlex.split(json.loads(pull_findings.parameters("maps"))["command"][0])
+            self.assertEqual(args[-3], "/srv/archival/police/archive/maps")
+            args[-3] = str(self.source)
+            data = subprocess.run([sys.executable, *args[3:]], capture_output=True, check=True).stdout
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                pull_findings.receive(io.BytesIO(data), self.destination, "maps")
+            return out.getvalue()
+
+        self.assertIn("1 new, 0 unchanged", pull())
+        self.assertIn("1 series of records", pull())
+        self.assertIn("0 new, 1 replaced by a newer map, 0 unchanged", pull(scouted_at="2026-12-29T01:00:00Z"))
+        self.assertEqual(target.read_bytes(), file.read_bytes())
+        for wrong in ({"status": "older"}, {"department_id": "another"}, {"documents": None}):
+            with self.assertRaises(ValueError):
+                pull(**wrong)
+        self.assertIn("2026-12-29", target.read_text())

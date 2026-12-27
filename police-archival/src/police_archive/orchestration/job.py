@@ -69,7 +69,8 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
     started = iso()
     limits = context.configuration.limits_for(department)
     if context.no_limits:
-        limits = without_work_limits(limits)
+        ceiling = context.configuration.settings.run.token_ceiling
+        limits = without_work_limits(limits, ceiling)
     log = EventLog(context.run_dir / "logs" / f"{department.id}.jsonl")
     log.write("job_started", status=context.mode.value)
     archive = DepartmentArchive(context.archive_root, department, context.index)

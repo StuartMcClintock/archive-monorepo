@@ -377,9 +377,10 @@ class BuildTests(unittest.TestCase):
             scouted_at="2026-01-01T00:00:00Z", model="m", status="mapped", stop_reason="finished",
             police_page=f"{site}/about",
             documents=[
-                FoundDocuments(kind="calls_for_service", page_url=f"{site}/logs", page_title="L",
-                               keeps_only_recent=True),
-                FoundDocuments(kind="use_of_force", page_url=f"{site}/force", page_title="F"),
+                FoundDocuments(kind="calls_for_service", name="Call log", page_url=f"{site}/logs",
+                               page_title="L", keeps_only_recent=True),
+                FoundDocuments(kind="other", name="=Force reports", page_url=f"{site}/force",
+                               page_title="F", archive_gap="likely", archive_gap_reason="Form."),
             ],
             outside_hosts=[OutsideHost(host="files.vendor.example", example_url=vendor,
                                        linked_from=f"{site}/logs", label="=cmd()", kind=None)],
@@ -393,7 +394,18 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(sources.SourceError, "--ori"):
             findings.add_map(path, rows, {"OH9999999"}, maps)
         self.assertEqual({row["status"] for row in rows}, {"proposed"})
-        self.assertIn("KEEPS ONLY RECENT", findings.summarize(found.model_dump(mode="json"))[0])
+        saved = found.model_dump(mode="json")
+        self.assertIn("KEEPS ONLY RECENT", findings.summarize(saved)[0])
+        self.assertIn("missing from web archives: likely. Form.", findings.summarize(saved)[1])
+        saved["outside_hosts"].append(
+            saved["outside_hosts"][0] | {"kind": "other", "name": "Stops"})
+        listed = list(findings.series("OH0220100", {"state": "OH", "name": "Huron"}, saved))
+        self.assertEqual([(row["name"], row["page_url"]) for row in listed],
+                         [("Call log", f"{site}/logs"), ("Force reports", f"{site}/force"),
+                          ("Stops", f"{site}/logs")])
+        self.assertEqual(listed[2]["example_url"], vendor)
+        old = {"kind": "use_of_force", "access": "files", "updates": "yearly", "page_url": site}
+        self.assertTrue(findings.summarize({"documents": [old]})[0].startswith("use_of_force, "))
 
         def seeds() -> Any:
             findings.write(self.findings, rows)
@@ -412,6 +424,30 @@ class BuildTests(unittest.TestCase):
         self.assertEqual([host.host for host in seeds().third_party_hosts],
                          ["files.vendor.example"])
         self.assertEqual(self.registry().search("Huron")[0]["police_page"], f"{site}/about")
+
+    def test_a_sample_is_varied_and_repeatable(self) -> None:
+        def row(number: int, **more: Any) -> dict[str, Any]:
+            return {"ori": f"X{number:03}", "state": f"S{number % 5}", "type": "City",
+                    "population": 5_000, "website": f"https://www.s{number}.example/"} | more
+
+        rows = [row(n) for n in range(100)]
+        rows += [row(n, population=300_000) for n in range(100, 103)]
+        rows += [row(n, type="County") for n in range(200, 230)]
+        rows += [row(300, website="https://s100.example/", population=300_000)]  # The same site.
+        registry = Mock()
+        registry.rows.side_effect = lambda *_: [dict(item) for item in rows]
+        registry.get.side_effect = lambda ori: ({"ori": ori}, [])
+        chosen = build.sample(registry, 40, ["X050"], {"X101"})
+        self.assertEqual(chosen, build.sample(registry, 40, ["X050"], {"X101"}))
+        self.assertNotEqual(chosen, build.sample(registry, 40, ["X050"], {"X101"}, seed=2))
+        self.assertEqual((len(chosen), len(set(chosen)), chosen[0]), (40, 40, "X050"))
+        self.assertNotIn("X101", chosen)
+        self.assertEqual(len({"X100", "X300"} & set(chosen)), 1)
+        self.assertIn("X102", chosen)
+        towns = [int(ori[1:]) % 5 for ori in chosen[1:] if ori < "X100"]
+        self.assertLessEqual(max(map(towns.count, range(5))) - min(map(towns.count, range(5))), 2)
+        self.assertGreater(sum("X200" <= ori < "X300" for ori in chosen), 10)
+        self.assertLess(len(build.sample(registry, 999)), 135)  # Everything there is.
 
     def test_one_police_page_at_a_time(self) -> None:
         rows: list[Any] = []

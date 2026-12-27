@@ -241,6 +241,19 @@ class ContainmentTests(OfflineCase):
                     dict.fromkeys(("turns", "pages", "files"), "unlimited"),
                 )
 
+    async def test_the_token_ceiling_holds_without_limits(self) -> None:
+        self.configuration.settings.run.no_limits = True
+        cases = ((1_000, "token_budget"), (3_000_000, "finished"), (None, "finished"))
+        for ceiling, reason in cases:
+            self.configuration.settings.run.token_ceiling = ceiling
+            self.model = ScriptedModel([[("finish_collection", {"summary": "x"})]])
+            summary = await run_collection(
+                self.configuration, self.configuration.departments, Mode.BACKFILL,
+                self.dependencies(),
+            )
+            self.assertEqual(summary["departments"]["gammaton-pd"]["stop_reason"], reason)
+            self.assertEqual(len(self.model.observations), reason == "finished")
+
     async def test_model_failure_fails_the_job_without_a_handoff(self) -> None:
         flaky = await self.play(LlmError(ErrorCategory.TRANSIENT_FAILURE, "http_529"), [])
         self.assertNotEqual(flaky["status"], "failed")

@@ -95,17 +95,22 @@ Put reviewed `draft` entries into `config/departments.yaml` and restart the gate
 docker compose run --rm collector scout --live --department <id> $LLM
 python3 -m registry add-maps data/archive/maps/<id>.json
 python3 -m registry maps                               # departments that keep only recent records come first
-python3 -m registry maps --kind use_of_force
+python3 -m registry maps --csv > data/series.csv       # one row for each series of records
 python3 -m registry review
 ```
 
 Scout one batch ahead of the collector. Approved call log pages and the police page become the first starting pages of the
 next `draft`, ahead of the homepage.
 
-A map lists calls for service, crime statistics, annual reports, use of force, stop data, policy manuals, complaints,
-surveillance technology, military equipment and other regular records. **The collector still collects only call records.**
-The rest tells you what a later collector could be built for. Records about named people, such as arrest logs and jail
-rosters, are refused by the code.
+The scout looks for records that will matter to historians and that the Wayback Machine probably does not have: first
+those that show the life of the community, as call logs do, then those about the department itself. Only call logs are a
+fixed kind. **There are no other categories, on purpose:** the scout names and describes each series in its own
+words, and you derive the types from the results of many departments. `maps --csv` lists them all for that. **The
+collector still collects only call records.** Records about named people, such as arrest logs and jail rosters, are
+refused by the code.
+
+- `archive_gap` is the model's estimate from how the website offers the records. Nobody looked in the Internet Archive, so
+  check a sample there before you decide on a type.
 
 - `oldest` and `newest` are read from link labels by ordinary code. They describe the labels, not the files.
 - `nothing_found` and `no_access` mean "look again later", not "publishes nothing". `partial` was interrupted.
@@ -171,5 +176,25 @@ homepage, matching place and state evidence and a unique match to the cached CIS
 If a website leads to another host that names the right state, that address is added as a proposal of its own. A shared
 host or a placeholder page is not added.
 
-For scout maps, copy the printed JSON into a file on your computer for `add-maps`.
+### Scout many departments
+
+`registry sample` prints a complete `departments.yaml` with agencies of all sizes and states, in mixed order, so that the
+first ones are a fair pilot. Large ones are over-represented on purpose. It uses only websites that a check confirmed,
+and leaves out departments that already have a map.
+
+```sh
+# M, in police-archival
+python3 -m registry sample --count 400 > data/sample.yaml    # --include <ORI> puts one first
+# E. Replace the whole file, then let the gateway read it
+sudo archival edit police departments
+sudo archival compose police -- restart gateway
+sudo archival scout police -- --live --limit 20 --workers 8  # the pilot
+sudo archival scout police -- --live --workers 8             # the rest. Departments with a map are skipped
+# M, in the repository root
+./infra pull-findings police --maps
+(cd police-archival && python3 -m registry add-maps data/maps/*.json)
+(cd police-archival && python3 -m registry maps --csv > data/series.csv)
+```
+
+**Never run `collect` without `--department` while the sample is in `departments.yaml`.** It would collect from all of them.
 `archival verify` checks running services. It does not probe the short-lived finder or verifier containers.

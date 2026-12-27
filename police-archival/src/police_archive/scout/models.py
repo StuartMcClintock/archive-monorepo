@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field
 
 from police_archive.models import Strict
-from police_archive.scout.tools import Access, DocumentKind, Updates
+from police_archive.scout.tools import Access, ArchiveGap, DocumentKind, Updates
 
 
 class Example(Strict):
@@ -18,6 +18,12 @@ class Example(Strict):
 
 class FoundDocuments(Strict):
     kind: DocumentKind
+    # The model's words, for a person who classifies the records later. Never acted on.
+    name: str
+    description: str | None = None
+    historical_interest: str | None = None
+    archive_gap: ArchiveGap = "unknown"  # An estimate. Nobody looked in an archive.
+    archive_gap_reason: str | None = None
     page_url: str
     page_title: str
     examples: list[Example] = Field(default_factory=list)
@@ -35,6 +41,7 @@ class OutsideHost(Strict):
     linked_from: str
     label: str
     kind: DocumentKind | None = None  # None: a page of the department redirects there.
+    name: str | None = None
 
 
 class PageProblem(Strict):

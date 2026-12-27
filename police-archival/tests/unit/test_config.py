@@ -57,7 +57,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_lifting_work_limits_keeps_the_others(self) -> None:
         self.assertFalse(self.load().settings.run.no_limits)
         before = self.load().settings.limits.model_dump()
-        after = without_work_limits(self.load().settings.limits).model_dump()
+        after = without_work_limits(self.load().settings.limits, None).model_dump()
         lifted = {name for name, value in after.items() if value == UNLIMITED}
         self.assertEqual(lifted, {
             "max_pages", "max_files", "max_revisits", "max_agent_steps", "token_budget",
@@ -65,6 +65,9 @@ class ConfigurationTests(unittest.TestCase):
         })
         self.assertEqual({k: v for k, v in before.items() if k not in lifted},
                          {k: v for k, v in after.items() if k not in lifted})
+        self.assertEqual(self.load().settings.run.token_ceiling, 3_000_000)  # Also if not set.
+        capped = without_work_limits(self.load().settings.limits, 5_000).model_dump()
+        self.assertEqual(capped, after | {"token_budget": 5_000})
 
     def test_rejects_unsafe_sources(self) -> None:
         self.refuses("https", seed_urls=["http://police.alphaville.example/"])

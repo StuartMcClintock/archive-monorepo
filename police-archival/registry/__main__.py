@@ -1,6 +1,7 @@
 """python3 -m registry: list US law enforcement agencies and their official websites."""
 
 import argparse
+import csv
 import json
 import sys
 import tempfile
@@ -8,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from registry import findings, sources
-from registry.build import DATA, FINDINGS, MAPS, Registry, build, check_websites, draft
+from registry.build import DATA, FINDINGS, MAPS, Registry, build, check_websites, draft, sample
 from registry.sources import SourceError
 
 
@@ -118,12 +119,19 @@ def _approve_all(registry, state, result):
         print(f"{outside} outside host(s) left: approve these by name, with approve ORI URL")
 
 
-def _maps(registry, state, kind):
+def _maps(registry, state, kind, as_csv):
     names = {row["ori"]: row for row in registry.rows("SELECT ori, name, state FROM agency")}
     maps = [(ori, found) for ori, found in findings.read_maps(MAPS).items()
             if ori in names and state in (None, names[ori]["state"])]
     # Records that disappear from the website come first.
     maps.sort(key=lambda item: not any(d["keeps_only_recent"] for d in item[1]["documents"]))
+    if as_csv:
+        writer = csv.DictWriter(sys.stdout, findings.SERIES, lineterminator="\n")
+        writer.writeheader()
+        for ori, found in maps:
+            writer.writerows(row for row in findings.series(ori, names[ori], found)
+                             if kind in (None, row["kind"]))
+        return
     for ori, found in maps:
         lines = findings.summarize(found, kind)
         if lines or not kind:
@@ -131,6 +139,21 @@ def _maps(registry, state, kind):
                   f"{found['scouted_at'][:10]}")
             print("".join(f"    {ascii_only(line)}\n" for line in "\n".join(lines).splitlines()),
                   end="")
+
+
+def _sample(registry, count, include, seed):
+    """A complete departments.yaml. Agencies with a map are left out, so the next sample is new."""
+    chosen = sample(registry, count, include, findings.read_maps(MAPS), seed)
+    print("# From `registry sample`, for the scout. Nobody reviewed these websites one by one.\n"
+          "# Never run `collect` with this file without --department.\n"
+          "schema_version: 1\ndepartments:")
+    states = Counter()
+    for ori in chosen:
+        agency, sites = registry.get(ori)
+        states[agency["state"]] += 1
+        entry = draft(agency, sites, registry.findings(ori))
+        print("\n".join(line for line in entry.splitlines() if not line.startswith("  #")))
+    print(f"{len(chosen)} departments in {len(states)} states", file=sys.stderr)
 
 
 def main(arguments=None):
@@ -186,9 +209,17 @@ def main(arguments=None):
                                   help="with --all: only what the EC2 check rated so")
     seen = commands.add_parser("maps", help="which records the scout saw, and where")
     seen.add_argument("--state", type=str.upper)
-    seen.add_argument("--kind", help="such as use_of_force or stop_data")
+    seen.add_argument("--kind", help="calls_for_service or other")
+    seen.add_argument("--csv", action="store_true", dest="as_csv",
+                      help="one row for each series of records, to sort them into types")
     entry = commands.add_parser("draft", help="print departments.yaml entries to review")
     entry.add_argument("ori", nargs="+")
+    some = commands.add_parser(
+        "sample", help="print a departments.yaml with varied agencies for the scout")
+    some.add_argument("--count", type=int, default=400)
+    some.add_argument("--include", type=str.upper, action="append", default=[], metavar="ORI",
+                      help="put this agency first; repeatable")
+    some.add_argument("--seed", type=int, default=1, help="another number gives another sample")
     options = vars(parser.parse_args(arguments))
     command = options.pop("command")
     everything = options.pop("all", False)
@@ -230,6 +261,8 @@ def main(arguments=None):
             print("\n\n".join(
                 draft(*registry.get(ori), registry.findings(ori.upper()))
                 for ori in options["ori"]))
+        elif command == "sample":
+            _sample(registry, **options)
         elif command == "missing":
             print(json.dumps(registry.missing(**options), indent=1))
         elif command == "add-proposals":
