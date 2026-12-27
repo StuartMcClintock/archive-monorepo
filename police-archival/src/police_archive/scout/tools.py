@@ -16,8 +16,10 @@ DOCUMENT_KINDS: tuple[str, ...] = get_args(DocumentKind)
 Access = Literal["files", "table_on_page", "search_form", "login", "dashboard", "unknown"]
 Updates = Literal["daily", "weekly", "monthly", "quarterly", "yearly", "irregular", "unknown"]
 ArchiveGap = Literal["likely", "possible", "unlikely", "unknown"]
+# Not "name": the CLI backends use that for the tool. Texts are cut later, not refused for length,
+# because these backends cannot tell the model about a maximum.
 SeriesName = Annotated[str, Field(
-    min_length=3, max_length=200,
+    min_length=3, max_length=2_000,
     description="A short, specific name for this series of records, close to the website's words.",
 )]
 
@@ -39,17 +41,18 @@ class RecordDocuments(Strict):
 
     page_id: PageId
     kind: DocumentKind
-    name: SeriesName
+    series_name: SeriesName
     description: Annotated[str, Field(
-        max_length=600, description="What the records are and what they contain, as far as seen.")]
+        max_length=5_000,
+        description="What the records are and what they contain, as far as seen.")]
     historical_interest: Annotated[str, Field(
-        max_length=600,
+        max_length=5_000,
         description="What a historian could learn about the community, and about the department.",
     )]
     archive_gap: Annotated[ArchiveGap, Field(
         description="How likely it is that general web archives do not have these records.")]
     archive_gap_reason: Annotated[str, Field(
-        max_length=600, description="What about the website suggests that.")]
+        max_length=5_000, description="What about the website suggests that.")]
     example_link: Annotated[LinkId | None, Field(description="A typical link on that page.")] = None
     access: Annotated[Access, Field(description="How the records are offered.")] = "unknown"
     updates: Annotated[Updates, Field(description="How often new ones appear.")] = "unknown"
@@ -63,13 +66,13 @@ class NoteOutsideHost(Strict):
 
     link_id: LinkId
     kind: DocumentKind
-    name: SeriesName
+    series_name: SeriesName
 
 
 class Finish(Strict):
     """End the survey when the likely places are covered."""
 
-    summary: str = Field(max_length=500)
+    summary: str = Field(max_length=5_000)
 
 
 TOOLS: dict[str, type[BaseModel]] = {

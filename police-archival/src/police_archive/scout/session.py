@@ -128,7 +128,7 @@ class ScoutSession:
             if link is None:
                 return False, "unknown_link_id"
             if isinstance(call, tools.NoteOutsideHost):
-                return self._note_outside(link, call.kind, call.name)
+                return self._note_outside(link, call.kind, call.series_name)
             return await self._open(link)
         page = state.pages.get(getattr(call, "page_id", ""))
         if page is None:
@@ -181,9 +181,9 @@ class ScoutSession:
             page.page.title,
         )
         # Separately, so that a harmless name cannot excuse the label, or the other way around.
-        if about_people(*label) or about_people(call.name):
+        if about_people(*label) or about_people(call.series_name):
             return False, "records_about_named_people_are_out_of_scope"
-        name = clean_metadata(call.name, 200)
+        name = clean_metadata(call.series_name, 200)
         if name is None:
             return False, "name_is_empty"
         # A page can hold several series. Call logs are one, whatever they are called.

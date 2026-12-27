@@ -26,7 +26,7 @@ There is no list of wanted types, on purpose. People will sort the results of ma
 into types later. So describe what is really there, in specific words. Do not fit it to a type \
 that you expect, and do not leave out something because it is unusual, local or old. The one fixed \
 kind is calls_for_service: call logs, dispatch logs and daily activity logs that contain calls. \
-Always record those. Everything else has the kind "other" and a name of its own.
+Always record those. Everything else has the kind "other" and a series_name of its own.
 
 General web archives follow plain links and save a page now and then. They often miss:
 - records behind a search form, a date picker, a menu or buttons that need scripts;

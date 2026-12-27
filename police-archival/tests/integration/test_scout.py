@@ -8,6 +8,7 @@ from typing import Any
 from police_archive.config import Configuration
 from police_archive.llm.base import ErrorCategory, LlmError
 from police_archive.llm.session import RunModel
+from police_archive.llm.structured import decision_schema, decode_calls
 from police_archive.scout.models import DepartmentMap
 from police_archive.scout.runner import map_path, run_scout
 from tests.support.fakes import OfflineCase, Reply, ScriptedModel, html, link_id, no_sleep
@@ -48,7 +49,7 @@ def records(seen: dict[str, Any]) -> list[Any]:
 
 
 def series(name: str, kind: str = "other") -> dict[str, str]:
-    return {"kind": kind, "name": name, "description": "Reports.\x1b[2J",
+    return {"kind": kind, "series_name": name, "description": "Reports.\x1b[2J",
             "archive_gap": "likely", "historical_interest": "Shows practice.",
             "archive_gap_reason": "Removed after a month."}
 
@@ -94,10 +95,10 @@ class ScoutTests(OfflineCase):
             lambda seen: [
                 ("note_outside_host", {
                     "link_id": link_id(seen, "Traffic stop"), "kind": "other",
-                    "name": "Traffic stops"}),
+                    "series_name": "Traffic stops"}),
                 ("note_outside_host", {
                     "link_id": link_id(seen, "Traffic stop"), "kind": "other",
-                    "name": "Stop demographics"}),
+                    "series_name": "Stop demographics"}),
                 ("finish", {"summary": "done"}),
             ],
         )
@@ -124,6 +125,29 @@ class ScoutTests(OfflineCase):
         self.assertEqual(self.upstream.urls(), [f"{SITE}/", f"{SITE}/police", f"{SITE}/pd/rec"])
         self.assertFalse((self.archive / "US").exists())
         self.assertFalse(self.quarantine.exists())
+
+    async def test_records_survive_the_way_through_a_cli_backend(self) -> None:
+        """These backends put all fields of all tools into one object. See llm/structured.py."""
+        fields = decision_schema("scout")["properties"]["calls"]["items"]["properties"]
+
+        def through_cli(turn: Any) -> Any:
+            def translated(seen: dict[str, Any]) -> list[Any]:
+                calls = [dict.fromkeys(fields) | {"summary": "Not for this tool."}
+                         | arguments | {"name": name} for name, arguments in turn(seen)]
+                return [(call.name, call.arguments) for call in decode_calls({"calls": calls})]
+            return translated
+
+        (found,) = await self.scout(*map(through_cli, [
+            police, records, record("Use of force reports", "2019"),
+            lambda seen: [("note_outside_host", {
+                "link_id": link_id(seen, "Traffic stop"), "kind": "other",
+                "series_name": "Traffic stops"})],
+            lambda seen: [("finish", {"summary": "Long. " * 200})],
+        ]))
+        self.assertEqual((found.status, found.stop_reason), ("mapped", "finished"))
+        self.assertEqual([item.name for item in found.documents], ["Use of force reports"])
+        self.assertEqual([item.name for item in found.outside_hosts], ["Traffic stops"])
+        self.assertLessEqual(len(found.summary), 500)
 
     async def test_the_police_link_is_seen_behind_a_long_menu(self) -> None:
         await self.scout(lambda seen: [("finish", {"summary": "x"})])

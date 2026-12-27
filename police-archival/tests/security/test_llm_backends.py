@@ -235,6 +235,12 @@ class ApiBackendTests(BackendCase):
                 self.assertIn(kind["type"], ("string", ["string", "null"], ["integer", "null"],
                                              ["boolean", "null"]), field)
             self.assertIn(role.prompt, structured_prompt(name))
+            # Every field of every tool has to come back as it was sent.
+            for tool in role.definitions():
+                sent = dict.fromkeys(tool["schema"].get("properties", {}), "x")
+                (call,) = decode_calls({"calls": [
+                    dict.fromkeys(schema) | sent | {"name": tool["name"]}]})
+                self.assertEqual((call.name, call.arguments), (tool["name"], sent))
         self.assertNotIn("download_document", ROLES["scout"].tools)
         for tools in (ROLES["scout"].tools, ROLES["finder"].tools):
             fields = {field for tool in tools.values() for field in tool.model_fields}
