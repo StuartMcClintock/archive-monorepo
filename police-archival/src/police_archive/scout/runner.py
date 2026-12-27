@@ -10,13 +10,13 @@ from pathlib import Path
 from police_archive.agent.turns import Turns
 from police_archive.config import Configuration, Department
 from police_archive.eventlog import EventLog
-from police_archive.fetch.client import Fetcher
-from police_archive.fetch.retry import Sleep
 from police_archive.llm.base import LlmError
-from police_archive.llm.session import RunModel
+from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.runner import run_lock
 from police_archive.scout.models import DepartmentMap
+from police_archive.scout.reader import FileReader
 from police_archive.scout.session import ScoutSession
+from police_archive.storage.quarantine import Quarantine
 from police_archive.util import atomic_write_json, iso, new_run_id
 
 MAPS = "maps"  # Below the archive directory, beside US/ and runs/.
@@ -37,26 +37,25 @@ def already_mapped(archive: Path, department_id: str) -> bool:
 async def run_scout(
     configuration: Configuration,
     departments: list[Department],
-    fetcher: Fetcher,
-    model: RunModel,
+    dependencies: Dependencies,
     *,
     workers: int | None = None,
     again: bool = False,
     limit: int | None = None,
-    sleep: Sleep = asyncio.sleep,
     report: Callable[[DepartmentMap], None] = lambda _: None,
 ) -> list[DepartmentMap]:
     """Departments that already have a map are skipped, so an interrupted batch can go on."""
     settings = configuration.settings
     archive = settings.storage.archive_dir
     run_id = new_run_id()
+    model, quarantine = dependencies.model, Quarantine(settings.storage.quarantine_dir)
     slots = asyncio.Semaphore(min(workers or settings.run.workers, settings.run.max_workers))
 
     async def one(department: Department) -> DepartmentMap | None:
         async with slots:
             if model.halted:
                 return None  # Not looked at. The next run picks it up.
-            found = await _survey(configuration, department, fetcher, model, run_id, sleep)
+            found = await _survey(configuration, department, dependencies, quarantine, run_id)
             # A bad day of the website or the model must not replace an earlier useful map.
             if found.status in ("mapped", "nothing_found") or not already_mapped(
                 archive, department.id
@@ -66,6 +65,7 @@ async def run_scout(
             return found
 
     with run_lock(settings.storage.staging_dir):
+        quarantine.discard_interrupted()
         wanted = [d for d in departments if again or not already_mapped(archive, d.id)][:limit]
         return [found for found in await asyncio.gather(*map(one, wanted)) if found]
 
@@ -73,17 +73,21 @@ async def run_scout(
 async def _survey(
     configuration: Configuration,
     department: Department,
-    fetcher: Fetcher,
-    model: RunModel,
+    dependencies: Dependencies,
+    quarantine: Quarantine,
     run_id: str,
-    sleep: Sleep,
 ) -> DepartmentMap:
     settings = configuration.settings
     budget, limits = settings.scout, configuration.limits_for(department)
     log = EventLog(settings.storage.archive_dir / MAPS / "logs" / f"{department.id}.jsonl")
     log.write("phase", phase="scout", target=run_id)
+    model = dependencies.model
+    small = limits.model_copy(update={
+        "max_download_bytes": min(budget.max_file_bytes, limits.max_download_bytes)})
+    reader = FileReader(dependencies, quarantine, small, run_id, department.id)
     session = ScoutSession(
-        department, limits, min(budget.max_pages, limits.max_pages), fetcher, sleep
+        department, limits, min(budget.max_pages, limits.max_pages), budget.max_files,
+        dependencies.fetcher, reader, dependencies.sleep,
     )
     turns = Turns(session, model, log, budget.max_turns, budget.token_budget)
     status, reason = "failed", "no_accessible_page"
@@ -117,9 +121,10 @@ async def _survey(
         stop_reason=reason,
         police_page=page.url if page else None,
         police_page_title=page.page.title if page else None,
-        documents=list(session.findings.values()),
+        documents=session.documents(),
         outside_hosts=list(session.outside.values()),
         problems=session.problems,
+        files_opened=session.files_opened(),
         summary=session.summary,
         pages_opened=len(session.state.pages),
         turns=turns.used,

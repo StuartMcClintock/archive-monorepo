@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+import zlib
 
 from openpyxl import Workbook
 
@@ -19,6 +20,10 @@ def make_pdf(text: str, trailer_extra: str = "") -> bytes:
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         b"<< /Filter /Standard /V 1 /R 2 /O (" + b"o" * 32 + b") /U (" + b"u" * 32 + b") /P -4 >>",
     ]
+    return _pdf_file(objects, trailer_extra)
+
+
+def _pdf_file(objects: list[bytes], trailer_extra: str = "") -> bytes:
     output = bytearray(b"%PDF-1.4\n")
     offsets = []
     for number, body in enumerate(objects, start=1):
@@ -32,6 +37,24 @@ def make_pdf(text: str, trailer_extra: str = "") -> bytes:
         len(objects) + 1, trailer_extra.encode(), xref,
     )
     return bytes(output)
+
+
+def make_scanned_pdf(pages: int = 1) -> bytes:
+    """Pages that only hold a picture. The picture is blank: what it says is up to the test."""
+    picture = zlib.compress(b"\xff" * 80 * 100)
+    kids = b" ".join(b"%d 0 R" % (5 + number) for number in range(pages))
+    drawing = b"q 612 0 0 792 0 0 cm /I Do Q"
+    page = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R "
+            b"/Resources << /XObject << /I 4 0 R >> >> >>")
+    return _pdf_file([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, pages),
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(drawing), drawing),
+        b"<< /Type /XObject /Subtype /Image /Width 80 /Height 100 /ColorSpace /DeviceGray "
+        b"/BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream"
+        % (len(picture), picture),
+        *[page] * pages,
+    ])
 
 
 def make_encrypted_pdf() -> bytes:

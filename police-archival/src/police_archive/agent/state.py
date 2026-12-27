@@ -106,6 +106,9 @@ class AgentState:
         self.focus, self.focus_offset = record.id, None
         return record
 
+    def link_id_of(self, url: str) -> str | None:
+        return self._by_url.get(url)
+
     def path_to(self, link: LinkRecord) -> list[str]:
         """What the opened pages on the way to a link are called, the nearest first."""
         names: list[str] = []

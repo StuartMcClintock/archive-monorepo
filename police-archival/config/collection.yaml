@@ -74,8 +74,10 @@ hard_limits:
 # run.no_limits does not lift the budgets of the scout or the finder.
 scout:
   max_pages: 20
-  max_turns: 25
-  token_budget: 150000
+  max_files: 10             # opened to describe them, then deleted. 0: judge from links only
+  max_file_bytes: 20000000
+  max_turns: 30
+  token_budget: 250000
   timeout_seconds: 900
 
 # The finder searches for the website of an agency that has none. Per agency.

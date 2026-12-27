@@ -9,7 +9,7 @@
 | `llm` | LLM brokers (client and run-wide limits in collector) | Four backends, credentials, fixed destinations |
 | `network.egress_proxy` | CLI egress proxies, gateway | The only way out for a model CLI or the browser |
 | `agent` | collector | Tools, prompt, observation, workflow |
-| `scout` | collector | Maps which records a website has. Uses the gateway, downloads nothing |
+| `scout` | collector | Maps which records a website has. Reads the start of a few files, and keeps none |
 | `finder` | finder | Searches for missing websites and proposes them |
 | `lookup` | lookup | Web search and page opening for the finder |
 | `fetch` | collector | Gateway client, HTML parsing, retries |
@@ -78,7 +78,8 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
 - **Periods come from several clues, weighed by fixed rules** (`documents/period.py`): the link's own
   words, the names of the pages opened to reach it, a period stated near the top of the document, and
   the dates of its entries. The model suggests a period and says why, but a suggestion alone is only
-  ever a guess. The document's text is read by the collector and never sent to the model.
+  ever a guess. The document's text is read by the collector and never sent to the model. Only the scout sends
+  the start of a few files, to describe them.
 
   | `coverage_certainty` | Meaning |
   | --- | --- |

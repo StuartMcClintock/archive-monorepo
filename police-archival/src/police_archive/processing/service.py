@@ -50,7 +50,7 @@ def run_worker(job: ProcessorJob, source: Path, output_dir: Path) -> None:
     subprocess.run(
         [
             sys.executable, "-I", "-m", "police_archive.processing.worker",
-            job.format.value, str(source), str(output_dir),
+            job.format.value, str(source), str(output_dir), *(["preview"] if job.preview else []),
         ],
         check=True,
         timeout=WORKER_TIMEOUT_SECONDS,

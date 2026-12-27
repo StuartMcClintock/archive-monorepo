@@ -93,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
     add_llm_arguments(collect)
 
-    scout = add("scout", "Map where departments publish records (live). No downloads.")
+    scout = add("scout", "Map where departments publish records (live). Files are read, not kept.")
     scout.add_argument("--department", action="append", help="Limit to one id; repeatable.")
     scout.add_argument("--limit", type=int, help="Stop after this many departments.")
     _add_workers(scout, "departments")
@@ -132,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 class LiveServices:
-    """Connections to the four isolated services the collector depends on. The scout needs two."""
+    """Connections to the four isolated services that the collector and the scout depend on."""
 
     def __init__(
         self, configuration: Configuration, llm: LlmConfig, agent: AgentName = "collector"
@@ -164,8 +164,6 @@ class LiveServices:
             self.authentication = await self.broker.check()
         except LlmError as exc:
             problems.append(f"LLM broker check failed: {exc}")
-        if self._agent != "collector":
-            return problems
         try:
             await self.scanner.check_ready()
         except ScannerError as exc:
@@ -303,7 +301,8 @@ async def _scout(args: argparse.Namespace) -> int:
 
     try:
         maps = await run_scout(
-            configuration, departments, services.gateway, model,
+            configuration, departments,
+            Dependencies(services.gateway, model, services.scanner, services.extractor),
             workers=workers, again=args.again, limit=args.limit, report=report,
         )
     finally:

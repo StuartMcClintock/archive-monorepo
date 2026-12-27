@@ -3,4 +3,6 @@ beautifulsoup4==4.14.3
 openpyxl==3.1.5
 pydantic==2.13.4
 pypdf==7.4.2
+pypdfium2==5.16.1
 pyyaml==6.0.3
+tesserocr==2.13.0

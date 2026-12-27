@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import os
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from email.message import Message
 from pathlib import Path
 
 from police_archive.config import Department, Limits
@@ -21,12 +18,7 @@ from police_archive.documents.period import (
     work_out,
 )
 from police_archive.documents.scanner import Scanner, ScannerError
-from police_archive.documents.signature import (
-    SNIFF_BYTES,
-    FileFacts,
-    SignatureRejected,
-    identify,
-)
+from police_archive.documents.signature import SignatureRejected
 from police_archive.eventlog import EventLog
 from police_archive.fetch.client import Fetched, FetchError, Fetcher
 from police_archive.fetch.html import url_filename
@@ -40,6 +32,7 @@ from police_archive.models import (
     OutcomeStatus,
     ResourceOutcome,
 )
+from police_archive.orchestration.download import Download, download
 from police_archive.processing.client import Extractor, ProcessorError
 from police_archive.storage.archive import DepartmentArchive, NewVersion
 from police_archive.storage.quarantine import ByteBudget, Quarantine, StorageLimitError
@@ -91,15 +84,6 @@ class UnopenedPage(Exception):
 
 
 @dataclass
-class _Download:
-    path: Path
-    fetched: Fetched
-    sha256: str = ""
-    size: int = 0
-    head: bytes = b""
-
-
-@dataclass
 class Acquirer:
     department: Department
     limits: Limits
@@ -134,41 +118,13 @@ class Acquirer:
             )
         return await self._release(request, download)
 
-    async def _download(self, request: AcquireRequest) -> _Download:
-        """Stream into quarantine. Any failure removes the partial file and its budget."""
-        path = self.quarantine.new_incoming(self.run_id, self.department.id)
-        digest = hashlib.sha256()
-        head = bytearray()
-        size = 0
-        try:
-            async with self.fetcher.stream(
-                self.department.id,
-                request.url,
-                "document",
-                self.limits,
-                request.etag,
-                request.last_modified,
-            ) as (fetched, chunks):
-                if fetched.not_modified:
-                    return _Download(path, fetched)
-                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                with os.fdopen(descriptor, "wb") as handle:
-                    async for chunk in chunks:
-                        self.budget.take(len(chunk))
-                        size += len(chunk)
-                        digest.update(chunk)
-                        if len(head) < SNIFF_BYTES:
-                            head += chunk[: SNIFF_BYTES - len(head)]
-                        handle.write(chunk)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-        except BaseException:
-            path.unlink(missing_ok=True)
-            self.budget.give_back(size)
-            raise
-        return _Download(path, fetched, digest.hexdigest(), size, bytes(head))
+    async def _download(self, request: AcquireRequest) -> Download:
+        return await download(
+            self.fetcher, self.quarantine, self.budget, self.limits, self.run_id,
+            self.department.id, request.url, request.etag, request.last_modified,
+        )
 
-    async def _release(self, request: AcquireRequest, download: _Download) -> ResourceOutcome:
+    async def _release(self, request: AcquireRequest, download: Download) -> ResourceOutcome:
         fetched = download.fetched
         same = self.archive.find_content(download.sha256)
         if same is not None:
@@ -184,14 +140,9 @@ class Acquirer:
                 version_id=same.version_id,
             )
 
-        filename = _disposition_filename(fetched.content_disposition)
-        names = tuple(
-            name
-            for name in (url_filename(request.url), url_filename(fetched.final_url), filename)
-            if name
-        )
+        filename = download.sent_filename
         try:
-            file_format = identify(FileFacts(download.head, names, fetched.content_type))
+            file_format = download.identify(request.url)
         except SignatureRejected as exc:
             if exc.reason == "empty_file":
                 self._discard(download)
@@ -287,12 +238,12 @@ class Acquirer:
         state = self.archive.sources.documents.get(url)
         return self.archive.find_content(state.current_sha256) if state else None
 
-    def _discard(self, download: _Download) -> None:
+    def _discard(self, download: Download) -> None:
         download.path.unlink(missing_ok=True)
         self.budget.give_back(download.size)
 
     def _quarantine(
-        self, request: AcquireRequest, download: _Download, code: str, detail: str | None
+        self, request: AcquireRequest, download: Download, code: str, detail: str | None
     ) -> ResourceOutcome:
         detail = clean_metadata(detail)
         self.quarantine.reject(
@@ -372,16 +323,3 @@ class Acquirer:
             "resource", url=outcome.source_url, status=outcome.status.value, code=outcome.code
         )
         return outcome
-
-
-def _disposition_filename(value: str | None) -> str | None:
-    """The server's suggested name, used only as metadata and for extension checks."""
-    if not value:
-        return None
-    message = Message()
-    message["content-disposition"] = value
-    try:
-        name = message.get_filename()
-    except (ValueError, LookupError):
-        return None
-    return clean_metadata(name.replace("\\", "/").rsplit("/", 1)[-1]) if name else None

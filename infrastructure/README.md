@@ -159,7 +159,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | M | `./infra down <project>` | Ends its jobs and services. Keeps data |
 | M | `./infra stop` | Ends jobs cleanly, then stops the instance |
 | E | `sudo archival collect <project> -- <options>` | **Real collection**, in the background |
-| E | `sudo archival scout police -- <options>` | Maps where departments publish records, in the background. Contacts real websites |
+| E | `sudo archival scout police -- <options>` | Maps where departments publish records, in the background. Contacts real websites, and reads a few files without keeping them |
 | E | `sudo archival find police -- <options>` | Searches the web for missing department websites, in the background. `--search free` uses the free searches in turn, and `--search <name>` one of them |
 | E | `sudo archival check-findings police -- --live --workers 4` | Verify finder homepages from an isolated container, without search or model keys |
 | M | `./infra pull-findings police --checks` | Download verification reports to `police-archival/data/verifications/` |

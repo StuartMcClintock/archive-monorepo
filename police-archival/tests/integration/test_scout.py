@@ -7,11 +7,19 @@ from typing import Any
 
 from police_archive.config import Configuration
 from police_archive.llm.base import ErrorCategory, LlmError
-from police_archive.llm.session import RunModel
 from police_archive.llm.structured import decision_schema, decode_calls
 from police_archive.scout.models import DepartmentMap
 from police_archive.scout.runner import map_path, run_scout
-from tests.support.fakes import OfflineCase, Reply, ScriptedModel, html, link_id, no_sleep
+from tests.support.documents import make_encrypted_pdf
+from tests.support.fakes import (
+    EICAR_STAND_IN,
+    OfflineCase,
+    Reply,
+    ScriptedModel,
+    html,
+    link_id,
+    pdf,
+)
 
 SITE = "https://www.deltaville.example"
 DELTAVILLE = {
@@ -79,9 +87,7 @@ class ScoutTests(OfflineCase):
         self.model = ScriptedModel(turns)
         configuration = configuration or self.configuration
         return await run_scout(
-            configuration, configuration.departments, self.gateway_client(),
-            RunModel(self.model, self.llm, sleep=no_sleep), again=again, sleep=no_sleep,
-            limit=limit,
+            configuration, configuration.departments, self.dependencies(), again=again, limit=limit,
         )
 
     async def test_a_whole_survey(self) -> None:
@@ -107,6 +113,12 @@ class ScoutTests(OfflineCase):
         calls, force, review = found.documents
         self.assertEqual((calls.kind, calls.page_url), ("calls_for_service", f"{SITE}/pd/rec"))
         self.assertEqual((calls.name, len(calls.examples)), ("Daily call logs", 2))
+        self.assertEqual(calls.other_descriptions, ["also called: Call logs"])
+        self.assertEqual((calls.described_from, calls.examples[0].file), ("link", None))
+        # Nobody named the ends of the series, so the dates in the labels decide.
+        self.assertEqual([(item.label[-4:], item.roles) for item in review.examples],
+                         [("2023", ["typical", "newest"]), ("2019", ["oldest"])])
+        self.assertEqual([item.chosen_by for item in review.examples], ["model", "dates"])
         self.assertEqual((force.kind, force.name, len(force.examples), force.archive_gap),
                          ("other", "Use of force reports", 2, "likely"))
         self.assertEqual(force.description, "Reports. [2J")
@@ -124,7 +136,123 @@ class ScoutTests(OfflineCase):
         # Three webpages, no file, and nothing outside the approved host.
         self.assertEqual(self.upstream.urls(), [f"{SITE}/", f"{SITE}/police", f"{SITE}/pd/rec"])
         self.assertFalse((self.archive / "US").exists())
-        self.assertFalse(self.quarantine.exists())
+        self.assertEqual(self.kept_files(), [])
+
+    def kept_files(self) -> list[Any]:
+        """What is left after the next pass of the processor, which runs every second."""
+        self.extractor.service.process_pending()
+        spool = [self.quarantine, self.staging / "results"]
+        return [path for root in spool for path in root.rglob("*")
+                if path.is_file() and path.name != "heartbeat.json"]
+
+    async def read(self, reply: Reply) -> tuple[str, Any]:
+        """Read the file behind one link. Returns the answer, and the text that the model sees."""
+        self.upstream.replies[f"{SITE}/files/call-log-2026-11-02.pdf"] = reply
+        await self.scout(
+            police, records,
+            lambda seen: [("read_file", {"link_id": link_id(seen, "November 2")})], again=True)
+        seen = self.model.observations[3]
+        self.assertEqual(self.kept_files(), [])
+        return seen["results_of_last_turn"][0]["result"], seen["files_read_but_not_recorded"]
+
+    async def test_a_file_is_read_then_described_and_forgotten(self) -> None:
+        self.upstream.replies[f"{SITE}/files/call-log-2026-11-02.pdf"] = pdf(
+            "0815 NOISE COMPLAINT 120 Main Street, caller at 555-201-3344")
+        (found,) = await self.scout(
+            police, records, record("Call logs", "November 2", "calls_for_service"),
+            lambda seen: [("read_file", {"link_id": link_id(seen, "November 2")})],
+            record("Daily calls", "November 2", "calls_for_service",
+                   description="Each call with its street.", notes="Gap in 2020."),
+        )
+        (shown,) = self.model.observations[4]["files_read_but_not_recorded"]
+        self.assertEqual(shown["start_of_text"],
+                         "0815 NOISE COMPLAINT [address], caller at [phone]")
+        self.assertEqual(self.model.observations[5]["files_read_but_not_recorded"], [])
+        (calls,) = found.documents
+        # What was read replaces the guess, and the guess is kept.
+        self.assertEqual((calls.name, calls.description, calls.described_from, calls.notes),
+                         ("Daily calls", "Each call with its street.", "file", "Gap in 2020."))
+        self.assertEqual(calls.other_descriptions, ["Call logs: Reports. [2J"])
+        file = calls.examples[0].file
+        self.assertEqual((file.read, file.format), (True, "pdf"))
+        self.assertEqual([item.url for item in found.files_opened], [calls.examples[0].url])
+        self.assertNotIn("NOISE", map_path(self.archive, DELTAVILLE["id"]).read_text())
+        self.assertEqual(self.kept_files(), [])
+        self.assertFalse((self.archive / "US").exists())
+
+    async def test_files_that_cannot_be_read(self) -> None:
+        cases = {
+            "not_readable:malware_detected": pdf(EICAR_STAND_IN.decode()),
+            "not_readable:rejected": Reply(make_encrypted_pdf(),
+                                           headers={"content-type": "application/pdf"}),
+            "not_readable:unsupported": pdf(""),
+            "not_readable:executable": Reply(
+                b"MZ" * 9, headers={"content-type": "application/pdf"}),
+            "not_readable:is_a_webpage": html("<html>This file has moved"),
+            "not_readable:http_error": Reply(status=404),
+            "records_about_named_people_are_out_of_scope": pdf("Daily arrest log"),
+        }
+        for expected, reply in cases.items():
+            with self.subTest(expected):
+                self.assertEqual(await self.read(reply), (expected, []))
+        self.scanner.error = True
+        self.assertEqual((await self.read(pdf("SYN")))[0], "not_readable:scanner_error")
+        self.scanner.error = False
+        settings = self.configuration.settings
+        self.configuration = self.configuration.model_copy(update={"settings": settings.model_copy(
+            update={"scout": settings.scout.model_copy(update={"max_file_bytes": 1_000})})})
+        self.assertEqual((await self.read(pdf("SYN " * 900)))[0], "not_readable:response_too_large")
+
+    async def test_files_without_an_extension_and_unsupported_ones(self) -> None:
+        self.upstream.replies[f"{SITE}/pd/rec"] = html(
+            "<title>Records</title><a href='/get/7'>Daily log</a><a href='/files/log.docx'>Memo</a>"
+            "<a href='/more'>More</a><a href='/files/arrests.pdf'>Arrest log</a>")
+        self.upstream.replies[f"{SITE}/get/7"] = pdf("0815 ALARM")
+        self.upstream.replies[f"{SITE}/more"] = html("<title>More</title>")
+
+        def everything(tool: str) -> Any:
+            return lambda seen: [(tool, {"link_id": link_id(seen, text)})
+                                 for text in ("Daily log", "Memo", "More", "Arrest log")]
+
+        settings = self.configuration.settings
+        (found,) = await self.scout(
+            police, records, lambda seen: [("open_page", {"link_id": link_id(seen, "Daily log")})],
+            everything("read_file"), everything("read_file"),
+            configuration=self.configuration.model_copy(update={"settings": settings.model_copy(
+                update={"scout": settings.scout.model_copy(update={"max_files": 2})})}))
+        results = [[item["result"] for item in seen["results_of_last_turn"]]
+                   for seen in self.model.observations]
+        people = "records_about_named_people_are_out_of_scope"
+        self.assertEqual(results[3], ["not_a_page_use_read_file"])
+        self.assertEqual(results[4], ["read", "not_readable:unsupported_type",
+                                      "is_a_webpage_use_open_page", people])
+        self.assertEqual(results[5], ["already_read", "already_read", "file_budget_exhausted",
+                                      people])
+        self.assertEqual([(item.label, item.file.read) for item in found.files_opened],
+                         [("Daily log", True), ("Memo", False)])
+        self.assertEqual(found.problems, [])
+
+    async def test_an_incomplete_finding_is_kept(self) -> None:
+        (found,) = await self.scout(
+            police, records,
+            lambda seen: [
+                ("record_documents", {
+                    "page_id": seen["current_page"]["id"], "kind": "other",
+                    "series_name": "Traffic stops", "example_link": "the first one",
+                    "oldest_link": link_id(seen, "Traffic stop"), "newest_link": "L999",
+                    "notes": "Only a form."}),
+                ("record_documents", {"page_id": "P1", **series("Force"),
+                                      "example_link": link_id(seen, "2019")})],
+        )
+        results = [item["result"] for item in self.model.observations[3]["results_of_last_turn"]]
+        self.assertEqual(results, [
+            "recorded; typical link ignored, unknown id; newest link ignored, unknown id; "
+            "call again to add description and historical_interest", "recorded"])
+        stops, force = found.documents
+        self.assertEqual((stops.notes, stops.description), ("Only a form.", None))
+        self.assertEqual([item.roles for item in stops.examples], [["oldest"]])
+        self.assertEqual((force.page_url, force.examples[0].found_on),
+                         (f"{SITE}/", f"{SITE}/pd/rec"))
 
     async def test_records_survive_the_way_through_a_cli_backend(self) -> None:
         """These backends put all fields of all tools into one object. See llm/structured.py."""
@@ -164,8 +292,6 @@ class ScoutTests(OfflineCase):
                 ("record_documents", {"page_id": seen["current_page"]["id"],
                                       **series("Use of force"),
                                       "example_link": link_id(seen, "Arrest log")}),
-                ("record_documents", {"page_id": "P1", **series("Use of force"),
-                                      "example_link": link_id(seen, "2019")}),
                 ("record_documents", {"page_id": seen["current_page"]["id"],
                                       **series("Jail roster"),
                                       "example_link": link_id(seen, "2019")}),
@@ -174,12 +300,12 @@ class ScoutTests(OfflineCase):
             ],
         )
         results = [item["result"] for item in self.model.observations[3]["results_of_last_turn"]]
-        self.assertEqual(results[:3], ["not_a_page", "host_not_approved", "unknown tool"])
+        self.assertEqual(results[:3],
+                         ["not_a_page_use_read_file", "host_not_approved", "unknown tool"])
         self.assertTrue(results[3].startswith("invalid arguments"))
         self.assertEqual(results[4], "records_about_named_people_are_out_of_scope")
-        self.assertEqual(results[5], "example_link_is_not_on_that_page")
-        self.assertEqual(results[6], "records_about_named_people_are_out_of_scope")
-        self.assertEqual(results[7], "invalid arguments: kind")  # No categories yet.
+        self.assertEqual(results[5], "records_about_named_people_are_out_of_scope")
+        self.assertEqual(results[6], "invalid arguments: kind")  # No categories yet.
         self.assertEqual(len(self.upstream.urls()), 3)
 
     async def test_budgets_hold_although_run_limits_are_lifted(self) -> None:

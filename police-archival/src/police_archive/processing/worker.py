@@ -1,6 +1,6 @@
 """One-shot extraction process: a fresh interpreter with resource limits for every document.
 
-Usage: python -I -m police_archive.processing.worker <format> <input-file> <output-dir>
+Usage: python -I -m police_archive.processing.worker <format> <input-file> <output-dir> [preview]
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def apply_limits() -> None:
 def main() -> None:
     file_format, source, output_dir = FileFormat(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     apply_limits()
-    result = extract(file_format, source, output_dir)
+    result = extract(file_format, source, output_dir, preview=sys.argv[4:] == ["preview"])
     (output_dir / STATUS_FILE).write_text(
         json.dumps(
             {"status": result.status, "detail": result.detail, "outputs": result.outputs}

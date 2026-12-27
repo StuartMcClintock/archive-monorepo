@@ -6,12 +6,14 @@ import unittest
 import zipfile
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 from police_archive.documents.dates import extract_spans, verify_span
 from police_archive.documents.signature import FileFacts, SignatureRejected, identify
 from police_archive.models import ExtractionStatus, FileFormat
-from police_archive.processing.extract import extract, neutralize_cell
-from tests.support.documents import make_encrypted_pdf, make_pdf, make_xlsx
+from police_archive.processing import ocr
+from police_archive.processing.extract import PREVIEW_ROWS, extract, neutralize_cell
+from tests.support.documents import make_encrypted_pdf, make_pdf, make_scanned_pdf, make_xlsx
 
 
 class DateTests(unittest.TestCase):
@@ -97,9 +99,9 @@ class ExtractionTests(unittest.TestCase):
         self.out.mkdir()
         self.source = Path(directory.name) / "input.bin"
 
-    def run_extract(self, kind: FileFormat, data: bytes):  # type: ignore[no-untyped-def]
+    def run_extract(self, kind: FileFormat, data: bytes, preview: bool = False):  # type: ignore[no-untyped-def]
         self.source.write_bytes(data)
-        return extract(kind, self.source, self.out)
+        return extract(kind, self.source, self.out, preview)
 
     def test_pdf(self) -> None:
         result = self.run_extract(FileFormat.PDF, make_pdf("SYN-1 ALARM"))
@@ -108,6 +110,38 @@ class ExtractionTests(unittest.TestCase):
         blank = self.run_extract(FileFormat.PDF, make_pdf(""))
         self.assertEqual(blank.status, ExtractionStatus.UNSUPPORTED)
         self.assertIn("ocr", blank.detail or "")
+
+    def test_a_preview_recognizes_scans_and_reads_only_the_start(self) -> None:
+        def preview(data: bytes, seen: dict[int, tuple[str, int]]) -> tuple[str, str]:
+            with (mock.patch.object(ocr, "available", return_value=True),
+                  mock.patch.object(ocr, "read_pages", return_value=seen) as reader):
+                result = self.run_extract(FileFormat.PDF, data, preview=True)
+            self.asked = reader.call_args.args[1] if reader.called else None
+            return result.status.value, result.detail or ""
+
+        self.assertEqual(preview(make_pdf("SYN " * 20), {}), ("extracted", "pages:1"))
+        self.assertIsNone(self.asked)  # It has text of its own.
+        good = {0: ("08:01 NOISE", 91), 1: ("08:02 ALARM", 74), 2: ("~;|", 12)}
+        self.assertEqual(preview(make_scanned_pdf(5), good),
+                         ("extracted", "pages:5;ocr_confidence:74"))
+        self.assertEqual(self.asked, [0, 1, 2])
+        text = (self.out / "text.txt").read_text()
+        self.assertIn("08:02 ALARM", text)
+        self.assertNotIn("~;|", text)
+        for nothing in ({}, {0: ("~;|", 12)}):
+            self.assertEqual(preview(make_scanned_pdf(), nothing),
+                             ("unsupported", "pages:1;no_readable_text"))
+        self.assertEqual(preview(make_encrypted_pdf(), {}), ("rejected", "encrypted_pdf"))
+        rows = make_xlsx([[number] for number in range(PREVIEW_ROWS + 50)])
+        self.run_extract(FileFormat.XLSX, rows, preview=True)
+        self.assertEqual(len((self.out / "sheet-01.csv").read_text().split()), PREVIEW_ROWS)
+
+    @unittest.skipUnless(ocr.available(), "needs the language data of the processor image")
+    def test_real_text_recognition(self) -> None:
+        self.source.write_bytes(make_pdf("0815 NOISE COMPLAINT River Park"))  # Drawn, then read.
+        text, confidence = ocr.read_pages(self.source, [0])[0]
+        self.assertIn("NOISE COMPLAINT", text)
+        self.assertGreater(confidence, 60)
 
     def test_encrypted_and_malformed_pdf(self) -> None:
         result = self.run_extract(FileFormat.PDF, make_encrypted_pdf())

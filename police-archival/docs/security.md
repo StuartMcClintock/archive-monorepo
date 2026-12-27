@@ -80,7 +80,13 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
   A compromised instance could still forge observations. Keep automatic approvals off when in doubt.
 - **Subscription charges.** The application cannot see or cap paid credits on a plan.
 - **Personal data.** Masking is pattern-based and does not recognize names. Link labels, headings and
-  a short excerpt from each page are sent to the LLM provider.
+  a short excerpt from each page are sent to the LLM provider. The scout also sends up to 3,000 characters
+  from the start of up to 10 files per department, with the same masking, so names in them reach the provider.
+  Files whose link, page or first words are about named people, such as arrest logs, are not sent. The map holds
+  the model's description, and never the text.
+- **Text recognition.** To preview a scan, the processor draws its pages with PDFium and reads them with
+  Tesseract. Both are native code that handles hostile files, in the container without network, in a process that
+  can start neither programs nor threads. The collector does not use them.
 - **Approved sites can turn hostile.** Approval covers everything on that hostname.
 - **Dependencies.** Locked hashes stop silent replacement, not a flawed release.
 - **XML.** `openpyxl` uses hardened parsing when `defusedxml` is installed. It could not be locked

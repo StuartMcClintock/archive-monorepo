@@ -2,6 +2,11 @@
 ARG PYTHON_IMAGE
 FROM ${PYTHON_IMAGE}
 
+# Only the language data. The library that uses it is locked in requirements/processor.txt.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements/processor.txt /tmp/requirements.txt
 RUN python -m pip install --no-cache-dir --no-compile --require-hashes --only-binary :all: \
         -r /tmp/requirements.txt \
