@@ -29,11 +29,19 @@ python3 -m registry show TX1391000
 python3 -m registry draft TX1391000             # an entry for departments.yaml
 ```
 
-`check` makes a request to each listed website, up to three more ways if it fails, for 200 websites unless you
+`check` makes a request to each listed website, with one alternate www spelling if it fails, for 200 websites unless you
 pass `--limit`. It saves the results, so repeat it to continue with the next ones.
 
-**Run `check` before `draft`, and look at each site yourself before you approve it.** Many Census addresses are
+**Review unfamiliar websites in isolation before approval.** Many Census addresses are
 old. In a random sample, some lapsed town domains led to pornography and gambling sites.
+
+## Finder imports
+
+`python3 -m registry add-proposals data/finder/results/*.json` saves guesses locally in one offline rebuild.
+`python3 -m registry add-verifications data/verifications/*.json` applies EC2 reports offline.
+Neither approves anything by default. The separate `check` command makes direct HTTPS requests from your Mac
+for listed sites, validates the resolved addresses and pins a public destination at each redirect.
+See [discovery](../docs/discovery.md#on-the-instance) for the isolated verification workflow.
 
 ## How far to trust a website
 

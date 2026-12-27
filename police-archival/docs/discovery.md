@@ -4,7 +4,7 @@ Two agents work before the collector. Neither can approve anything, and neither 
 files that you add to the [registry](../registry/README.md), where you decide.
 
 ```
-registry: agencies without a website --> finder --> proposed websites --> check and approval in the registry
+registry: missing agencies --> finder --> offline import --> EC2 checks --> offline review
 registry: departments.yaml entry     --> scout  --> map of records    --> your review in the registry
 registry: updated entry              --> collector
 ```
@@ -52,19 +52,20 @@ the lookup service restarts. It is off (`null`), so only the provider's own limi
 
 ```sh
 mkdir -p data/finder/results                                          # On Linux, results/ owned by uid 10010
-python3 -m registry check --state TX                                  # first, so that dead addresses count as missing
 python3 -m registry missing --state TX --limit 50 > data/finder/agencies.json
 docker compose --profile anthropic-api up -d                          # the model broker, as for the collector
 docker compose run --rm finder find-websites --live $LLM              # In zsh, write ${=LLM}. --workers 4: four at a time
 python3 -m registry add-proposals data/finder/results/<run>.json
 ```
 
-`add-proposals` opens each proposed website again from your computer, and does not rely on what the finder claims:
+`add-proposals` is offline. It saves the original batches in `data/registry/finder/` and rebuilds the SQLite
+`finder_proposal` table from them. It adds eligible websites to `registry/findings.csv` as **proposed**.
+A shared host such as `sites.google.com`, an invalid address or an unknown agency stays in the raw table.
+A pending proposal never appears in a collection draft. Reimporting a run preserves decisions.
+If a source file is missing, the import stops. Use `registry update` separately to fetch federal sources.
 
-- It **drops** a website that does not answer or leads to an unrelated one.
-- It **approves** one only if the site answers, names the place and the state, and is a `.gov` domain that CISA's list
-  shows as registered to that city, county or agency, with no other agency of that name in the state.
-- Everything else stays **proposed** until you decide. A proposed website appears in no `draft`.
+The optional `registry check` command contacts listed websites from your computer. It is separate from both
+finder imports. The [EC2 workflow](#on-the-instance) below keeps all proposed website requests off your Mac.
 
 ## 2. Decide
 
@@ -75,8 +76,8 @@ python3 -m registry approve TX1391000 <url>            # one of them. An outside
 python3 -m registry reject TX1391000 <url>             # also for a wrong website from an official list
 ```
 
-Open the addresses yourself. The notes come from websites and the model, so treat them as claims. Decisions are kept in
-`registry/findings.csv`; commit it. The finder is not offered a rejected website again.
+Review evidence in an isolated environment. Treat titles and model notes as untrusted. Commit decisions in
+`registry/findings.csv`. The finder is not offered a rejected website again.
 
 ## 3. Map a department
 
@@ -120,17 +121,43 @@ After the finder finishes, leave the instance running. From the repository root 
 files with `./infra pull-findings police`. This verifies each file and leaves the registry unchanged. Keep the JSON
 files for the full record, including agencies where the finder found nothing.
 
-To import all downloaded runs for the first time, run the following on your Mac. This rechecks websites and
-rebuilds the local registry after each file. For later imports, pass only the new files to avoid repeated checks.
+**1. Import the proposals offline.** From the repository root on your Mac, run this once for all batches.
 
 ```sh
+(cd police-archival && python3 -m registry add-proposals data/finder/results/*.json)
+```
+
+**2. Verify on EC2.** The first deployment of this version needs the new host tools, Compose configuration and
+gateway image. Use `./infra update police` from your Mac after committing, then follow the normal attestation and
+`sudo archival authorize police` procedure on EC2. Confirm there is no running police job. From the EC2 terminal run
+
+```sh
+sudo archival check-findings police -- --live --workers 4
+sudo archival jobs
+sudo archival logs police
+```
+
+The verifier reads the same run files that were downloaded. It contacts only public HTTPS addresses, checks
+robots.txt and redirects, and uses no search or model credentials. It saves one report per finished batch
+in `/srv/archival/police/verifications/`. An interrupted batch restarts on the next run. Completed batches are
+skipped. Each report has the SHA-256 of its input, the run ID, the ordered agencies and URLs, and short
+observations. No page bodies are transferred. Failed checks leave their proposals available for review.
+
+**3. Bring the reports back.** From the repository root on your Mac, after the verification job finishes, run
+
+```sh
+./infra pull-findings police --checks
 cd police-archival
-for file in data/finder/results/*.json; do
-    python3 -m registry add-proposals "$file" || break
-done
+python3 -m registry add-verifications data/verifications/*.json
 python3 -m registry review
 ```
 
-For scout maps, copy the printed JSON into a file on your computer for `add-maps`. An instance that was set up
-before this feature needs `./infra bootstrap` once, for the new folder and the empty key files.
-`archival verify` looks only at running containers, so it does not test the finder's.
+The last two commands run offline. A mismatched batch, URL, agency or checksum stops the import. Reports
+update pending finder entries only. For optional automatic approvals, add `--approve-official` to
+`add-verifications` **only with reports you trust from your instance**. The checksum binds a report to its
+input and does not authenticate the author. Approval also requires a direct response at the original
+homepage, matching place and state evidence and a unique match to the cached CISA .gov registration.
+Redirects, failures and uncertain matches always need a person.
+
+For scout maps, copy the printed JSON into a file on your computer for `add-maps`.
+`archival verify` checks running services. It does not probe the short-lived finder or verifier containers.

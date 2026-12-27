@@ -50,6 +50,9 @@ class ComposeTests(unittest.TestCase):
                     named = source in COMPOSE["volumes"]
                     allowed = (r"^\./(config|docker)/[\w.-]+$|^\$\{(ARCHIVE_DIR:-\./data/archive"
                                r"|FINDER_DIR:-\./data/finder)\}$")
+                    if name == "verifier":
+                        allowed += (r"|^\$\{FINDER_DIR:-\./data/finder\}/results$"
+                                    r"|^\./data/verifications$")
                     self.assertTrue(named or re.match(allowed, source))
 
     def test_network_topology(self) -> None:
@@ -61,7 +64,8 @@ class ComposeTests(unittest.TestCase):
         # Chromium's only way out is the gateway, on a network that nothing else joins.
         self.assertEqual(SERVICES["browser"]["networks"], ["browse_internal"])
         self.assertIn("browse_internal", internal)
-        members = {name for name, item in SERVICES.items() if "browse_internal" in item.get("networks", [])}
+        members = {name for name, item in SERVICES.items()
+                   if "browse_internal" in item.get("networks", [])}
         self.assertEqual(members, {"browser", "gateway"})
         self.assertFalse({"volumes", "secrets"} & set(SERVICES["browser"]))
         gateway = SERVICES["gateway"]["networks"]
@@ -108,6 +112,16 @@ class ComposeTests(unittest.TestCase):
         self.assertIn(host, SERVICES)
         code = (ROOT / "src/police_archive/lookup/service.py").read_text()
         self.assertIn(f"port={port}", code)
+
+    def test_verifier_has_only_results_and_its_own_network(self) -> None:
+        service = SERVICES["verifier"]
+        self.assertEqual(service["networks"], ["verify_egress"])
+        self.assertFalse(any("verify_egress" in s.get("networks", [])
+                             for n, s in SERVICES.items() if n != "verifier"))
+        self.assertNotIn("secrets", service)
+        self.assertEqual({m.split(":/")[-1] for m in service["volumes"]},
+                         {"config/collection.yaml:ro", "config/deployment-attestation.yaml:ro",
+                          "data/results:ro", "data/checks"})
 
     def test_the_firewall_script_covers_every_network(self) -> None:
         script = (ROOT / "docker/egress-firewall.sh").read_text()
@@ -175,7 +189,8 @@ class ComposeTests(unittest.TestCase):
 
     def test_live_mode_is_off_by_default(self) -> None:
         for name in (
-            "gateway", "llm-openai-api", "llm-anthropic-cli", "collector", "finder", "lookup"
+            "gateway", "llm-openai-api", "llm-anthropic-cli", "collector", "finder", "lookup",
+            "verifier",
         ):
             value = SERVICES[name]["environment"]["POLICE_ARCHIVE_LIVE"]
             self.assertEqual(value, "${POLICE_ARCHIVE_LIVE:-}")
@@ -197,8 +212,10 @@ class ImageTests(unittest.TestCase):
                 self.assertNotRegex(text, r"curl|wget|ADD ")
 
     def test_chromium_keeps_its_sandbox(self) -> None:
-        for path in (*(ROOT / "src").rglob("*.py"), *(ROOT / "docker").iterdir(), ROOT / "compose.yaml"):
-            self.assertNotRegex(path.read_text(), r"no-sandbox|disable-setuid|disable-web-security", str(path))
+        files = [*(ROOT / "src").rglob("*.py"), *(ROOT / "docker").iterdir(), ROOT / "compose.yaml"]
+        for path in files:
+            self.assertNotRegex(path.read_text(),
+                                r"no-sandbox|disable-setuid|disable-web-security", str(path))
         profile = json.loads((ROOT / "docker/seccomp-chromium.json").read_text())
         self.assertEqual(profile["defaultAction"], "SCMP_ACT_ERRNO")
 
@@ -234,7 +251,7 @@ class ImageTests(unittest.TestCase):
         entry_points = {
             "gateway": "police_archive.gateway.app, police_archive.llm.broker, "
             "police_archive.network.egress_proxy, police_archive.browser.service, "
-            "police_archive.lookup.service",
+            "police_archive.lookup.service, police_archive.lookup.verify",
             "collector": "police_archive.cli",
             "processor": "police_archive.processing.service, police_archive.processing.worker",
         }

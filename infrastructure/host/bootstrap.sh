@@ -123,6 +123,7 @@ install -d -m 0755 -o root -g root $data/curriculum/config $data/police $data/po
 install -d -m 0755 -o 10001 -g 10001 $data/police/archive $data/police/quarantine   # the collector's user
 install -d -m 0755 -o root -g root $data/police/finder   # holds agencies.json, which only you edit
 install -d -m 0755 -o 10010 -g 10010 $data/police/finder/results   # the finder's user
+install -d -m 0700 -o 10011 -g 10011 $data/police/verifications
 install -d -m 0755 $data/police/previous   # what "archival data" sets aside
 install -d -m 0755 /opt/archival/releases /opt/archival/current
 for project in curriculum police; do

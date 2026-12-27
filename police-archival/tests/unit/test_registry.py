@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 
 import openpyxl
 import yaml
@@ -18,6 +20,8 @@ from police_archive.config import DepartmentsFile
 from police_archive.finder.models import AgencyList
 from police_archive.scout.models import DepartmentMap, FoundDocuments, OutsideHost
 from registry import build, check, findings, match, sources
+from registry import __main__ as cli
+from police_archive.finder.places import names_state
 
 COLUMNS = ["CENSUS_ID_PID6", "UNIT_NAME", "UNIT_TYPE", "CITY", "STATE", "WEB_ADDRESS",
            "POLITICAL_CODE_DESCRIPTION", "POPULATION", "COUNTY_AREA_NAME", "ACTIVE"]
@@ -132,6 +136,21 @@ class CheckTests(unittest.TestCase):
         ]:
             self.assertEqual(self.check({url: reply})["status"], expected, reply)
 
+    def test_local_checker_pins_every_hop_and_blocks_private_destinations(self) -> None:
+        reply = Mock(returncode=0, stdout=(check.MARK + "302 https://other.example/").encode())
+        public = (None, None, None, None, ("8.8.8.8", 443))
+        private = (None, None, None, None, ("10.0.0.1", 443))
+        with (patch("socket.getaddrinfo", side_effect=[[public], [private, public]]),
+              patch("subprocess.run", return_value=reply) as run):
+            self.assertEqual(check.fetch("https://city.example/")[0], 0)
+            run.assert_called_once()
+            command = run.call_args.args[0]
+            self.assertIn("city.example:443:8.8.8.8", command)
+            self.assertIn("=https", command)
+            self.assertNotIn("--location", command)
+            self.assertEqual(command[1], "--disable")
+            self.assertIn("--globoff", command)
+
     def test_tries_the_address_without_www_and_drops_the_query(self) -> None:
         bare = "https://huron.example.us/"
         result = self.check({bare: (200, bare + "main?session=1", "<title>Huron</title>")})
@@ -181,6 +200,44 @@ class BuildTests(unittest.TestCase):
         registry = build.Registry(self.folder)
         self.addCleanup(registry.close)
         return registry
+
+    def test_offline_import_preserves_exclusions_and_decisions(self) -> None:
+        registry = self.registry()
+        path = self.folder / "results.json"
+        def item(url: str) -> dict[str, str]:
+            return {"ori": "OH0220100", "url": url, "evidence_url": url}
+        site = "https://huronpolice.gov/"
+        batch = {"run_id": "20261225T121314Z-abcdef12", "schema_version": 1, "model": "m",
+                 "proposals": [item(site), item("https://sites.google.com/")]}
+        path.write_text(json.dumps(batch))
+        with (patch.multiple(cli, DATA=self.folder, FINDINGS=self.findings),
+              patch("subprocess.run", side_effect=AssertionError),
+              patch("urllib.request.urlopen", side_effect=AssertionError)):
+            cli._import_finder(registry, [path, path])
+            rows = findings.read(self.findings)
+            self.assertEqual([r["status"] for r in rows], ["proposed"])
+            findings.decide(rows, "OH0220100", [], "rejected")
+            findings.write(self.findings, rows)
+            cli._import_finder(registry, [path])
+            report = self.folder / "checks.json"
+            doc = {"schema_version": 1, "run_id": batch["run_id"],
+                   "checked_at": "2026-12-26T12:13:14Z",
+                   "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                   "checks": [{**i, "status": "failed"} for i in batch["proposals"]]}
+            report.write_text(json.dumps(doc))
+            cli._import_finder(registry, [report], checks=True, approve_official=True)
+            self.assertEqual(findings.read(self.findings)[0]["status"], "rejected")
+            for invalid in ({"source_sha256": "0" * 64}, {"checks": doc["checks"][::-1]}):
+                report.write_text(json.dumps({**doc, **invalid}))
+                with self.assertRaises(sources.SourceError):
+                    cli._import_finder(registry, [report], checks=True)
+            (self.folder / "raw/fbi_TX.json").unlink()
+            with self.assertRaisesRegex(sources.SourceError, "missing cached"):
+                cli._import_finder(registry, [path])
+            self.assertEqual(findings.read(self.findings)[0]["status"], "rejected")
+            db = build.Registry(self.folder)
+            self.addCleanup(db.close)
+            self.assertEqual(len(db.rows("SELECT * FROM finder_proposal")), 2)
 
     def test_search_and_coverage(self) -> None:
         registry = self.registry()
@@ -321,27 +378,38 @@ class ProposalTests(unittest.TestCase):
     """What the registry does with the finder's results, whatever those claim."""
 
     GOV = "https://www.huronohio.gov/"
-    PAGE = "<title>City of Huron</title><p>Huron, OH 44839</p>"
+    RUN = "20261225T121314Z-abcdef12"
 
-    def add(self, url: str = GOV, page: Any = PAGE, status: int = 200, final: str = "",
-            domains: Any = None, others: Any = ()) -> Any:
+    def add(self, url: str = GOV, title: str = "City of Huron", state: str = "OH",
+            ok: bool = True, final: str = "", domains: Any = None, others: Any = (),
+            approve: bool = True) -> str:
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "results.json"
-            path.write_text(json.dumps({"schema_version": 1, "model": "m", "proposals": [
-                {"ori": "1", "url": url, "evidence_url": url + "about", "title": "t",
-                 "basis": "=trust me", "names_place": True, "names_state": True}]}))
+            cache = Path(folder)
+            path = cache / (self.RUN + ".json")
+            item = {"ori": "OH0000001", "url": url, "evidence_url": url + "about",
+                    "basis": "=trust me", "names_place": True, "names_state": True}
+            batch = {"schema_version": 1, "model": "m", "run_id": self.RUN, "proposals": [item]}
+            path.write_text(json.dumps(batch))
             agencies = [{"ori": ori, "name": name, "type": "City", "state": "OH",
                          "match": "none"} for ori, name in
-                        [("1", "Huron Police Department"), *others]]
+                        [("OH0000001", "Huron Police Department"), *others]]
             owners = [domain("huronohio.gov", "City of Huron")] if domains is None else domains
             rows: list[Any] = []
-            counts = findings.add_proposals(
-                path, rows, agencies, owners, log=lambda _: None,
-                fetch=lambda address: (status, final or url, page))
-        self.assertEqual(sum(counts.values()), 1)
-        return rows[0]["status"] if rows else "dropped"
+            findings.add_proposals(batch, rows, {"OH0000001"})
+            self.assertEqual(rows[0]["status"], "proposed")
+            report = cache / "report.json"
+            report.write_text(json.dumps({
+                "schema_version": 1, "run_id": self.RUN,
+                "checked_at": "2026-12-26T12:13:14Z",
+                "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "checks": [{"ori": item["ori"], "url": url, "title": title, "state": state,
+                            "status": "ok" if ok else "failed", "redirected": bool(final),
+                            "final_url": final or url}]}))
+            findings.apply_checks(report, cache, rows, agencies, owners, approve)
+            return rows[0]["status"]
 
-    def test_a_registered_gov_domain_that_checks_out_is_approved(self) -> None:
+    def test_official_approval_requires_explicit_opt_in(self) -> None:
+        self.assertEqual(self.add(approve=False), "proposed")
         self.assertEqual(self.add(), "approved")
 
     def test_everything_less_certain_waits_for_a_person(self) -> None:
@@ -352,22 +420,22 @@ class ProposalTests(unittest.TestCase):
             "another state": {"domains": [domain("huronohio.gov", "City of Huron", state="SD")]},
             "a county": {"domains": [domain("huronohio.gov", "Huron County", "County")]},
             "a court": {"domains": [domain("huronohio.gov", "Huron Municipal Court")]},
-            "no state on the page": {"page": "<title>City of Huron</title>"},
-            "a placeholder": {"page": "<title>Huron: coming soon</title>Huron, OH 44839"},
-            "refused": {"status": 403, "page": ""},
+            "no state on the page": {"state": "TX"},
+            "a placeholder": {"title": "Huron: coming soon"},
+            "refused": {"ok": False},
             "a namesake": {"others": [("2", "Huron City Police Department")]},
         }.items():
             self.assertEqual(self.add(**case), "proposed", name)
 
-    def test_websites_that_fail_the_check_are_dropped(self) -> None:
-        self.assertEqual(self.add(status=404), "dropped")
-        self.assertEqual(self.add(url="https://huron.example.us/", page="<title>Casino</title>",
-                                  final="https://casino.example.com/"), "dropped")
+    def test_failures_and_redirects_remain_proposed(self) -> None:
+        self.assertEqual(self.add(ok=False), "proposed")
+        self.assertEqual(self.add(final="https://other.example/"), "proposed")
+        self.assertEqual(self.add(final=self.GOV), "proposed")
 
     def test_state_names(self) -> None:
         for text, state, expected in [("Reno, TX", "TX", True), ("Reno, Nevada", "TX", False),
                                       ("West Virginia", "VA", False), ("in or out", "OR", False)]:
-            self.assertIs(check.names_state(text, state), expected, text)
+            self.assertIs(names_state(text, state), expected, text)
 
     def test_text_from_websites_is_made_harmless(self) -> None:
         self.assertEqual(findings.clean("=HYPERLINK(1)\x1b[2J\n x"), "HYPERLINK(1) [2J x")

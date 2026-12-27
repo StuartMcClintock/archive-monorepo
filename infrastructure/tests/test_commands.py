@@ -283,6 +283,9 @@ class RemoteTests(Commands):
         args = self.sandbox.requests()[-1]["arguments"]
         self.assertEqual(args[args.index("--target") + 1], INSTANCE)
         self.assertIn("AWS-StartInteractiveCommand", args)
+        text = self.infra("pull-findings", "police", "--checks", answers=ready(ssm__start_session=["FINDER 0\nEND-FINDER\n"]))
+        self.assertIn("0 website checks", text)
+        self.assertIn("/srv/archival/police/verifications", self.sandbox.requests()[-1]["arguments"][-1])
         self.assertIn("no finder output", self.infra("pull-findings", "police", code=1, answers=ready(ssm__start_session=["session ended"])))
 
     def test_arguments(self):

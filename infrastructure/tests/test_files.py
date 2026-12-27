@@ -124,6 +124,15 @@ class ComposeTests(unittest.TestCase):
             config, release = merged_compose(project, rules["folder"], VARIABLES[project])
             self.assertEqual(host_core.compose_problems(project, config, release, 2), [], project)
 
+    def test_verifier_cannot_share_networks_or_modify_finder_results(self):
+        config, release = merged_compose("police", "police-archival", VARIABLES["police"])
+        verifier = config["services"]["verifier"]
+        config["services"]["lookup"]["networks"]["verify_egress"] = {}
+        next(m for m in verifier["volumes"] if m["target"] == "/data/results")["read_only"] = False
+        problems = " ".join(host_core.compose_problems("police", config, release, 2))
+        self.assertIn("dedicated network", problems)
+        self.assertIn("unexpected verification mounts", problems)
+
     def test_without_the_overrides_the_checks_would_object(self):
         """Shows that the policy sees the problems which the overrides solve."""
         config, release = merged_compose("curriculum", "curriculum-archival", VARIABLES["curriculum"])

@@ -1,17 +1,19 @@
 """What agents and people found, and what was decided about it.
 
 Agents only add rows with the status "proposed". Such a row is used for nothing until a person
-approves it, or, for a website, until every condition of `_official` holds. The file is in Git, so
-each decision has a history. Titles and notes come from websites and models: they are shown, and
-never decide anything.
+approves it or explicitly applies verified official registrations. The file is tracked in Git.
+Treat the model's notes and all website text as untrusted.
 """
 
 import csv
 import datetime
+import hashlib
 import json
+import re
 
-from registry import check, match
+from registry import match
 from registry.sources import SourceError
+from src.police_archive.network.url_policy import PolicyError, host_of, normalize_url
 
 FIELDS = ["ori", "url", "use", "status", "evidence_url", "found_by", "checked_on", "note"]
 USES = [
@@ -102,35 +104,108 @@ def _official(agency, host, domains, agencies):
     return f"{name} is registered to {organization}, {row['State']}"
 
 
-def add_proposals(path, rows, agencies, domains, log=print, fetch=check.fetch):
-    """Check each proposed website again. Approve the certain ones and drop those that fail."""
-    data = _load(path, ["proposals", "model"])
-    known = {agency["ori"]: agency for agency in agencies}
-    domains = {row["Domain name"].lower(): row for row in domains}
-    counts = dict.fromkeys(["approved", "proposed", "dropped"], 0)
+RUN = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
+MAX_BATCH = 64 * 1024 * 1024
+
+
+def _batch_file(path, field):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BATCH:
+        raise SourceError(f"missing or unsafe file: {path.name}")
+    data = _load(path, ["run_id", field])
+    if (not isinstance(data["run_id"], str) or not RUN.fullmatch(data["run_id"])
+            or not isinstance(data[field], list) or len(data[field]) > 5000):
+        raise SourceError(f"invalid batch: {path.name}")
+    return data
+
+
+def load_batch(path):
+    data = _batch_file(path, "proposals")
+    if not isinstance(data.get("model"), str):
+        raise SourceError(f"missing model: {path.name}")
     for item in data["proposals"]:
-        agency, site = known.get(item["ori"]), match.website(item["url"])
-        if not agency or not site:
-            counts["dropped"] += 1
-            log(f"dropped {clean(item['ori'])}: unknown agency or unusable address")
+        if not isinstance(item, dict) or not all(
+                isinstance(item.get(k), str) for k in ("ori", "url", "evidence_url")):
+            raise SourceError(f"invalid proposal: {path.name}")
+    return data
+
+
+def _eligible(item):
+    """Only a canonical HTTPS homepage, with evidence on that host, can be approved."""
+    try:
+        url = normalize_url(item["url"])
+        evidence = normalize_url(item["evidence_url"])
+    except PolicyError:
+        return False
+    return (item["url"] == f"https://{host_of(url)}/" and host_of(url) == host_of(evidence)
+            and bool(match.website(url)) and bool(match.website(evidence)))
+
+
+def add_proposals(data, rows, known):
+    """Offline only. Findings are candidates. Keep all originals in finder_proposal."""
+    counts = dict.fromkeys(["proposed", "excluded", "unchanged"], 0)
+    for item in data["proposals"]:
+        if item["ori"] not in known or not _eligible(item):
+            counts["excluded"] += 1
             continue
-        place = match.split_kind(match.place_of(agency["name"]))[0]
-        result = check.verify(site[0], [place], agency["state"], fetch)
-        if result["status"] in ("elsewhere", "unreachable"):
-            counts["dropped"] += 1
-            log(f"dropped {agency['ori']} {site[1]}: {result['status']}")
+        if _add(rows, item["ori"], item["url"], "website", "proposed", item["evidence_url"],
+                f"finder, {data['model']}", f"unchecked. Finder: {clean(item.get('basis'), 180)}"):
+            rows[-1]["checked_on"] = ""
+            counts["proposed"] += 1
+        else:
+            counts["unchanged"] += 1
+    return counts
+
+
+def apply_checks(path, cache, rows, agencies, domains, approve_official=False):
+    """Match a report to the original batch. No report can change an operator decision."""
+    report = _batch_file(path, "checks")
+    try:
+        checked = datetime.datetime.strptime(report["checked_at"], "%Y-%m-%dT%H:%M:%SZ")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise SourceError(f"invalid verification date: {path.name}") from exc
+    source = cache / (report["run_id"] + ".json")
+    batch = load_batch(source)
+    if (report.get("source_sha256") != hashlib.sha256(source.read_bytes()).hexdigest()
+            or batch["run_id"] != report["run_id"]
+            or len(batch["proposals"]) != len(report["checks"])):
+        raise SourceError(f"report does not match the imported batch: {path.name}")
+    known = {a["ori"]: a for a in agencies}
+    owners = {d["Domain name"].lower(): d for d in domains}
+    pending = {(r["ori"], r["url"]): r for r in rows if r["status"] == "proposed"
+               and r["use"] == "website" and r["found_by"].startswith("finder, ")}
+    counts = dict.fromkeys(["approved", "review", "unchanged"], 0)
+    for item, result in zip(batch["proposals"], report["checks"]):
+        if (not isinstance(result, dict) or result.get("ori") != item["ori"]
+                or result.get("url") != item["url"] or result.get("status") not in ("ok", "failed")
+                or not isinstance(result.get("title", ""), str)
+                or not isinstance(result.get("final_url", ""), str)):
+            raise SourceError(f"invalid or mismatched verification: {path.name}")
+        site = match.website(item["url"])
+        row = pending.get((item["ori"], site[0])) if site else None
+        if not row or item["ori"] not in known or not _eligible(item):
+            counts["unchanged"] += 1
             continue
-        final = match.website(result["final_url"])
-        proof = _official(agency, final[1], domains, agencies)
-        certain = proof and result["status"] == "confirmed" and result["names_state"]
-        status = "approved" if certain else "proposed"
-        state = "names the state" if result["names_state"] else "does not name the state"
-        note = "; ".join([f"check: {result['status']}, {state}", *([proof] if proof else []),
-                          f"title: {clean(result['title'], 80)}",
-                          f"finder: {clean(item.get('basis'), 120)}"])
-        if _add(rows, agency["ori"], final[0], "website", status, item["evidence_url"],
-                f"finder, {data['model']}", note):
-            counts[status] += 1
+        agency = known[item["ori"]]
+        title = clean(result.get("title"), 200)
+        final = result.get("final_url", "")
+        proof = _official(agency, site[1], owners, agencies) if site[1].endswith(".gov") else None
+        place = _own_name(agency["name"])
+        named = len(place) > 2 and place in match.key(match.clean(title + " " + site[1]))
+        # A redirect, placeholder, query or a different state always requires review.
+        certain = (result["status"] == "ok" and proof and named and title
+                   and result.get("state") == agency["state"] and final == site[0]
+                   and final == f"https://{site[1]}/" and result.get("redirected") is False
+                   and not re.search("maintenance|coming soon|for sale|not found|^index of",
+                                     title, re.I))
+        row["note"] = clean(f"EC2: {result['status']}. "
+                            f"{proof if certain else 'review required'}. "
+                            f"Title: {title}. Final: {final}. Finder: {clean(item.get('basis'))}")
+        row["checked_on"] = checked.date().isoformat()
+        if approve_official and certain:
+            row["status"] = "approved"
+            counts["approved"] += 1
+        else:
+            counts["review"] += 1
     return counts
 
 

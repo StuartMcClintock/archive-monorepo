@@ -161,6 +161,8 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | E | `sudo archival collect <project> -- <options>` | **Real collection**, in the background |
 | E | `sudo archival scout police -- <options>` | Maps where departments publish records, in the background. Contacts real websites |
 | E | `sudo archival find police -- <options>` | Searches the web for missing department websites, in the background. `--search free` uses the free searches in turn, and `--search <name>` one of them |
+| E | `sudo archival check-findings police -- --live --workers 4` | Verify finder homepages from an isolated container, without search or model keys |
+| M | `./infra pull-findings police --checks` | Download verification reports to `police-archival/data/verifications/` |
 | E | `sudo archival findings police [name]` | Lists what these two left, or prints one file |
 | E | `sudo archival stop-jobs` | Ends collections cleanly |
 | E | `sudo archival --help` | Everything else |
@@ -176,8 +178,10 @@ It uses the Session Manager plugin to copy the JSON files from `/srv/archival/po
 any new files. Run it again to pick up later runs. Identical files are left alone. If a local file differs,
 inspect it and move it aside before retrying. The command leaves all files on EC2 in place.
 
-The [separate registry import](../police-archival/docs/discovery.md#on-the-instance) visits the proposed websites
-from your Mac and updates the local database.
+Both [registry imports](../police-archival/docs/discovery.md#on-the-instance) run offline. Use
+`sudo archival check-findings police -- --live` on the instance to visit proposed websites with the same
+network controls as the finder. The verifier reads finder results through a read-only mount and writes
+reports to a separate directory. Use `./infra pull-findings police --checks` to bring those reports back.
 
 ### Automatic stop
 

@@ -149,6 +149,11 @@ class LookupCore:
         url = self._known.get(result)
         if url is None:
             raise LookupFailure("unknown_result", "only results of a search can be opened")
+        return await self.fetch_page(url)
+
+    async def fetch_page(self, address: str) -> tuple[dict[str, object], bytes]:
+        """Shared with the standalone verifier. No route exposes this to a finder."""
+        url = normalize_url(address)
         redirects: list[str] = []
         while True:
             await self._check_robots(url)

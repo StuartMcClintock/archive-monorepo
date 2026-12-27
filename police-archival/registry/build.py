@@ -39,6 +39,10 @@ CREATE TABLE website (
   checked_on TEXT, title TEXT,
   PRIMARY KEY (ori, rank)
 );
+CREATE TABLE finder_proposal (
+  run_id TEXT NOT NULL, position INTEGER NOT NULL, ori TEXT NOT NULL, url TEXT NOT NULL,
+  evidence_url TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY (run_id, position)
+);
 CREATE TABLE finding (           -- registry/findings.csv: see findings.py
   ori TEXT NOT NULL REFERENCES agency, url TEXT NOT NULL, host TEXT NOT NULL, use TEXT NOT NULL,
   status TEXT NOT NULL, evidence_url TEXT NOT NULL, found_by TEXT NOT NULL, checked_on TEXT,
@@ -94,9 +98,9 @@ def check_websites(folder=DATA, state=None, limit=200, again=False, log=print):
     build(folder, log=log)
 
 
-def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print):
+def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print, *, offline=False):
     """Rebuild the database. The old one is replaced only if everything succeeds."""
-    records = sources.download(folder / "raw", refresh, log)
+    records = sources.download(folder / "raw", refresh, log, offline=offline)
     agencies = sources.read_agencies(folder / "raw")
     units = sources.read_governments(folder / "raw")
     domains = sources.read_domains(folder / "raw")
@@ -118,6 +122,12 @@ def build(folder=DATA, findings_path=FINDINGS, refresh=False, log=print):
             database.executemany(
                 "INSERT INTO finding VALUES (:ori, :url, :host, :use, :status, :evidence_url, "
                 ":found_by, :checked_on, :note)", found)
+            # Preserve even ineligible guesses without making them usable websites.
+            for path in sorted((folder / "finder").glob("*.json")):
+                batch = findings.load_batch(path)
+                database.executemany("INSERT INTO finder_proposal VALUES (?,?,?,?,?,?)", (
+                    (batch["run_id"], i, item["ori"], item["url"], item["evidence_url"],
+                     batch["model"]) for i, item in enumerate(batch["proposals"])))
             decided = {}
             for row in found:
                 decided.setdefault(row["ori"], []).append(row)

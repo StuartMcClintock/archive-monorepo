@@ -39,19 +39,26 @@ print("END-FINDER")
 """
 
 
-def parameters():
-    command = shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT, REMOTE, NAME, str(LIMIT)])
+def parameters(checks=False):
+    folder = "/srv/archival/police/verifications" if checks else REMOTE
+    command = shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT, folder, NAME, str(LIMIT)])
     return json.dumps({"command": [command]})
 
 
-def verify_file(name, digest, payload):
+def verify_file(name, digest, payload, checks=False):
     with gzip.GzipFile(fileobj=io.BytesIO(base64.b64decode(payload, validate=True))) as stream:
         data = stream.read(LIMIT + 1)
     if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{name} failed checksum or size verification")
     doc = json.loads(data.decode("utf-8"))
     if (not isinstance(doc, dict) or doc.get("schema_version") != 1 or doc.get("run_id") != name[:-5]
-            or not isinstance(doc.get("model"), str) or not isinstance(doc.get("proposals"), list)
+            or not isinstance(doc.get("checks" if checks else "proposals"), list)):
+        raise ValueError(f"wrong file type or run: {name}")
+    if checks:
+        if not re.fullmatch("[a-f0-9]{64}", str(doc.get("source_sha256"))):
+            raise ValueError(f"missing source checksum: {name}")
+        return data, len(doc["checks"]), 0
+    if (not isinstance(doc.get("model"), str)
             or not isinstance(doc.get("not_found"), list)):
         raise ValueError(f"{name} is not a finder result for this run")
     for item in doc["proposals"]:
@@ -63,7 +70,7 @@ def verify_file(name, digest, payload):
     return data, len(doc["proposals"]), len(doc["not_found"])
 
 
-def receive(stream, destination):
+def receive(stream, destination, checks=False):
     # Session Manager adds a greeting and a goodbye. Require a complete, counted transfer between them.
     for line in stream:
         header = re.fullmatch(rb"FINDER ([0-9]+)", line.strip())
@@ -84,7 +91,7 @@ def receive(stream, destination):
             if name in seen:
                 raise ValueError(f"duplicate result {name}")
             seen.add(name)
-            data, found, absent = verify_file(name, parts[1].decode("ascii"), parts[2])
+            data, found, absent = verify_file(name, parts[1].decode("ascii"), parts[2], checks)
             proposals += found
             missing += absent
             target = destination / name
@@ -102,15 +109,21 @@ def receive(stream, destination):
             # Atomic publication, even if another pull has created the same file in the meantime.
             os.link(Path(staging) / name, destination / name)
     print(f"Verified {count} files ({len(saved)} new, {count - len(saved)} unchanged) in {destination}")
+    if checks:
+        print(f"{proposals} website checks. The registry is unchanged.")
+        return
     print(f"{proposals} proposals, {missing} not found across all runs. The registry is unchanged.")
 
 
 if __name__ == "__main__":
+    checks = sys.argv[-1] == "--checks"
+    if checks:
+        sys.argv.pop()
     if sys.argv[1:] == ["parameters"]:
-        print(parameters())
+        print(parameters(checks))
     elif len(sys.argv) == 3 and sys.argv[1] == "verify":
         try:
-            receive(sys.stdin.buffer, Path(sys.argv[2]))
+            receive(sys.stdin.buffer, Path(sys.argv[2]), checks)
         except (OSError, EOFError, ValueError, RecursionError, zlib.error) as exc:
             sys.exit(f"error: {exc}")
     else:

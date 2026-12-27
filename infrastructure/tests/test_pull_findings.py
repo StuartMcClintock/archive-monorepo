@@ -48,6 +48,16 @@ class FinderTransfer(unittest.TestCase):
         self.assertIn("1 unchanged", self.receive(self.export()))
         self.assertEqual(list(self.destination.iterdir()), [self.target])
 
+    def test_verifications_are_a_separate_transfer(self):
+        self.file.write_text(json.dumps({"schema_version": 1, "run_id": self.file.stem,
+                                         "source_sha256": "a" * 64, "checks": []}))
+        transfer = self.export()
+        with self.assertRaises(ValueError):
+            self.receive(transfer)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pull_findings.receive(io.BytesIO(transfer), self.destination, checks=True)
+        self.assertEqual(self.file.read_bytes(), self.target.read_bytes())
+
     def test_existing_file_is_preserved(self):
         self.destination.mkdir()
         self.target.write_text("my copy")

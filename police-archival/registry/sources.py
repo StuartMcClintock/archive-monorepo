@@ -46,7 +46,7 @@ def files():
     return listed + [(f"fbi_{state}.json", FBI.format(state=state)) for state in STATES]
 
 
-def download(folder, refresh=False, log=print):
+def download(folder, refresh=False, log=print, *, offline=False):
     """Fetch missing files, or all of them. Return one provenance record per file."""
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -54,6 +54,8 @@ def download(folder, refresh=False, log=print):
         name, url = item
         path, note = folder / name, folder / (name + ".source.json")
         if refresh or not (path.exists() and note.exists()):
+            if offline:
+                raise SourceError(f"missing cached source {name}. Run registry update first")
             log(f"downloading {url}")
             _fetch(url, path, note)
         return json.loads(note.read_text())

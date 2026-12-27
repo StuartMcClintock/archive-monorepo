@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Runs the archival applications on this EC2 host. Installed by bootstrap.sh. Needs root: sudo archival <command>
 
-Nothing here contacts a source website except "archival collect", "scout" and "find", which you type yourself on the instance.
+Nothing here contacts a source website except "archival collect", "scout", "find" and "check-findings", which you type yourself on the instance.
 """
 import argparse
 import getpass
@@ -109,7 +109,7 @@ def containers(project=None, jobs=False):
     found = [json.loads(line) for line in run("docker", "ps", "--no-trunc", "--format", "{{json .}}", *filters).stdout.splitlines()]
     if not jobs:
         return found
-    services = {(p["compose_name"], p[name]) for p in PROJECTS.values() for name in ("job_service", "finder_service") if name in p}
+    services = {(p["compose_name"], p[name]) for p in PROJECTS.values() for name in ("job_service", "finder_service", "verifier_service") if name in p}
 
     def label(item, name):
         return dict(part.partition("=")[::2] for part in item["Labels"].split(",")).get(f"com.docker.compose.{name}")
@@ -400,6 +400,17 @@ def find(args):
     start_job(args, "finder_service", "find-websites")
 
 
+def check_findings(args):
+    """Recheck the finder websites from a separate container, without a model or keys."""
+    if args.project != "police":
+        raise Refused("only police has finder results")
+    if "--live" not in args.arguments:
+        raise Refused("checking websites requires an explicit --live")
+    if not any((DATA / "police/finder/results").glob("*.json")):
+        raise Refused("no finder results to verify")
+    start_job(args, "verifier_service", "police_archive.lookup.verify")
+
+
 def findings(args):
     """List what the finder and the scout left, or print one file to copy into the registry on your Mac."""
     need_volume()
@@ -433,7 +444,7 @@ def start_job(args, service, command):
         raise Refused("a job of the other project is running, and memory is limited. Add --alongside to run both")
     if not containers(project):
         raise Refused(f"the services are not running: sudo archival up {project}")
-    model, values = _model(project, args.model)
+    model, values = (None, {}) if service == "verifier_service" else _model(project, args.model)
     if values and not any(word.startswith(("--llm-provider", "--llm-backend")) for word in args.arguments):
         if not _is_running(_service(values), [item["Names"] for item in containers(project)]):
             raise Refused(f"the service of the model {model} is not running: sudo archival up {project}. If it is not built: sudo archival build {project}")
@@ -442,7 +453,7 @@ def start_job(args, service, command):
     if left < 10:
         raise Refused(f"jobs are ended in {max(0, left)} minutes. Extend the runtime first: sudo archival extend 2h")
     name = f"archival-job-{project}-{datetime.now(timezone.utc):%Y%m%dt%H%M%S}"
-    alone = ["--no-deps"] if service == "job_service" else []   # the finder starts its lookup service. The others are running already
+    alone = ["--no-deps"] if service != "finder_service" else []   # the finder starts its lookup service. The others are running already
     compose(project, "--profile", "*", "run", "--detach", *alone, "-T", "--name", name, rules[service], command, *args.arguments, extra=values)
     _watch_start(project, name)
     print(f"started {name}{f' with the model {model}' if model else ''}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}\n  sudo archival jobs\n  sudo archival stop-jobs")
@@ -456,6 +467,9 @@ def _watch_start(project, name):
         done = run("docker", "logs", "--tail", "40", name, check=False)
         text = printable(done.stdout + done.stderr).strip()
         status = run("docker", "ps", "--all", "--filter", f"name=^{name}$", "--format", "{{.Status}}", check=False).stdout.strip()
+        if status.startswith("Exited (0)") and "verification complete" in text:
+            print("website verification complete")
+            return
         if status.startswith("Exited"):
             raise Refused(f"the job has already ended, {status}:\n{text}")
         if "at the same time: " in text:   # police-archival/src/police_archive/cli.py prints it after all checks
@@ -840,6 +854,7 @@ def main():
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--services", action="store_true", help="the services instead of the latest job")
     add("models", show_models).add_argument("name", nargs="?", help="make this one the default")
+    add("check-findings", check_findings).set_defaults(alongside=False)
     add("findings", findings).add_argument("name", nargs="?")
     for name, handler in (("up", up), ("collect", collect), ("scout", scout), ("find", find)):   # all but up pass everything after "--" to the application
         command = add(name, handler)
@@ -868,7 +883,7 @@ def main():
     own, separator, passed_on = _split(sys.argv[1:])
     args = parser.parse_args(own)
     args.arguments = passed_on
-    if separator and args.command not in ("collect", "scout", "find", "compose"):
+    if separator and args.command not in ("collect", "scout", "find", "check-findings", "compose"):
         parser.error(f'"{args.command}" takes nothing after "--"')
     if os.geteuid():
         raise Refused("run it with sudo")
