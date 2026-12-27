@@ -252,7 +252,9 @@ async def _collect(args: argparse.Namespace) -> int:
     services = await _preflight(configuration, args.attestation, llm)
     print(f"  departments at the same time: {workers}", flush=True)
     no_limits = configuration.settings.run.no_limits if args.limits is None else not args.limits
-    print(f"work limits: {'OFF, so model use has almost no ceiling' if no_limits else 'on'}")
+    ceiling = configuration.settings.run.token_ceiling
+    tokens = f"at most {ceiling:,} tokens" if ceiling else "no token ceiling"
+    print(f"work limits: {f'OFF, {tokens} per department' if no_limits else 'on'}")
     model = RunModel(
         services.broker,
         llm,
