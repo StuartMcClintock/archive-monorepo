@@ -167,7 +167,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | E | `sudo archival stop-jobs` | Ends collections cleanly |
 | E | `sudo archival --help` | Everything else |
 
-When the sign-in expires, commands end with code 10 and tell you to run `aws login --profile archival`. What was already running on the
+When the sign-in expires or is too old, commands end with code 10 and tell you how to sign in again. Expect that after 12 hours. What was already running on the
 instance goes on. Repeat the command, or look at `./infra status`.
 
 ### Bring finder results back to your Mac

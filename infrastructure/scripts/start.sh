@@ -16,8 +16,13 @@ case $state in
 esac
 aws_call ec2 wait instance-running --instance-ids "$InstanceId" >/dev/null
 wait_for_ssm 60 || die "running, but not connected to Systems Manager. The automatic stop cannot be confirmed. If this does not change: ./infra stop"
-run_on_instance "runtime" 60 <<'SCRIPT'
+code=0
+run_on_instance "runtime" 60 <<'SCRIPT' || code=$?
 if [ -x /usr/local/sbin/archival ]; then exec /usr/local/sbin/archival runtime; fi
 systemctl is-active --quiet archival-autostop.timer || { echo "the automatic stop is NOT active: ./infra stop" >&2; exit 1; }
 echo "the automatic stop is active, but the setup is not completed: ./infra bootstrap"
 SCRIPT
+if [[ $code != 0 ]]; then
+    note "The instance is running and is being charged, but its automatic stop was not confirmed. Check with ./infra runtime, or end it with ./infra stop"
+    exit "$code"
+fi
