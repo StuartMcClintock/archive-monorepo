@@ -1,6 +1,7 @@
 """python3 -m registry: list US law enforcement agencies and their official websites."""
 
 import argparse
+import csv
 import json
 import sys
 import tempfile
@@ -118,12 +119,19 @@ def _approve_all(registry, state, result):
         print(f"{outside} outside host(s) left: approve these by name, with approve ORI URL")
 
 
-def _maps(registry, state, kind):
+def _maps(registry, state, kind, as_csv):
     names = {row["ori"]: row for row in registry.rows("SELECT ori, name, state FROM agency")}
     maps = [(ori, found) for ori, found in findings.read_maps(MAPS).items()
             if ori in names and state in (None, names[ori]["state"])]
     # Records that disappear from the website come first.
     maps.sort(key=lambda item: not any(d["keeps_only_recent"] for d in item[1]["documents"]))
+    if as_csv:
+        writer = csv.DictWriter(sys.stdout, findings.SERIES, lineterminator="\n")
+        writer.writeheader()
+        for ori, found in maps:
+            writer.writerows(row for row in findings.series(ori, names[ori], found)
+                             if kind in (None, row["kind"]))
+        return
     for ori, found in maps:
         lines = findings.summarize(found, kind)
         if lines or not kind:
@@ -186,7 +194,9 @@ def main(arguments=None):
                                   help="with --all: only what the EC2 check rated so")
     seen = commands.add_parser("maps", help="which records the scout saw, and where")
     seen.add_argument("--state", type=str.upper)
-    seen.add_argument("--kind", help="such as use_of_force or stop_data")
+    seen.add_argument("--kind", help="calls_for_service or other")
+    seen.add_argument("--csv", action="store_true", dest="as_csv",
+                      help="one row for each series of records, to sort them into types")
     entry = commands.add_parser("draft", help="print departments.yaml entries to review")
     entry.add_argument("ori", nargs="+")
     options = vars(parser.parse_args(arguments))

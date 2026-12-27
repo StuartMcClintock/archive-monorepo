@@ -9,14 +9,17 @@ from pydantic import BaseModel, Field
 from police_archive.agent.tools import LinkId, ListLinks, PageId
 from police_archive.models import Strict
 
-DocumentKind = Literal[
-    "calls_for_service", "crime_statistics", "annual_report", "use_of_force", "stop_data",
-    "policy_manual", "complaints", "surveillance_technology", "military_equipment",
-    "other_records",
-]
+# Deliberately no categories besides call logs. The scout names what it sees, and people classify
+# the results of many departments afterwards.
+DocumentKind = Literal["calls_for_service", "other"]
 DOCUMENT_KINDS: tuple[str, ...] = get_args(DocumentKind)
 Access = Literal["files", "table_on_page", "search_form", "login", "dashboard", "unknown"]
 Updates = Literal["daily", "weekly", "monthly", "quarterly", "yearly", "irregular", "unknown"]
+ArchiveGap = Literal["likely", "possible", "unlikely", "unknown"]
+SeriesName = Annotated[str, Field(
+    min_length=3, max_length=200,
+    description="A short, specific name for this series of records, close to the website's words.",
+)]
 
 
 class OpenPage(Strict):
@@ -32,10 +35,21 @@ class SetPolicePage(Strict):
 
 
 class RecordDocuments(Strict):
-    """Record that an opened page publishes one kind of record, with a typical link from it."""
+    """Record that an opened page publishes one series of records, with a typical link from it."""
 
     page_id: PageId
     kind: DocumentKind
+    name: SeriesName
+    description: Annotated[str, Field(
+        max_length=600, description="What the records are and what they contain, as far as seen.")]
+    historical_interest: Annotated[str, Field(
+        max_length=600,
+        description="What a historian could learn about the community, and about the department.",
+    )]
+    archive_gap: Annotated[ArchiveGap, Field(
+        description="How likely it is that general web archives do not have these records.")]
+    archive_gap_reason: Annotated[str, Field(
+        max_length=600, description="What about the website suggests that.")]
     example_link: Annotated[LinkId | None, Field(description="A typical link on that page.")] = None
     access: Annotated[Access, Field(description="How the records are offered.")] = "unknown"
     updates: Annotated[Updates, Field(description="How often new ones appear.")] = "unknown"
@@ -49,6 +63,7 @@ class NoteOutsideHost(Strict):
 
     link_id: LinkId
     kind: DocumentKind
+    name: SeriesName
 
 
 class Finish(Strict):

@@ -47,9 +47,15 @@ def records(seen: dict[str, Any]) -> list[Any]:
     ]
 
 
-def record(kind: str, text: str, **more: Any) -> Any:
+def series(name: str, kind: str = "other") -> dict[str, str]:
+    return {"kind": kind, "name": name, "description": "Reports.\x1b[2J",
+            "archive_gap": "likely", "historical_interest": "Shows practice.",
+            "archive_gap_reason": "Removed after a month."}
+
+
+def record(name: str, text: str, kind: str = "other", **more: Any) -> Any:
     return lambda seen: [("record_documents", {
-        "page_id": seen["current_page"]["id"], "kind": kind,
+        "page_id": seen["current_page"]["id"], **series(name, kind),
         "example_link": link_id(seen, text), "access": "files", **more,
     })]
 
@@ -78,23 +84,36 @@ class ScoutTests(OfflineCase):
     async def test_a_whole_survey(self) -> None:
         (found,) = await self.scout(
             police, records,
-            record("calls_for_service", "November 2", updates="daily"),
-            record("use_of_force", "2019"),
+            record("Daily call logs", "November 2", "calls_for_service", updates="daily"),
+            record("Call logs", "December 1", "calls_for_service"),  # The same series.
+            record("Use of force reports", "2019"),
+            record("use of force REPORTS", "2023"),
+            record("Yearly force review", "2023"),  # Another series on the same page.
             lambda seen: [
                 ("note_outside_host", {
-                    "link_id": link_id(seen, "Traffic stop"), "kind": "stop_data"}),
+                    "link_id": link_id(seen, "Traffic stop"), "kind": "other",
+                    "name": "Traffic stops"}),
+                ("note_outside_host", {
+                    "link_id": link_id(seen, "Traffic stop"), "kind": "other",
+                    "name": "Stop demographics"}),
                 ("finish", {"summary": "done"}),
             ],
         )
         self.assertEqual((found.status, found.stop_reason), ("mapped", "finished"))
         self.assertEqual(found.police_page, f"{SITE}/police")
-        calls, force = found.documents
+        calls, force, review = found.documents
         self.assertEqual((calls.kind, calls.page_url), ("calls_for_service", f"{SITE}/pd/rec"))
+        self.assertEqual((calls.name, len(calls.examples)), ("Daily call logs", 2))
+        self.assertEqual((force.kind, force.name, len(force.examples), force.archive_gap),
+                         ("other", "Use of force reports", 2, "likely"))
+        self.assertEqual(force.description, "Reports. [2J")
+        self.assertEqual(review.name, "Yearly force review")
         self.assertTrue(calls.keeps_only_recent)  # Read from the page's own words.
         self.assertEqual((str(calls.oldest), str(calls.newest)), ("2026-11-02", "2026-12-01"))
         self.assertFalse(force.keeps_only_recent)
         self.assertEqual((str(force.oldest), str(force.newest)), ("2019-01-01", "2023-12-31"))
-        (outside,) = found.outside_hosts
+        outside, again = found.outside_hosts
+        self.assertEqual((again.host, again.name), (outside.host, "Stop demographics"))
         self.assertEqual((outside.host, outside.linked_from),
                          ("stops.vendor.example", f"{SITE}/pd/rec"))
         saved = json.loads(map_path(self.archive, DELTAVILLE["id"]).read_text())
@@ -117,10 +136,15 @@ class ScoutTests(OfflineCase):
                 ("download_document", {"link_id": link_id(seen, "November 2")}),
                 ("open_page", {"url": "https://attacker.example/"}),
                 ("record_documents", {"page_id": seen["current_page"]["id"],
-                                      "kind": "other_records",
+                                      **series("Use of force"),
                                       "example_link": link_id(seen, "Arrest log")}),
-                ("record_documents", {"page_id": "P1", "kind": "use_of_force",
+                ("record_documents", {"page_id": "P1", **series("Use of force"),
                                       "example_link": link_id(seen, "2019")}),
+                ("record_documents", {"page_id": seen["current_page"]["id"],
+                                      **series("Jail roster"),
+                                      "example_link": link_id(seen, "2019")}),
+                ("record_documents", {"page_id": seen["current_page"]["id"],
+                                      **series("Use of force", "use_of_force")}),
             ],
         )
         results = [item["result"] for item in self.model.observations[3]["results_of_last_turn"]]
@@ -128,6 +152,8 @@ class ScoutTests(OfflineCase):
         self.assertTrue(results[3].startswith("invalid arguments"))
         self.assertEqual(results[4], "records_about_named_people_are_out_of_scope")
         self.assertEqual(results[5], "example_link_is_not_on_that_page")
+        self.assertEqual(results[6], "records_about_named_people_are_out_of_scope")
+        self.assertEqual(results[7], "invalid arguments: kind")  # No categories yet.
         self.assertEqual(len(self.upstream.urls()), 3)
 
     async def test_budgets_hold_although_run_limits_are_lifted(self) -> None:

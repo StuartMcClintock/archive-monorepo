@@ -377,9 +377,10 @@ class BuildTests(unittest.TestCase):
             scouted_at="2026-01-01T00:00:00Z", model="m", status="mapped", stop_reason="finished",
             police_page=f"{site}/about",
             documents=[
-                FoundDocuments(kind="calls_for_service", page_url=f"{site}/logs", page_title="L",
-                               keeps_only_recent=True),
-                FoundDocuments(kind="use_of_force", page_url=f"{site}/force", page_title="F"),
+                FoundDocuments(kind="calls_for_service", name="Call log", page_url=f"{site}/logs",
+                               page_title="L", keeps_only_recent=True),
+                FoundDocuments(kind="other", name="=Force reports", page_url=f"{site}/force",
+                               page_title="F", archive_gap="likely", archive_gap_reason="Form."),
             ],
             outside_hosts=[OutsideHost(host="files.vendor.example", example_url=vendor,
                                        linked_from=f"{site}/logs", label="=cmd()", kind=None)],
@@ -393,7 +394,18 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(sources.SourceError, "--ori"):
             findings.add_map(path, rows, {"OH9999999"}, maps)
         self.assertEqual({row["status"] for row in rows}, {"proposed"})
-        self.assertIn("KEEPS ONLY RECENT", findings.summarize(found.model_dump(mode="json"))[0])
+        saved = found.model_dump(mode="json")
+        self.assertIn("KEEPS ONLY RECENT", findings.summarize(saved)[0])
+        self.assertIn("missing from web archives: likely. Form.", findings.summarize(saved)[1])
+        saved["outside_hosts"].append(
+            saved["outside_hosts"][0] | {"kind": "other", "name": "Stops"})
+        listed = list(findings.series("OH0220100", {"state": "OH", "name": "Huron"}, saved))
+        self.assertEqual([(row["name"], row["page_url"]) for row in listed],
+                         [("Call log", f"{site}/logs"), ("Force reports", f"{site}/force"),
+                          ("Stops", f"{site}/logs")])
+        self.assertEqual(listed[2]["example_url"], vendor)
+        old = {"kind": "use_of_force", "access": "files", "updates": "yearly", "page_url": site}
+        self.assertTrue(findings.summarize({"documents": [old]})[0].startswith("use_of_force, "))
 
         def seeds() -> Any:
             findings.write(self.findings, rows)

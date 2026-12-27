@@ -271,7 +271,7 @@ def add_map(path, rows, known, folder, ori=None):
             new += _add(rows, ori, item["page_url"], "records_page", "proposed",
                         item["page_url"], found_by, _describe(item))
     for item in data["outside_hosts"]:
-        why = item.get("kind") or "a page of the department redirects there"
+        why = _name(item) if item.get("kind") else "a page of the department redirects there"
         new += _add(rows, ori, item["example_url"], "outside_host", "proposed",
                     item["linked_from"], found_by, f"{why}; link: {clean(item['label'], 100)}")
     folder.mkdir(parents=True, exist_ok=True)
@@ -279,10 +279,17 @@ def add_map(path, rows, known, folder, ori=None):
     return ori, new
 
 
+def _name(item):
+    """What the scout called it. Older maps only have a kind."""
+    name = clean(item.get("name"), 200)
+    return f"calls_for_service: {name}" if item["kind"] == "calls_for_service" and name else (
+        name or item["kind"])
+
+
 def _describe(item):
     since = f"{item['oldest']} to {item['newest']}" if item.get("oldest") else "dates unknown"
     recent = ", KEEPS ONLY RECENT ONES" if item.get("keeps_only_recent") else ""
-    return f"{item['kind']}, {since}, {item['access']}, updates {item['updates']}{recent}"
+    return f"{_name(item)}, {since}, {item['access']}, updates {item['updates']}{recent}"
 
 
 def read_maps(folder):
@@ -297,7 +304,30 @@ def summarize(found, kind=None):
     for item in found["documents"]:
         if kind in (None, item["kind"]):
             lines.append(f"{_describe(item)}\n      {item['page_url']}")
+            for word, field in (("what", "description"), ("interest", "historical_interest")):
+                if item.get(field):
+                    lines[-1] += f"\n      {word}: {clean(item[field], 600)}"
+            if item.get("archive_gap"):
+                lines[-1] += (f"\n      missing from web archives: {item['archive_gap']}. "
+                              f"{clean(item.get('archive_gap_reason'), 600)}")
     return lines
+
+
+SERIES = ["ori", "state", "agency", "kind", "name", "description", "historical_interest",
+          "archive_gap", "archive_gap_reason", "access", "updates", "keeps_only_recent", "oldest",
+          "newest", "page_title", "page_url", "example_url", "example_label"]
+
+
+def series(ori, agency, found):
+    """A row for each series of records in a map, also on outside hosts, to classify them."""
+    for item in found["documents"] + [host for host in found["outside_hosts"] if host.get("kind")]:
+        example = (item.get("examples") or [{}])[0]
+        row = {"example_url": example.get("url"), "example_label": example.get("label")}
+        if "example_url" in item:  # On an outside host, which the scout did not open.
+            row = {"page_url": item["linked_from"], "example_url": item["example_url"],
+                   "example_label": item["label"], "access": "outside host, not opened"}
+        row = {**item, **row, "ori": ori, "state": agency["state"], "agency": agency["name"]}
+        yield {field: clean(row.get(field), 600) for field in SERIES}
 
 
 # ---- decisions
