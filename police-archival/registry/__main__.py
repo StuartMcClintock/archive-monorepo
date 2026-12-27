@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from registry import findings, sources
-from registry.build import DATA, FINDINGS, MAPS, Registry, build, check_websites, draft
+from registry.build import DATA, FINDINGS, MAPS, Registry, build, check_websites, draft, sample
 from registry.sources import SourceError
 
 
@@ -141,6 +141,21 @@ def _maps(registry, state, kind, as_csv):
                   end="")
 
 
+def _sample(registry, count, include, seed):
+    """A complete departments.yaml. Agencies with a map are left out, so the next sample is new."""
+    chosen = sample(registry, count, include, findings.read_maps(MAPS), seed)
+    print("# From `registry sample`, for the scout. Nobody reviewed these websites one by one.\n"
+          "# Never run `collect` with this file without --department.\n"
+          "schema_version: 1\ndepartments:")
+    states = Counter()
+    for ori in chosen:
+        agency, sites = registry.get(ori)
+        states[agency["state"]] += 1
+        entry = draft(agency, sites, registry.findings(ori))
+        print("\n".join(line for line in entry.splitlines() if not line.startswith("  #")))
+    print(f"{len(chosen)} departments in {len(states)} states", file=sys.stderr)
+
+
 def main(arguments=None):
     parser = argparse.ArgumentParser(prog="python3 -m registry", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -199,6 +214,12 @@ def main(arguments=None):
                       help="one row for each series of records, to sort them into types")
     entry = commands.add_parser("draft", help="print departments.yaml entries to review")
     entry.add_argument("ori", nargs="+")
+    some = commands.add_parser(
+        "sample", help="print a departments.yaml with varied agencies for the scout")
+    some.add_argument("--count", type=int, default=400)
+    some.add_argument("--include", type=str.upper, action="append", default=[], metavar="ORI",
+                      help="put this agency first; repeatable")
+    some.add_argument("--seed", type=int, default=1, help="another number gives another sample")
     options = vars(parser.parse_args(arguments))
     command = options.pop("command")
     everything = options.pop("all", False)
@@ -240,6 +261,8 @@ def main(arguments=None):
             print("\n\n".join(
                 draft(*registry.get(ori), registry.findings(ori.upper()))
                 for ori in options["ori"]))
+        elif command == "sample":
+            _sample(registry, **options)
         elif command == "missing":
             print(json.dumps(registry.missing(**options), indent=1))
         elif command == "add-proposals":

@@ -42,6 +42,7 @@ async def run_scout(
     *,
     workers: int | None = None,
     again: bool = False,
+    limit: int | None = None,
     sleep: Sleep = asyncio.sleep,
     report: Callable[[DepartmentMap], None] = lambda _: None,
 ) -> list[DepartmentMap]:
@@ -65,7 +66,7 @@ async def run_scout(
             return found
 
     with run_lock(settings.storage.staging_dir):
-        wanted = [d for d in departments if again or not already_mapped(archive, d.id)]
+        wanted = [d for d in departments if again or not already_mapped(archive, d.id)][:limit]
         return [found for found in await asyncio.gather(*map(one, wanted)) if found]
 
 

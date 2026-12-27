@@ -72,13 +72,15 @@ class ScoutTests(OfflineCase):
         }
 
     async def scout(
-        self, *turns: Any, again: bool = False, configuration: Configuration | None = None
+        self, *turns: Any, again: bool = False, configuration: Configuration | None = None,
+        limit: int | None = None,
     ) -> list[DepartmentMap]:
         self.model = ScriptedModel(turns)
         configuration = configuration or self.configuration
         return await run_scout(
             configuration, configuration.departments, self.gateway_client(),
             RunModel(self.model, self.llm, sleep=no_sleep), again=again, sleep=no_sleep,
+            limit=limit,
         )
 
     async def test_a_whole_survey(self) -> None:
@@ -170,6 +172,7 @@ class ScoutTests(OfflineCase):
         self.assertEqual((found.turns, found.stop_reason), (4, "step_budget"))
 
     async def test_a_batch_continues_and_a_bad_day_keeps_the_old_map(self) -> None:
+        self.assertEqual(await self.scout(limit=0), [])
         first = await self.scout(police, lambda seen: [
             ("set_police_page", {"page_id": "P2"}), ("finish", {"summary": "x"})])
         self.assertEqual(first[0].status, "mapped")

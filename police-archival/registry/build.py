@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 import re
 import sqlite3
 from pathlib import Path
@@ -236,6 +237,52 @@ class Registry:
             "sum(website_check = 'confirmed') AS confirmed, "
             "sum(match = 'ambiguous') AS ambiguous "
             "FROM agencies GROUP BY type ORDER BY agencies DESC")
+
+
+# For `sample`: the smallest population, and the shares of cities and counties. Large agencies get
+# far more than their share, because they publish more kinds of records and there are few of them.
+STRATA = [(250_000, 10, 7), (50_000, 15, 10), (10_000, 15, 10), (0, 20, 13)]
+
+
+def sample(registry, count, include=(), skip=(), seed=1):
+    """ORIs of agencies with a confirmed website: varied in size, type and state, in mixed order.
+
+    `include` comes first. The same registry, `skip` and seed give the same answer.
+    """
+    pools = {}
+    for row in registry.rows(
+            "SELECT ori, state, type, population, website FROM agencies WHERE type IN "
+            "('City', 'County') AND website_check = 'confirmed' AND population IS NOT NULL "
+            "AND website_certainty IN ('curated', 'matched') ORDER BY ori"):
+        size = next(low for low, *_ in STRATA if row["population"] >= low)
+        pools.setdefault((size, row["type"]), []).append(row)
+    shuffled = random.Random(seed)
+    include = [registry.get(ori)[0]["ori"] for ori in include]
+    chosen, used, hosts = [], {*skip, *include}, set()
+    queues = {}
+    for key, rows in sorted(pools.items()):
+        shuffled.shuffle(rows)
+        # The first agency of every state, then the second of every state, and so on.
+        seen = {}
+        for row in rows:
+            seen[row["state"]] = row["turn"] = seen.get(row["state"], 0) + 1
+        queues[key] = iter(sorted(rows, key=lambda row: row["turn"]))
+    shares = {(low, kind): share for low, city, county in STRATA
+              for kind, share in (("City", city), ("County", county))}
+    taken = dict.fromkeys(queues, 0)
+    while queues and len(chosen) + len(include) < count:
+        key = min(queues, key=lambda key: (taken[key] / shares[key], key))
+        for row in queues[key]:
+            host = match.website(row["website"])[1].removeprefix("www.")
+            if row["ori"] not in used and host not in hosts:  # One website is read only once.
+                hosts.add(host)
+                chosen.append(row["ori"])
+                taken[key] += 1
+                break
+        else:
+            del queues[key]  # All of them are taken. The others fill the gap.
+    shuffled.shuffle(chosen)  # So that a part of the list is varied, too.
+    return (include + chosen)[:count]
 
 
 def draft(agency, sites, found=()):

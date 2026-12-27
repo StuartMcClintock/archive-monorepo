@@ -95,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     scout = add("scout", "Map where departments publish records (live). No downloads.")
     scout.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    scout.add_argument("--limit", type=int, help="Stop after this many departments.")
     _add_workers(scout, "departments")
     scout.add_argument("--again", action="store_true", help="Include departments with a map.")
     scout.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
@@ -301,7 +302,7 @@ async def _scout(args: argparse.Namespace) -> int:
     try:
         maps = await run_scout(
             configuration, departments, services.gateway, model,
-            workers=workers, again=args.again, report=report,
+            workers=workers, again=args.again, limit=args.limit, report=report,
         )
     finally:
         await services.aclose()

@@ -425,6 +425,30 @@ class BuildTests(unittest.TestCase):
                          ["files.vendor.example"])
         self.assertEqual(self.registry().search("Huron")[0]["police_page"], f"{site}/about")
 
+    def test_a_sample_is_varied_and_repeatable(self) -> None:
+        def row(number: int, **more: Any) -> dict[str, Any]:
+            return {"ori": f"X{number:03}", "state": f"S{number % 5}", "type": "City",
+                    "population": 5_000, "website": f"https://www.s{number}.example/"} | more
+
+        rows = [row(n) for n in range(100)]
+        rows += [row(n, population=300_000) for n in range(100, 103)]
+        rows += [row(n, type="County") for n in range(200, 230)]
+        rows += [row(300, website="https://s100.example/", population=300_000)]  # The same site.
+        registry = Mock()
+        registry.rows.side_effect = lambda *_: [dict(item) for item in rows]
+        registry.get.side_effect = lambda ori: ({"ori": ori}, [])
+        chosen = build.sample(registry, 40, ["X050"], {"X101"})
+        self.assertEqual(chosen, build.sample(registry, 40, ["X050"], {"X101"}))
+        self.assertNotEqual(chosen, build.sample(registry, 40, ["X050"], {"X101"}, seed=2))
+        self.assertEqual((len(chosen), len(set(chosen)), chosen[0]), (40, 40, "X050"))
+        self.assertNotIn("X101", chosen)
+        self.assertEqual(len({"X100", "X300"} & set(chosen)), 1)
+        self.assertIn("X102", chosen)
+        towns = [int(ori[1:]) % 5 for ori in chosen[1:] if ori < "X100"]
+        self.assertLessEqual(max(map(towns.count, range(5))) - min(map(towns.count, range(5))), 2)
+        self.assertGreater(sum("X200" <= ori < "X300" for ori in chosen), 10)
+        self.assertLess(len(build.sample(registry, 999)), 135)  # Everything there is.
+
     def test_one_police_page_at_a_time(self) -> None:
         rows: list[Any] = []
         for page in ("https://huron.example.us/old", "https://huron.example.us/new"):
