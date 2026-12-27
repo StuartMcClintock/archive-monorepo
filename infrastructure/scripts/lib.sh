@@ -154,6 +154,12 @@ run_on_instance() {   # <description> <time limit in seconds>, with the script o
     wait_for_command "$id" "$1" "$2"
 }
 
+show_output() {   # <field of the invocation>. Prints nothing, not even an empty line, if the command printed nothing.
+    local text
+    text=$(core get "$1" <"$WORK/invocation.json" | clean) || return
+    [[ -z $text ]] || say "$text"
+}
+
 wait_for_command() {   # <command id> <description> <time limit>
     local deadline=$((SECONDS + $3 + 180)) errors=$WORK/invocation.error status details code
     while :; do
@@ -174,8 +180,8 @@ wait_for_command() {   # <command id> <description> <time limit>
         [[ $SECONDS -lt $deadline ]] || die "no result from the instance in time ($2). Look at ./infra status"
         sleep "$POLL"
     done
-    core get StandardOutputContent <"$WORK/invocation.json" | clean
-    core get StandardErrorContent <"$WORK/invocation.json" | clean >&2
+    show_output StandardOutputContent
+    show_output StandardErrorContent >&2
     [[ $status != Success ]] || return 0
     details=$(core get StatusDetails --default "$status" <"$WORK/invocation.json" | clean) || return
     if [[ ${details// /} == AccessDenied ]]; then
@@ -205,7 +211,7 @@ archival() {   # <time limit> <command> [arguments]: run /usr/local/sbin/archiva
 
 # ---------------------------------------------------------------- releases
 send_artifact() {   # <curriculum|police|host> <commit or branch>. Sets COMMIT, SHA256 and PARTS.
-    local project=$1 files result file paths
+    local project=$1 files result file paths sent=0 code
     [[ $POLL == 0 ]] || local POLL=1   # many short commands
     COMMIT=$(git -C "$REPOSITORY" rev-parse --verify --quiet "$2^{commit}") || die "$2 is not a commit in this repository"
     case $project in
@@ -227,8 +233,11 @@ send_artifact() {   # <curriculum|police|host> <commit or branch>. Sets COMMIT, 
     say "sending $project: commit ${COMMIT:0:12}, $files files, SHA-256 $SHA256, $PARTS parts"
     for file in "$WORK/$project"/part-*.json; do
         result=$(aws_call ssm send-command --cli-input-json "file://$file")
-        wait_for_command "$(core get Command.CommandId <<<"$result")" "send $project" 60 >/dev/null
+        wait_for_command "$(core get Command.CommandId <<<"$result")" "send $project" 60 >/dev/null || { code=$?; [[ ! -t 1 ]] || say ""; return "$code"; }
+        sent=$((sent + 1))
+        [[ ! -t 1 ]] || printf '\r  %s of %s parts sent' "$sent" "$PARTS"   # One line that counts, only in a terminal.
     done
+    [[ ! -t 1 ]] || say ""
 }
 
 check_release() {   # <commit or branch>. Sets RELEASE.
