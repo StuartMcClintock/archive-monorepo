@@ -76,18 +76,46 @@ def _add_maps(registry, paths, ori):
     build(offline=True, log=lambda _: None)
 
 
-def _review(registry, state):
-    rows, last = registry.findings(status="proposed", state=state), None
-    for row in rows:
-        if row["ori"] != last:
-            last = row["ori"]
-            print(f"\n{last}  {row['state']}  {row['name']}")
-        print(f"  {row['use']:<13} {ascii_only(row['url'])}")
-        if row["evidence_url"] != row["url"]:
-            print(f"      seen on {ascii_only(row['evidence_url'])}")
-        print(f"      {ascii_only(row['note'])}")
-    print(f"\n{len(rows)} proposal(s). Review in isolation, then approve ORI [URL ...] "
-          "or reject ORI [URL ...]")
+def _result(word):
+    """The word for the command line. In the file, "unchecked" is an empty field."""
+    return "" if word == "unchecked" else word
+
+
+def _tally(rows):
+    counts = Counter(row["result"] for row in rows)
+    return ", ".join(f"{counts[result]} {result or 'unchecked'}"
+                     for result in findings.RESULTS if counts[result]) or "none"
+
+
+def _review(registry, state, result):
+    rows = registry.findings(status="proposed", state=state, result=_result(result))
+    for group, meaning in findings.RESULTS.items():
+        members, last = [row for row in rows if row["result"] == group], None
+        if members:
+            print(f"\n== {group or 'unchecked'}: {meaning} ({len(members)})")
+        for row in members:
+            if row["ori"] != last:
+                last = row["ori"]
+                print(f"\n{last}  {row['state']}  {row['name']}")
+            print(f"  {row['use']:<13} {ascii_only(row['url'])}")
+            if row["evidence_url"] != row["url"]:
+                print(f"      seen on {ascii_only(row['evidence_url'])}")
+            print(f"      {ascii_only(row['note'])}")
+    print(f"\n{len(rows)} proposal(s): {_tally(rows)}")
+    print("Review in isolation, then approve ORI [URL ...] or reject ORI [URL ...]. "
+          "approve --all takes everything")
+
+
+def _approve_all(registry, state, result):
+    rows = findings.read(FINDINGS)
+    oris = {row["ori"] for row in registry.rows(
+        "SELECT ori FROM agency WHERE ?1 IS NULL OR state = ?1", [state])}
+    chosen, outside = findings.approve_all(rows, oris, _result(result))
+    findings.write(FINDINGS, rows)
+    build(offline=True, log=lambda _: None)
+    print(f"approved {len(chosen)} proposal(s): {_tally(chosen)}")
+    if outside:
+        print(f"{outside} outside host(s) left: approve these by name, with approve ORI URL")
 
 
 def _maps(registry, state, kind):
@@ -143,11 +171,19 @@ def main(arguments=None):
     maps.add_argument("--ori", type=str.upper, help="if the department ID does not end in it")
     review = commands.add_parser("review", help="show what waits for a decision, with evidence")
     review.add_argument("--state", type=str.upper)
+    results = [result or "unchecked" for result in findings.RESULTS]
+    review.add_argument("--result", choices=results, help="only what the EC2 check rated so")
     for word in ("approve", "reject"):
         decision = commands.add_parser(
             word, help=f"{word} an agency's proposals: the named ones, or all")
-        decision.add_argument("ori", type=str.upper)
+        decision.add_argument("ori", type=str.upper, nargs="?" if word == "approve" else None)
         decision.add_argument("urls", nargs="*")
+        if word == "approve":
+            decision.add_argument("--all", action="store_true",
+                                  help="approve every proposal of every agency, without review")
+            decision.add_argument("--state", type=str.upper, help="with --all: only this state")
+            decision.add_argument("--result", choices=results,
+                                  help="with --all: only what the EC2 check rated so")
     seen = commands.add_parser("maps", help="which records the scout saw, and where")
     seen.add_argument("--state", type=str.upper)
     seen.add_argument("--kind", help="such as use_of_force or stop_data")
@@ -155,6 +191,11 @@ def main(arguments=None):
     entry.add_argument("ori", nargs="+")
     options = vars(parser.parse_args(arguments))
     command = options.pop("command")
+    everything = options.pop("all", False)
+    if command == "approve":
+        filtered = options["state"] or options["result"]
+        if everything == bool(options["ori"]) or (filtered and not everything):
+            parser.error("approve needs an ORI, or --all with an optional --state and --result")
 
     try:
         if command == "update":
@@ -201,6 +242,8 @@ def main(arguments=None):
             _review(registry, **options)
         elif command == "maps":
             _maps(registry, **options)
+        elif everything:
+            _approve_all(registry, options["state"], options["result"])
         elif command in ("approve", "reject"):
             rows = findings.read(FINDINGS)
             status = {"approve": "approved", "reject": "rejected"}[command]

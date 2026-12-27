@@ -46,6 +46,17 @@ class VerifierTests(OfflineCase):
         self.assertEqual((await verify_one(self.core, ITEM))["status"], "failed")
         self.assertFalse(self.net.urls())
 
+    async def test_failures_have_a_reason_of_our_own(self) -> None:
+        for reply, reason in [(Reply(status=404), "http_404"),
+                              (Reply(headers={"content-type": "application/pdf"}), "not_html"),
+                              (Reply(status=302, headers={"location": "https://127.0.0.1/"}),
+                               "ip_literal")]:
+            self.net.replies[SITE] = reply
+            result = await verify_one(self.core, ITEM)
+            self.assertEqual((result["status"], result["reason"]), ("failed", reason))
+        self.net.replies[SITE + "robots.txt"] = Reply(status=403)
+        self.assertEqual((await verify_one(self.core, ITEM))["reason"], "robots_disallowed")
+
     async def test_batch_round_trip_and_resume(self) -> None:
         source, output = self.tmp / "source", self.tmp / "output"
         source.mkdir()

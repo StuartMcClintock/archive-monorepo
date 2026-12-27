@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -239,6 +240,52 @@ class BuildTests(unittest.TestCase):
             self.addCleanup(db.close)
             self.assertEqual(len(db.rows("SELECT * FROM finder_proposal")), 2)
 
+    def test_approve_all(self) -> None:
+        old = "ori,url,use,status,evidence_url,found_by,checked_on,note\n"
+        self.findings.write_text(old + "\n".join(
+            f"{ori},{url},{use},{status},{url},finder,,seen" for ori, url, use, status in [
+                ("OH0220100", "https://a.example.org/", "website", "proposed"),
+                ("OH0220100", "https://b.example.org/", "website", "rejected"),
+                ("OH0220100", "https://files.example.org/", "outside_host", "proposed"),
+                ("OH0190000", "https://c.example.org/", "website", "proposed")]) + "\n")
+        rows = findings.read(self.findings)
+        next(row for row in rows if row["ori"] == "OH0190000")["result"] = "failed"
+        findings.write(self.findings, rows)
+        self.registry()
+
+        def run(*words: str) -> tuple[str, dict[str, str]]:
+            rebuild = build.build
+            with (patch.object(cli, "FINDINGS", self.findings),
+                  patch.object(cli, "Registry", lambda: build.Registry(self.folder)),
+                  patch.object(cli, "build", lambda **more: rebuild(
+                      self.folder, self.findings, **more)),
+                  contextlib.redirect_stdout(io.StringIO()) as out,
+                  contextlib.redirect_stderr(io.StringIO())):
+                self.assertEqual(cli.main([*words]), 0)
+            return out.getvalue(), {row["host"][0]: row["status"]
+                                    for row in findings.read(self.findings)}
+
+        for wrong in (["approve"], ["approve", "OH0220100", "--all"],
+                      ["approve", "OH0220100", "--state", "OH"], ["reject", "--all"]):
+            with self.assertRaises(SystemExit):
+                run(*wrong)
+        text, _ = run("review")
+        self.assertLess(text.index("== failed"), text.index("== unchecked"))
+        self.assertIn("1 proposal(s): 1 failed", run("review", "--result", "failed")[0])
+        self.assertIn("approved 0", run("approve", "--all", "--state", "TX")[0])
+        self.assertEqual(run("approve", "--all", "--result", "failed")[1],
+                         {"a": "proposed", "b": "rejected", "c": "approved", "f": "proposed"})
+        text, statuses = run("approve", "--all")
+        self.assertIn("1 outside host(s) left", text)
+        self.assertEqual(statuses,
+                         {"a": "approved", "b": "rejected", "c": "approved", "f": "proposed"})
+        # Approved unseen, although the check failed: the registry must not call it confirmed.
+        registry = build.Registry(self.folder)
+        self.addCleanup(registry.close)
+        site = registry.get("OH0190000")[1][0]
+        self.assertEqual((site["host"], site["check_status"]), ("c.example.org", "unconfirmed"))
+        self.assertTrue(registry.findings("OH0190000")[0]["note"].startswith("Approved in bulk"))
+
     def test_search_and_coverage(self) -> None:
         registry = self.registry()
         found = registry.search(state="oh", has_website=True)
@@ -383,6 +430,11 @@ class ProposalTests(unittest.TestCase):
     def add(self, url: str = GOV, title: str = "City of Huron", state: str = "OH",
             ok: bool = True, final: str = "", domains: Any = None, others: Any = (),
             approve: bool = True) -> str:
+        return self.rows(url, title, state, ok, final, domains, others, approve)[0]["status"]
+
+    def rows(self, url: str = GOV, title: str = "City of Huron", state: str = "OH",
+             ok: bool = True, final: str = "", domains: Any = None, others: Any = (),
+             approve: bool = True, **more: Any) -> Any:
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder)
             path = cache / (self.RUN + ".json")
@@ -404,9 +456,10 @@ class ProposalTests(unittest.TestCase):
                 "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "checks": [{"ori": item["ori"], "url": url, "title": title, "state": state,
                             "status": "ok" if ok else "failed", "redirected": bool(final),
-                            "final_url": final or url}]}))
-            findings.apply_checks(report, cache, rows, agencies, owners, approve)
-            return rows[0]["status"]
+                            "final_url": final or url, **more}]}))
+            for _ in range(2):  # Applying a report again changes nothing.
+                findings.apply_checks(report, cache, rows, agencies, owners, approve)
+            return rows
 
     def test_official_approval_requires_explicit_opt_in(self) -> None:
         self.assertEqual(self.add(approve=False), "proposed")
@@ -431,6 +484,29 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(self.add(ok=False), "proposed")
         self.assertEqual(self.add(final="https://other.example/"), "proposed")
         self.assertEqual(self.add(final=self.GOV), "proposed")
+
+    def test_results_and_reasons(self) -> None:
+        for expected, case in [("match", {}), ("unclear", {"state": "TX"}),
+                               ("unclear", {"title": "Huron: coming soon"}),
+                               ("redirect", {"final": self.GOV + "home"}),
+                               ("failed", {"ok": False, "reason": "http_404"})]:
+            rows = self.rows(approve=False, **case)
+            self.assertEqual([row["result"] for row in rows], [expected])
+        self.assertIn("EC2: failed, http_404.", rows[0]["note"])
+        with self.assertRaises(sources.SourceError):
+            self.rows(ok=False, reason="Text from a website")
+
+    def test_a_redirect_target_becomes_its_own_proposal(self) -> None:
+        rows = self.rows(final="https://huron.example.org/home")
+        self.assertEqual([(r["url"], r["status"], r["result"]) for r in rows],
+                         [(self.GOV, "proposed", "redirect"),
+                          ("https://huron.example.org/home", "proposed", "match")])
+        self.assertEqual(rows[1]["evidence_url"], self.GOV)
+        for case in ({"final": "https://sites.google.com/huron"}, {"final": "https://[bad"},
+                     {"final": "https://127.0.0.1/"}, {"final": "https://router.lan/"},
+                     {"final": "https://seller.example/", "title": "huronohio.gov is for sale"},
+                     {"final": "https://seller.example/", "state": ""}):
+            self.assertEqual(len(self.rows(**case)), 1, case)
 
     def test_state_names(self) -> None:
         for text, state, expected in [("Reno, TX", "TX", True), ("Reno, Nevada", "TX", False),

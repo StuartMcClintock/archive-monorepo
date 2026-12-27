@@ -55,18 +55,19 @@ class PageText(HTMLParser):
 
 
 async def verify_one(core: LookupCore, item: Proposal) -> dict[str, object]:
+    """A failure has a reason: one of our own codes, never text from the website."""
     result: dict[str, object] = {"ori": item.ori, "url": item.url, "status": "failed"}
     try:
         url = normalize_url(item.url)
         if (item.url != f"https://{host_of(url)}/"
                 or host_of(normalize_url(item.evidence_url)) != host_of(url)
                 or not re.fullmatch("[A-Z0-9]{7,9}", item.ori)):
-            return result
+            return {**result, "reason": "not_eligible"}
         async with asyncio.timeout(90):
             meta, body = await core.fetch_page(url)
         mime = str(meta["content_type"]).partition(";")[0].strip().lower()
         if mime not in ("text/html", "application/xhtml+xml"):
-            return result
+            return {**result, "reason": "not_html"}
         page = PageText()
         page.feed(body[:512_000].decode("utf-8", "replace"))
         page.close()
@@ -76,9 +77,15 @@ async def verify_one(core: LookupCore, item: Proposal) -> dict[str, object]:
             state=state if names_state(" ".join(page.text), state) else None,
             final_url=str(meta["final_url"]).split("?")[0], redirected=bool(meta["redirects"]),
         )
-    except (LookupFailure, PolicyError, TimeoutError, ValueError, AssertionError):
-        # Including malformed HTML. No exception text or page body enters a report.
-        pass
+    # No exception text or page body enters a report.
+    except LookupFailure as exc:
+        result["reason"] = f"http_{exc.status}" if exc.status else exc.code
+    except PolicyError as exc:
+        result["reason"] = exc.code
+    except TimeoutError:
+        result["reason"] = "timeout"
+    except (ValueError, AssertionError):  # Malformed HTML.
+        result["reason"] = "unreadable"
     return result
 
 

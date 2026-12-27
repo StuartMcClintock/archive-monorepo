@@ -1,8 +1,8 @@
 """What agents and people found, and what was decided about it.
 
 Agents only add rows with the status "proposed". Such a row is used for nothing until a person
-approves it or explicitly applies verified official registrations. The file is tracked in Git.
-Treat the model's notes and all website text as untrusted.
+approves it, alone or in bulk, or explicitly applies verified official registrations.
+The file is tracked in Git. Treat the model's notes and all website text as untrusted.
 """
 
 import csv
@@ -15,7 +15,8 @@ from registry import match
 from registry.sources import SourceError
 from src.police_archive.network.url_policy import PolicyError, host_of, normalize_url
 
-FIELDS = ["ori", "url", "use", "status", "evidence_url", "found_by", "checked_on", "note"]
+FIELDS = ["ori", "url", "use", "status", "evidence_url", "found_by", "checked_on", "result",
+          "note"]
 USES = [
     "website",       # the agency's or its government's front page
     "police_page",   # the agency's own page on such a website
@@ -23,6 +24,14 @@ USES = [
     "outside_host",  # somebody else's website that holds the agency's records
 ]
 STATUSES = ["proposed", "approved", "rejected", "replaced"]
+# What the EC2 check saw, in the order of review. Empty: not checked.
+RESULTS = {
+    "match": "answers, and names the place and the state",
+    "redirect": "leads to another address",
+    "unclear": "answers, but does not name the place and the state, or is a placeholder",
+    "failed": "no usable answer",
+    "": "not checked",
+}
 
 
 def clean(text, limit=300):
@@ -37,10 +46,12 @@ def read(path):
     for number, row in enumerate(rows, 2):
         site = match.website(row.get("url"))
         if (not site or row.get("use") not in USES or row.get("status") not in STATUSES
+                or (row.get("result") or "") not in RESULTS
                 or not match.website(row.get("evidence_url")) or not row.get("found_by")):
             raise SourceError(f"{path.name} line {number}: needs a usable url and evidence_url, "
-                              "found_by, and a known use and status")
+                              "found_by, and a known use, status and result")
         row["url"], row["host"] = site
+        row["result"] = row.get("result") or ""  # Older files do not have it.
     return rows
 
 
@@ -65,7 +76,8 @@ def _add(rows, ori, address, use, status, evidence, found_by, note):
             return False
     rows.append({"ori": ori, "url": url, "host": host, "use": use, "status": status,
                  "evidence_url": proof[0], "found_by": clean(found_by, 100),
-                 "checked_on": datetime.date.today().isoformat(), "note": clean(note)})
+                 "checked_on": datetime.date.today().isoformat(), "result": "",
+                 "note": clean(note)})
     return True
 
 
@@ -156,6 +168,25 @@ def add_proposals(data, rows, known):
     return counts
 
 
+def _add_target(rows, item, final, rate, checked_on, model):
+    """Propose where a homepage leads, if that is another host. Returns whether it is new."""
+    try:
+        site = match.website(normalize_url(final))
+    except PolicyError:
+        return False
+    if not site or site[1] == host_of(item["url"]):
+        return False
+    bare = site[1].removeprefix("www.")
+    if any(row["ori"] == item["ori"] and row["use"] == "website" and row["status"] == "rejected"
+           and row["host"].removeprefix("www.") == bare for row in rows):
+        return False
+    if not _add(rows, item["ori"], site[0], "website", "proposed", item["url"],
+                f"finder, {model}", f"EC2: {item['url']} leads here"):
+        return False
+    rows[-1].update(result=rate(site[1]), checked_on=checked_on)
+    return True
+
+
 def apply_checks(path, cache, rows, agencies, domains, approve_official=False):
     """Match a report to the original batch. No report can change an operator decision."""
     report = _batch_file(path, "checks")
@@ -173,10 +204,11 @@ def apply_checks(path, cache, rows, agencies, domains, approve_official=False):
     owners = {d["Domain name"].lower(): d for d in domains}
     pending = {(r["ori"], r["url"]): r for r in rows if r["status"] == "proposed"
                and r["use"] == "website" and r["found_by"].startswith("finder, ")}
-    counts = dict.fromkeys(["approved", "review", "unchanged"], 0)
+    counts = dict.fromkeys(["approved", "review", "unchanged", "redirect targets added"], 0)
     for item, result in zip(batch["proposals"], report["checks"]):
         if (not isinstance(result, dict) or result.get("ori") != item["ori"]
                 or result.get("url") != item["url"] or result.get("status") not in ("ok", "failed")
+                or not re.fullmatch("[a-z0-9_]{1,40}", str(result.get("reason", "unknown")))
                 or not isinstance(result.get("title", ""), str)
                 or not isinstance(result.get("final_url", ""), str)):
             raise SourceError(f"invalid or mismatched verification: {path.name}")
@@ -190,14 +222,26 @@ def apply_checks(path, cache, rows, agencies, domains, approve_official=False):
         final = result.get("final_url", "")
         proof = _official(agency, site[1], owners, agencies) if site[1].endswith(".gov") else None
         place = _own_name(agency["name"])
-        named = len(place) > 2 and place in match.key(match.clean(title + " " + site[1]))
-        # A redirect, placeholder, query or a different state always requires review.
-        certain = (result["status"] == "ok" and proof and named and title
-                   and result.get("state") == agency["state"] and final == site[0]
-                   and final == f"https://{site[1]}/" and result.get("redirected") is False
-                   and not re.search("maintenance|coming soon|for sale|not found|^index of",
-                                     title, re.I))
-        row["note"] = clean(f"EC2: {result['status']}. "
+        right_state = result.get("state") == agency["state"]
+        placeholder = re.search("maintenance|coming soon|for sale|not found|^index of", title, re.I)
+
+        def rate(host):
+            named = len(place) > 2 and place in match.key(match.clean(title + " " + host))
+            return "match" if named and title and right_state and not placeholder else "unclear"
+
+        if result["status"] != "ok":
+            row["result"], seen = "failed", f"failed, {result.get('reason', 'unknown')}"
+        elif final != site[0] or result.get("redirected") is not False:
+            row["result"] = seen = "redirect"
+            # Lapsed domains often lead to a seller of domains. Those are not worth proposing.
+            if right_state and not placeholder:
+                counts["redirect targets added"] += _add_target(
+                    rows, item, final, rate, checked.date().isoformat(), batch["model"])
+        else:
+            row["result"] = seen = rate(site[1])
+        # Everything but a direct match at a registered domain requires review.
+        certain = proof and row["result"] == "match"
+        row["note"] = clean(f"EC2: {seen}. "
                             f"{proof if certain else 'review required'}. "
                             f"Title: {title}. Final: {final}. Finder: {clean(item.get('basis'))}")
         row["checked_on"] = checked.date().isoformat()
@@ -279,6 +323,32 @@ def decide(rows, ori, urls, status):
     else:
         chosen = [row for row in mine if row["status"] == "proposed"
                   and (row["use"] != "outside_host" or status == "rejected")]
+    _settle(mine, chosen, status)
+    return chosen
+
+
+def approve_all(rows, oris, result=None):
+    """Approve every open proposal of these agencies, unseen. The notes say so.
+
+    Outside hosts are left out, as in `decide`. Returns (approved rows, outside hosts left).
+    """
+    agencies, chosen, outside = {}, [], 0
+    for row in rows:
+        if row["ori"] in oris:
+            agencies.setdefault(row["ori"], []).append(row)
+    for mine in agencies.values():
+        open_ = [row for row in mine if row["status"] == "proposed"
+                 and result in (None, row["result"])]
+        picked = [row for row in open_ if row["use"] != "outside_host"]
+        outside += len(open_) - len(picked)
+        _settle(mine, picked, "approved")
+        for row in picked:
+            row["note"] = clean(f"Approved in bulk. {row['note']}")
+        chosen += picked
+    return chosen, outside
+
+
+def _settle(mine, chosen, status):
     for row in chosen:
         if status == "approved" and row["use"] == "police_page":
             for other in mine:
@@ -286,4 +356,3 @@ def decide(rows, ori, urls, status):
                     other["status"] = "replaced"
         row["status"] = status
         row["checked_on"] = datetime.date.today().isoformat()
-    return chosen

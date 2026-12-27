@@ -39,7 +39,7 @@ AWS credentials do not belong anywhere in this deployment.
 | Malware | Signature checks, clamd, quarantine. Any error means no release |
 | Parser exploits | Separate no-network container, one limited process per document, output re-verified |
 | Path tricks | Names built only from controlled values; relative paths validated; symlinks refused |
-| A wrong or hostile website is found | Offline import keeps proposals pending. EC2 checks public HTTPS destinations. Automatic approval requires explicit opt-in and a matching .gov registration |
+| A wrong or hostile website is found | Offline import keeps proposals pending. EC2 checks public HTTPS destinations. `--approve-official` requires a matching .gov registration. `approve --all` skips the review and all these checks, if you choose it |
 | Misled finder | No route to the collector, gateway or archive. The lookup service opens only what a search returned, or what that redirects to, at public addresses and without scripts |
 | Key or login theft | Each credential exists only in its broker or the lookup service; callers name one of three known agents, and cannot choose the prompt, tools, executable, arguments or URL |
 | A model CLI acting on its own | Tools switched off, event stream watched, process group killed at the first tool event, no route out except the proxy |

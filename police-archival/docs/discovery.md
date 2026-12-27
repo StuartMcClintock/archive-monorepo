@@ -70,11 +70,19 @@ finder imports. The [EC2 workflow](#on-the-instance) below keeps all proposed we
 ## 2. Decide
 
 ```sh
-python3 -m registry review --state TX
+python3 -m registry review --state TX                  # grouped by what the EC2 check saw
+python3 -m registry review --result match              # or redirect, unclear, failed, unchecked
 python3 -m registry approve TX1391000                  # all proposals of this agency, except outside hosts
 python3 -m registry approve TX1391000 <url>            # one of them. An outside host always has to be named
 python3 -m registry reject TX1391000 <url>             # also for a wrong website from an official list
+python3 -m registry approve --all                      # everything that is proposed, without review
+python3 -m registry approve --all --result match       # only the good matches. --state TX also works
 ```
+
+`approve --all` does not ask again, and takes failed and unchecked websites too. It leaves rejected ones and outside
+hosts alone. Each note then starts with "Approved in bulk", and the registry shows a website that did not pass the check
+as `unconfirmed` or `unchecked`. Commit `registry/findings.csv` first, so that Git can undo it. Nothing is collected
+until you add an entry to `departments.yaml`.
 
 Review evidence in an isolated environment. Treat titles and model notes as untrusted. Commit decisions in
 `registry/findings.csv`. The finder is not offered a rejected website again.
@@ -141,7 +149,8 @@ The verifier reads the same run files that were downloaded. It contacts only pub
 robots.txt and redirects, and uses no search or model credentials. It saves one report per finished batch
 in `/srv/archival/police/verifications/`. An interrupted batch restarts on the next run. Completed batches are
 skipped. Each report has the SHA-256 of its input, the run ID, the ordered agencies and URLs, and short
-observations. No page bodies are transferred. Failed checks leave their proposals available for review.
+observations. No page bodies are transferred. Failed checks leave their proposals available for review, with a
+reason such as `dns_failure`, `timeout`, `transport_error` (often a bad certificate), `robots_disallowed` or `http_404`.
 
 **3. Bring the reports back.** From the repository root on your Mac, after the verification job finishes, run
 
@@ -157,7 +166,10 @@ update pending finder entries only. For optional automatic approvals, add `--app
 `add-verifications` **only with reports you trust from your instance**. The checksum binds a report to its
 input and does not authenticate the author. Approval also requires a direct response at the original
 homepage, matching place and state evidence and a unique match to the cached CISA .gov registration.
-Redirects, failures and uncertain matches always need a person.
+`--approve-official` never approves redirects, failures and uncertain matches.
+
+If a website leads to another host that names the right state, that address is added as a proposal of its own. A shared
+host or a placeholder page is not added.
 
 For scout maps, copy the printed JSON into a file on your computer for `add-maps`.
 `archival verify` checks running services. It does not probe the short-lived finder or verifier containers.

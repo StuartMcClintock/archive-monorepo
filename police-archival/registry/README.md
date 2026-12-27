@@ -39,7 +39,7 @@ old. In a random sample, some lapsed town domains led to pornography and gamblin
 
 `python3 -m registry add-proposals data/finder/results/*.json` saves guesses locally in one offline rebuild.
 `python3 -m registry add-verifications data/verifications/*.json` applies EC2 reports offline.
-Neither approves anything by default. The separate `check` command makes direct HTTPS requests from your Mac
+Neither approves anything by default. `python3 -m registry approve --all` approves everything proposed, without review. The separate `check` command makes direct HTTPS requests from your Mac
 for listed sites, validates the resolved addresses and pins a public destination at each redirect.
 See [discovery](../docs/discovery.md#on-the-instance) for the isolated verification workflow.
 
@@ -57,7 +57,8 @@ See [discovery](../docs/discovery.md#on-the-instance) for the isolated verificat
 | --- | --- |
 | `confirmed` | The site answers, and its title or address names the place |
 | `refused` | The site is there but refused the check. It may refuse the collector too |
-| `unconfirmed` | The site answers, but its title does not name the place, or it is a placeholder page |
+| `unconfirmed` | The site answers, but its title does not name the place, or it is a placeholder page. Also an approved finder website that did not pass the EC2 check |
+| `unchecked` | Not checked yet |
 | `elsewhere` | Leads to an unrelated site. Never offered |
 | `unreachable` | No answer over HTTPS. Never offered |
 
