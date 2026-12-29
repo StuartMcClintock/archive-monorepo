@@ -32,6 +32,7 @@ class HostCommandTests(unittest.TestCase):
             self.host = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
             loader.exec_module(self.host)
         self.real_containers = self.host.containers
+        self.host.THEN_STOP = self.root / "run/then-stop"
         for name in ("CONFIG", "DATA", "RELEASES", "CURRENT", "STATE", "INCOMING", "LOGS"):
             path = self.root / name.lower()
             path.mkdir()
@@ -130,7 +131,7 @@ class HostCommandTests(unittest.TestCase):
         (vendor / "claude").unlink()
         self.assertIn("vendor/claude is missing", self.build())
 
-    def job(self, function, project="police", running=(), services=("gateway",), model=None, arguments=()):
+    def job(self, function, project="police", running=(), services=("gateway",), model=None, arguments=(), then_stop=False):
         """The services count as running, and `running` are the jobs beside them."""
         ready = dict.fromkeys(("built", "tested", "verified", "authorized"), True)
         with mock.patch.multiple(self.host, project_states=lambda project: ready, uptime=lambda: 0, read_deadline=lambda: None,
@@ -139,7 +140,7 @@ class HostCommandTests(unittest.TestCase):
                                  settings=lambda: {"MAX_RUNTIME_MINUTES": 120, "MAX_EXTENDED_RUNTIME_MINUTES": 240, "STOP_GRACE_MINUTES": 5}):
             self.composed.clear()
             self.extra.clear()
-            self.call(function, project=project, alongside=False, arguments=[*arguments, "--live"], model=model)
+            self.call(function, project=project, alongside=False, arguments=[*arguments, "--live"], model=model, then_stop=then_stop)
         return [argument for argument in self.composed[-1] if not str(argument).startswith("archival-job-")]
 
     def test_each_job_runs_in_its_own_container(self):
@@ -165,6 +166,61 @@ class HostCommandTests(unittest.TestCase):
                 self.job(function, project="curriculum")
             with self.assertRaisesRegex(Refused, "already running"):
                 self.job(function, running=[{"Labels": "com.docker.compose.project=police-archive"}])
+
+    def check(self, at, jobs=(), others=("gateway",)):
+        """What the timer does `at` seconds after the start. Returns the programs that it ran."""
+        ran = []
+        with mock.patch.multiple(self.host, uptime=lambda: at, run=lambda *command, **k: ran.append(command) or mock.Mock(stdout="", returncode=0),
+                                 containers=lambda *a, jobs=False, _jobs=jobs: [{"ID": name, "Names": name} for name in (_jobs if jobs else [*_jobs, *others])]):
+            self.call(self.host.then_stop, check=True, cancel=False)
+        return ran
+
+    def test_the_instance_stops_when_its_job_is_done(self):
+        off = [("docker", "stop", "-t", "20", "gateway"), ("systemctl", "poweroff")]
+        self.job(self.host.collect)
+        self.assertEqual(self.check(9_000), [])   # Nobody asked for it.
+        self.job(self.host.collect, then_stop=True)
+        self.assertTrue(self.host.THEN_STOP.exists())
+        self.assertEqual(self.check(1_000, jobs=["job"]), [])
+        self.assertEqual([self.check(at) for at in (1_060, 1_120, 1_350)], [[], [], []])
+        self.assertEqual(self.check(1_360), off)
+
+    def test_another_job_begins_the_wait_again(self):
+        self.job(self.host.scout, then_stop=True)
+        self.assertEqual([self.check(100), self.check(390, jobs=["another"]), self.check(450), self.check(740)], [[]] * 4)
+        self.assertEqual(self.check(750)[-1], ("systemctl", "poweroff"))
+        self.host.THEN_STOP.write_text("damaged")
+        self.assertEqual(self.check(5_000), [])   # It counts from here.
+        self.assertEqual(self.check(5_300)[-1], ("systemctl", "poweroff"))
+
+    def test_nothing_is_stopped_when_docker_gives_no_answer(self):
+        self.job(self.host.collect, then_stop=True)
+        self.check(100)
+        self.host.containers = mock.Mock(side_effect=Refused("docker ps failed"))
+        self.host.run, self.host.uptime = mock.Mock(), lambda: 9_000
+        with self.assertRaises(Refused):
+            self.call(self.host.then_stop, check=True, cancel=False)
+        self.host.run.assert_not_called()
+
+    def test_a_planned_stop_can_be_added_and_cancelled(self):
+        asked = {"check": False, "cancel": False}
+        with self.assertRaisesRegex(Refused, "no job is running"):
+            self.call(self.host.then_stop, **asked)
+        self.host.containers = lambda *a, **k: [{"ID": "1", "Names": "job"}]
+        self.host.stop_containers = lambda items, grace: None
+        self.host.settings = lambda: {"STOP_GRACE_MINUTES": 5}
+        for cancel in (lambda: self.call(self.host.then_stop, check=False, cancel=True),
+                       lambda: self.call(self.host.stop_jobs, all=False, grace_seconds=1),
+                       lambda: self.call(self.host.down, project="police")):
+            self.assertIn("stops by itself", self.call(self.host.then_stop, **asked))
+            self.assertIn("no longer stops", cancel())
+            self.assertFalse(self.host.THEN_STOP.exists())
+        self.assertIn("nothing to cancel", self.call(self.host.then_stop, check=False, cancel=True))
+
+    def test_a_job_that_did_not_start_plans_no_stop(self):
+        with self.assertRaisesRegex(Refused, "already running"):
+            self.job(self.host.collect, running=[{"Labels": "com.docker.compose.project=police-archive"}], then_stop=True)
+        self.assertFalse(self.host.THEN_STOP.exists())
 
     def test_check_findings_is_an_authorized_job_without_a_model(self):
         self.models(MODELS)

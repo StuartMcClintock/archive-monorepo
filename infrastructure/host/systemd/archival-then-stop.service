@@ -1,0 +1,6 @@
+[Unit]
+Description=Stop the instance when its collection is done, if that was asked for
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/archival then-stop --check

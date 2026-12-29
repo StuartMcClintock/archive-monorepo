@@ -197,9 +197,16 @@ class HostTests(unittest.TestCase):
         self.assertIn("stop-jobs --all --grace-seconds", template)
         self.assertIn('"--grace-seconds"', host)
 
+    def test_a_planned_stop_ends_in_a_stopped_instance(self):
+        host, unit = (INFRASTRUCTURE / "host/archival").read_text(), (INFRASTRUCTURE / "host/systemd/archival-then-stop.service").read_text()
+        path = re.search(r'THEN_STOP = Path\("(/run/[^"]+)"\)', host).group(1)   # /run is empty after every start
+        self.assertIn("ExecStart=/usr/local/sbin/archival then-stop --check\n", unit)
+        self.assertIn(f"rm -f {path}", (INFRASTRUCTURE / "host/bootstrap.sh").read_text())
+        self.assertIn("InstanceInitiatedShutdownBehavior: stop\n", TEMPLATE.read_text())
+
     def test_units_installed_by_bootstrap_exist(self):
         bootstrap = (INFRASTRUCTURE / "host/bootstrap.sh").read_text()
-        for unit in ("archival-firewall.service", "archival-police-firewall.service", "archival-disk-guard.timer", "archival-dashboard.service", "archival-dashboard.socket"):
+        for unit in ("archival-firewall.service", "archival-police-firewall.service", "archival-disk-guard.timer", "archival-then-stop.timer", "archival-dashboard.service", "archival-dashboard.socket"):
             self.assertIn(unit, bootstrap)
             self.assertTrue((INFRASTRUCTURE / "host/systemd" / unit).exists())
         self.assertNotRegex(bootstrap, r"curl|wget|docker (compose )?(up|run)|\| *(ba)?sh\b")
