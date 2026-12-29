@@ -39,7 +39,7 @@ class Turns:
 
     async def run(self) -> StopReason:
         """Raises LlmError when the model stays unavailable."""
-        idle = 0
+        idle, before = 0, self.session.progress()
         while True:
             if self.used >= self.max_turns:
                 return StopReason.STEP_BUDGET
@@ -60,7 +60,6 @@ class Turns:
                 tokens_in=decision.input_tokens,
                 tokens_out=decision.output_tokens,
             )
-            before = self.session.progress()
             self._results = []
             for call in decision.calls:
                 result = await self.session.execute(call.name, call.arguments)
@@ -73,7 +72,8 @@ class Turns:
                 await asyncio.sleep(0)
             if not decision.calls:
                 self._results.append({"ok": False, "result": "no tool call received"})
-            idle = 0 if self.session.progress() != before else idle + 1
+            progress = self.session.progress()  # What this turn showed for the first time counts.
+            idle, before = 0 if progress != before else idle + 1, progress
             if idle >= MAX_IDLE_TURNS:
                 return StopReason.STALLED
 

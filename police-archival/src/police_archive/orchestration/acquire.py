@@ -40,6 +40,7 @@ from police_archive.util import clean_metadata
 
 _DENIED_STATUS = frozenset({401, 403, 407, 451})
 _MISSING_STATUS = frozenset({404, 410})
+TOO_LARGE = "response_too_large"
 _UNAPPROVED = frozenset({"host_not_approved", "redirect_not_approved"})
 
 
@@ -58,6 +59,7 @@ class AcquireRequest:
     date_evidence: str | None = None
     etag: str | None = None
     last_modified: str | None = None
+    large: bool = False  # At the end of a department, up to max_large_file_bytes.
     unopened: bool = False  # Nobody has looked at this link, so a web page is not yet a record.
     # Decides from the content whether an unopened web page is a record after all.
     is_one_record: Callable[[Fetched, bytes], bool] | None = None
@@ -67,7 +69,7 @@ def _period(request: AcquireRequest, filename: str | None, texts: list[Path]) ->
     latest = datetime.now(UTC).date()
     names = [request.label, *request.link_context, url_filename(request.url), filename]
     return read_period(
-        request.classification.lists_entries,
+        request.classification,
         Labels(tuple(name for name in names if name), tuple(request.found_through)),
         read_text(texts),
         latest,
@@ -122,8 +124,9 @@ class Acquirer:
         return await self._release(request, download)
 
     async def _download(self, request: AcquireRequest) -> Download:
+        limits = self.limits.for_large_files() if request.large else self.limits
         return await download(
-            self.fetcher, self.quarantine, self.budget, self.limits, self.run_id,
+            self.fetcher, self.quarantine, self.budget, limits, self.run_id,
             self.department.id, request.url, request.etag, request.last_modified,
         )
 

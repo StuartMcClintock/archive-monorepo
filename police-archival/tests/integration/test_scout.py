@@ -232,6 +232,28 @@ class ScoutTests(OfflineCase):
                          [("Daily log", True), ("Memo", False)])
         self.assertEqual(found.problems, [])
 
+    async def test_long_pages_are_shown_in_parts_that_stay_in_view(self) -> None:
+        links = "".join(f"<a href='/x/{n}'>Item {n}</a>" for n in range(150))
+        self.upstream.replies[self.configuration.departments[0].seed_urls[0]] = html(links)
+
+        def more(seen: Any) -> Any:
+            return [("list_links", {"page_id": seen["current_page"]["id"]})]
+
+        def other(seen: Any) -> Any:
+            return [("set_police_page", {"page_id": seen["current_page"]["id"]})]
+
+        await self.scout(other, more, more, more, more, more, more)
+        views = [[link["text"] for link in seen["current_page"]["links"]]
+                 for seen in self.model.observations]
+        self.assertEqual(views[0], views[1])  # Until the model asks for more.
+        self.assertEqual([len(view) for view in views[1:4]], [60, 60, 30])
+        self.assertEqual(len({text for view in views[1:4] for text in view}), 150)
+        self.assertEqual([seen["current_page"]["links_not_shown_yet"]
+                          for seen in self.model.observations[1:4]], [90, 30, 0])
+        self.assertEqual(self.model.observations[4]["results_of_last_turn"][0]["result"],
+                         "all_links_were_shown")
+        self.assertEqual(len(views), 7)  # Three turns without anything new end it.
+
     async def test_an_incomplete_finding_is_kept(self) -> None:
         (found,) = await self.scout(
             police, records,

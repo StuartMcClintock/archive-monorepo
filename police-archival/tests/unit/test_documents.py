@@ -169,6 +169,20 @@ class ExtractionTests(unittest.TestCase):
                          ("unsupported", "pages:1;no_text_layer"))
         self.assertIsNone(self.asked)
 
+    def test_one_bad_page_does_not_cost_the_others(self) -> None:
+        good = "A page with quite enough text of its own to be read"
+        broken = mock.Mock(extract_text=mock.Mock(side_effect=ValueError("too many tokens")))
+        fine = mock.Mock(extract_text=mock.Mock(return_value=good))
+        for pages, expected in (
+            ([fine, broken, fine], ("extracted", "pages:3;pages_with_errors:1")),
+            ([broken], ("failed", "parse_error:ValueError")),
+        ):
+            with mock.patch("pypdf.PdfReader", return_value=mock.Mock(
+                    is_encrypted=False, pages=pages)):
+                result = self.run_extract(FileFormat.PDF, make_pdf("x"))
+            self.assertEqual((result.status.value, result.detail), expected)
+        self.assertEqual((self.out / "text.txt").read_text().count(good), 2)
+
     def test_docx(self) -> None:
         result = self.run_extract(FileFormat.DOCX, make_docx(
             ["Town Council Minutes", "October 27, 2026"], [["Motion", "Vote"], ["Pave", "5-0"]]

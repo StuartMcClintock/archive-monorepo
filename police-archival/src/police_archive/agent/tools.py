@@ -65,10 +65,10 @@ class FetchPage(Strict):
 
 
 class ListLinks(Strict):
-    """Show more links from a page that was already fetched."""
+    """Show the next links of an open page that were not shown yet. One page per turn."""
 
     page_id: PageId
-    offset: int = Field(0, ge=0, le=10_000)
+    again: bool = Field(False, description="True to begin again with the first links.")
 
 
 class CheckArchive(Strict):

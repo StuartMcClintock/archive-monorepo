@@ -195,9 +195,10 @@ class ContainmentTests(OfflineCase):
             (await self.play(*[busy] * 50, token_budget=1000))["stop_reason"], "token_budget"
         )
         self.assertEqual((await self.play(*[[]] * 50))["stop_reason"], "stalled")
-        # Calls that succeed but bring nothing new are no progress either. The first one is new.
+        # Calls that succeed but bring nothing new are no progress either. The first two are new:
+        # links that may be wanted are shown twice.
         self.assertEqual((await self.play(*[busy] * 50))["stop_reason"], "stalled")
-        self.assertEqual(len(self.model.observations), 4)
+        self.assertEqual(len(self.model.observations), 5)
 
         ids: dict[str, str] = {}
 
@@ -206,7 +207,7 @@ class ContainmentTests(OfflineCase):
             denied = {"link_id": ids.get("denied") or link_id(seen, "December 2020")}
             ids["denied"] = denied["link_id"]
             return [("register_source", own), ("check_archive", own), ("fetch_page", denied),
-                    ("list_links", {"page_id": "P1", "offset": 9_999})]
+                    ("list_links", {"page_id": "P1", "again": True})]
 
         self.assertEqual((await self.play(*[repeat] * 50, max_pages=500))["stop_reason"], "stalled")
         await self.play(

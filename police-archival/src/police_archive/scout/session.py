@@ -111,6 +111,9 @@ class ScoutSession:
         self._dated: dict[tuple[str, str], dict[str, LinkRecord]] = {}
         self._max_files = max_files
         self._reader = reader
+        # What the current page shows stays in view until the model asks for more, because it
+        # records a series only after it has read a file of it.
+        self._view: tuple[str, list[str]] | None = None
         self._max_pages = max_pages
         self._fetcher = fetcher
         self._sleep = sleep
@@ -122,12 +125,12 @@ class ScoutSession:
             if link.status == NEW:
                 await self._open(link)
         if self.state.pages:
-            self.state.focus, self.state.focus_offset = next(iter(self.state.pages)), None
+            self.state.focus = next(iter(self.state.pages))
         return bool(self.state.pages)
 
     def progress(self) -> Hashable:
         return (
-            len(self.state.pages), len(self.state.viewed), len(self.findings), len(self.outside),
+            len(self.state.pages), self.state.looked, len(self.findings), len(self.outside),
             len(self.problems), len(self.files), self.police_page and self.police_page.id,
             sum(len(found.examples) + len(found.other_descriptions) + len(found.notes or "")
                 + bool(found.description) for found in self.findings.values()),
@@ -162,10 +165,10 @@ class ScoutSession:
         if page is None:
             return False, "unknown_page_id"
         if isinstance(call, ListLinks):
-            state.focus, state.focus_offset = page.id, call.offset
-            if call.offset < max(1, len(page.link_ids)):
-                state.viewed.add((page.id, call.offset))
-            return True, "shown_as_current_page"
+            ok, result = state.list_page(page, call.again, bool(self._not_shown(page)))
+            if ok:
+                self._view = None
+            return ok, result
         if isinstance(call, tools.SetPolicePage):
             self.police_page = page
             return True, "set"
@@ -414,12 +417,34 @@ class ScoutSession:
     # ---- what the model sees
 
     def observation(self, turns_left: int, results: list[dict[str, Any]]) -> str:
+        state = self.state
+        if state.focus and (self._view is None or self._view[0] != state.focus):
+            page = state.pages[state.focus]
+            # After the last link, or back on a page that was shown completely: from the start.
+            links = self._not_shown(page) or self._in_order(page)
+            self._view = (page.id, [record.id for record in links[:LINK_WINDOW]])
         window = LINK_WINDOW
         while True:
             text = self._render(turns_left, results, window)
             if len(text) <= MAX_OBSERVATION_CHARS or window <= 1:
-                return text[:MAX_OBSERVATION_CHARS]
+                break
             window //= 2
+        if self._view:
+            seen = self._view[1][:window]
+            self._view = (self._view[0], seen)
+            state.mark_shown(link_id for link_id in seen if not state.shown[link_id])
+        return text[:MAX_OBSERVATION_CHARS]
+
+    def _in_order(self, page: PageRecord) -> list[LinkRecord]:
+        """Menus repeat on every page of a site, so what is new on this page comes first."""
+        records = [self.state.links[link_id] for link_id in page.link_ids]
+        return sorted(
+            (record for record in records if record.status != UNAPPROVED),
+            key=lambda record: (record.page_id != page.id, -_score(record)),
+        )
+
+    def _not_shown(self, page: PageRecord) -> list[LinkRecord]:
+        return [record for record in self._in_order(page) if not self.state.shown[record.id]]
 
     def _render(self, turns_left: int, results: list[dict[str, Any]], window: int) -> str:
         state, department = self.state, self.state.department
@@ -453,7 +478,11 @@ class ScoutSession:
                 for found in self.outside.values()
             ],
             "opened_pages": [
-                {"id": page.id, "title": page.page.title[:80]} for page in state.pages.values()
+                {
+                    "id": page.id, "title": page.page.title[:80],
+                    "links_not_shown_yet": len(self._not_shown(page)),
+                }
+                for page in state.pages.values()
             ],
             "files_read_but_not_recorded": [
                 _describe(state.links[link_id]) | {"start_of_text": text}
@@ -469,22 +498,17 @@ class ScoutSession:
 
     def _page_view(self, page: PageRecord, window: int) -> dict[str, Any]:
         records = [self.state.links[link_id] for link_id in page.link_ids]
-        # Menus repeat on every page of a site, so what is new on this page comes first. The order
-        # never changes, so list_links offsets stay valid.
-        internal = sorted(
-            (record for record in records if record.status != UNAPPROVED),
-            key=lambda record: (record.page_id != page.id, -_score(record)),
-        )
+        shown = [self.state.links[link_id] for link_id in (self._view or ("", []))[1][:window]]
+        more = {record.id for record in self._not_shown(page)} - {record.id for record in shown}
         outside = [record for record in records if record.status == UNAPPROVED]
         outside.sort(key=_score, reverse=True)
-        offset = self.state.focus_offset or 0
         return {
             "id": page.id,
             "title": page.page.title,
             "excerpt": page.page.excerpt,
             "login_form_present": page.page.login_form,
-            "links": [_describe(record) for record in internal[offset : offset + window]],
-            "links_in_total": len(internal),
+            "links": [_describe(record) for record in shown],
+            "links_not_shown_yet": len(more),
             "unapproved_external_links": [
                 _describe(record) | {"host": host_of(record.url)}
                 for record in outside[: min(window, OUTSIDE_WINDOW)]

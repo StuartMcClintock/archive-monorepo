@@ -31,7 +31,13 @@ from police_archive.documents.dates import (
     extract_spans,
     extract_yearless,
 )
-from police_archive.models import Certainty, DateSpan, ExtractionStatus
+from police_archive.models import (
+    Category,
+    Certainty,
+    Classification,
+    DateSpan,
+    ExtractionStatus,
+)
 from police_archive.util import clean_metadata
 
 MAX_TEXT_BYTES = 60_000_000
@@ -40,9 +46,12 @@ _SHORT = 14  # Days. A week with a quiet day is still that week; a year with one
 _ENOUGH_ENTRIES = 5
 _LARGEST_GAP = 31  # Days without any entry before two groups of dates count as separate.
 _ONE_ISSUE = 31  # Days. A longer period in a label says where a single document is filed.
-_AHEAD = timedelta(days=366)  # An agenda is published before its meeting.
+# How many days before its own date a document can be published. A meeting or a sale is announced.
+# News about an event to come still has the date of the news.
+_AHEAD = {Category.MEETINGS: 366, Category.NOTICES: 366, Category.NEWSLETTERS: 31}
 _TOP_LINES = 25
 _TITLE_LINES = 8
+_TITLE_CHARS = 40  # Labels are cut, and websites shorten titles.
 
 _DATE = re.compile(
     rf"(?<![\d/.-])(?P<m>1[0-2]|0?[1-9])(?:/(?P<d>{_DAY})/(?P<y>{_YEAR}|\d\d)"
@@ -370,7 +379,7 @@ def work_out(
 
 
 def read_period(
-    lists_entries: bool,
+    classification: Classification,
     labels: Labels,
     text: str,
     latest: date,
@@ -379,10 +388,30 @@ def read_period(
     basis: str | None = None,
 ) -> Period:
     """The rules for a log, or those for a document about one day or issue."""
-    if lists_entries:
+    if classification.lists_entries:
         document = read_document(text, latest)
         return work_out(labels, document, latest, stated_by_link, suggestion, basis)
-    return _work_out_single(labels, text, latest, stated_by_link, suggestion, basis)
+    horizon = latest + timedelta(days=_AHEAD.get(classification.category, 0))
+    news = classification.category is Category.NEWS
+    return _work_out_single(
+        labels, text, latest, horizon, news, stated_by_link, suggestion, basis
+    )
+
+
+def _below_title(title: str, text: str, horizon: date) -> list[DateSpan]:
+    """The first date below the title in a web page, whose first lines are only its menus. The day
+    on which news was posted is its date, unlike that of a log."""
+    wanted = " ".join(title.split()).casefold()[:_TITLE_CHARS]
+    lines = [" ".join(line.split()) for line in text[:200_000].splitlines() if line.strip()]
+    if len(wanted) < 12:
+        return []
+    for number, line in enumerate(lines[1:], start=1):  # The first one is the title of the tab.
+        if line.casefold().startswith(wanted):
+            for near in lines[number : number + _TITLE_LINES]:
+                spans = [s for s in extract_spans(near[:300]) if s.start == s.end <= horizon]
+                if spans:
+                    return spans[:1]
+    return []
 
 
 def _first_dates(text: str, lines: int, horizon: date) -> list[DateSpan]:
@@ -410,13 +439,16 @@ def _work_out_single(
     labels: Labels,
     text: str,
     latest: date,
+    horizon: date,
+    news: bool,
     stated_by_link: DateSpan | None,
     suggestion: DateSpan | None,
     basis: str | None,
 ) -> Period:
-    horizon = latest + _AHEAD
-    top = _first_dates(text, _TOP_LINES, horizon)
-    title = _first_dates(text, _TITLE_LINES, horizon)
+    top = title = _below_title(labels.link[0], text, horizon) if news and labels.link else []
+    if not top:
+        top = _first_dates(text, _TOP_LINES, horizon)
+        title = _first_dates(text, _TITLE_LINES, horizon)
     named = _read_labels(labels)
     clues = []
     if stated_by_link:

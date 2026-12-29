@@ -16,7 +16,12 @@ from police_archive.fetch.html import ParsedPage, parse_page
 from police_archive.fetch.retry import with_retries
 from police_archive.models import Classification, DateSpan, OutcomeStatus, ResourceOutcome
 from police_archive.network.url_policy import host_of
-from police_archive.orchestration.acquire import AcquireRequest, Acquirer, UnopenedPage
+from police_archive.orchestration.acquire import (
+    TOO_LARGE,
+    AcquireRequest,
+    Acquirer,
+    UnopenedPage,
+)
 from police_archive.util import clean_metadata
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
@@ -51,10 +56,9 @@ class Toolbox:
         if isinstance(call, tools.ListLinks):
             if call.page_id not in self._state.pages:
                 return False, "unknown_page_id"
-            self._state.focus, self._state.focus_offset = call.page_id, call.offset
-            if call.offset < max(1, len(self._state.pages[call.page_id].link_ids)):
-                self._state.viewed.add((call.page_id, call.offset))
-            return True, "shown_as_current_page"
+            page = self._state.pages[call.page_id]
+            left, _ = self._state.left_to_show(page)
+            return self._state.list_page(page, call.again, bool(left))
 
         link = self._state.links.get(getattr(call, "link_id", ""))
         if link is None:
@@ -122,7 +126,7 @@ class Toolbox:
         """Grows only when a turn finds something new, so repeated calls do not count."""
         sources = self._archive.sources
         return (
-            len(self._state.pages), len(self._state.viewed), len(self._acquirer.outcomes),
+            len(self._state.pages), self._state.looked, len(self._acquirer.outcomes),
             len(sources.collection_pages), len(sources.pending_domains),
         )
 
@@ -234,6 +238,9 @@ class Toolbox:
             page_id, _ = self._add_page(link, page.fetched, page.data)
             return True, f"{_PAGE_OPENED}:{page_id}"
         link.status = outcome.status.value
+        if outcome.code == TOO_LARGE and state.limits.has_large_files:
+            state.large.append(request)
+            return False, "too_large_for_now:tried_again_at_the_end"
         ok = outcome.status in (OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED)
         return ok, ";".join([f"{outcome.status.value}:{outcome.code}", *notes])
 

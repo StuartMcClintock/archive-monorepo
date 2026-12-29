@@ -48,7 +48,14 @@ boards or archives. Follow yearly, quarterly and monthly archive pages back as f
 Open such a page or folder with fetch_page; its links are the records.
 - Use download_series for several links of the same classification whose own words, row or heading \
 say what date or period each one is. It takes many links in one call and is much cheaper, so use \
-it for minutes, agendas, releases and newsletters. Use list_links to reach the rest of a long page.
+it for minutes, agendas, releases and newsletters.
+- current_page shows links that you did not see yet, up to 60 at a time, and goes on by itself: \
+after each turn it shows the next ones. So act now on every link that you want. Links that look \
+wanted come first and are shown twice, the others once. When a page has nothing new, the page \
+where most may be wanted follows. Call list_links only to choose another page, one per turn, or \
+with again to see its links once more.
+- Do not finish while pages listed under other_pages_with_unhandled_links have links that may be \
+wanted, unless you know that they are not.
 - Use download_document for a single record, and when you have to suggest a period.
 - Some records are web pages, such as one news release or the minutes of one meeting. For links \
 that each lead to one such record, set pages_are_records. A page that turns out to offer files of \

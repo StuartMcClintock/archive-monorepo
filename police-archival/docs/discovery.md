@@ -114,6 +114,9 @@ file takes the same way as in a collection, through the gateway, the malware sca
 then deleted. Scanned PDFs go through text recognition (OCR), in English. `scout.max_files` sets how many files per
 department, and `0` turns this off.
 
+Maps from before December 29, 2026 can miss series on long pages: an agent that did not find its way through the links
+ended as `stalled`, which `stop_reason` in the JSON says. `scout --again --department <id>` repeats one.
+
 What to look at in `maps --csv`, and in the JSON files, which hold more:
 
 | Column | Meaning |

@@ -74,7 +74,7 @@ def _redo(archive: DepartmentArchive, entry: ManifestEntry, dry_run: bool) -> Pe
     known = entry.coverage
     chosen = verify_span(known.start, known.end, own) if known else None
     period = read_period(
-        entry.classification.lists_entries,
+        entry.classification,
         Labels(tuple(own), tuple(path)),
         read_text(files),
         latest,
