@@ -182,7 +182,9 @@ Backfill skips files that are already archived. Only incremental mode detects th
 a file at the same URL. Each changed version is kept in full, so a large dataset that is regenerated
 daily will grow the archive by its full size every run. HTML pages with changing boilerplate behave
 the same way. Watch `max_total_bytes`, and collect such sources less often. Meeting packets take the most space: the
-agent leaves them for last, and `max_department_bytes` ends the downloads of one department in a run.
+agent leaves them for last. A department that reaches `max_department_bytes` stops with the reason
+`department_storage_limit`, and the next run continues with a new allowance. At `max_total_bytes`, every department
+stops with `archive_storage_limit`. What was archived stays.
 
 ## Inspecting results safely
 

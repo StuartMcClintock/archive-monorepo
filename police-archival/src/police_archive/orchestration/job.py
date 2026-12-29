@@ -30,6 +30,12 @@ from police_archive.storage.index import ArchiveIndex
 from police_archive.storage.quarantine import ByteBudget, Quarantine
 from police_archive.util import atomic_write_json, atomic_write_text, iso
 
+_STORAGE_LIMITS = {
+    StopReason.DEPARTMENT_STORAGE_LIMIT.value: (
+        "this department reached limits.max_department_bytes, which starts again in the next run"
+    ),
+    StopReason.ARCHIVE_STORAGE_LIMIT.value: "the archive reached storage.max_total_bytes",
+}
 _SUCCESS = frozenset({OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED})
 
 
@@ -132,7 +138,7 @@ def _build_result(
     if missed:
         gaps.append(f"{len(missed)} link(s) that look like wanted records were seen, not collected")
     if reason not in (StopReason.FINISHED.value,):
-        gaps.append(f"collection stopped early: {reason}")
+        gaps.append(f"collection stopped early: {_STORAGE_LIMITS.get(reason, reason)}")
     periods = archive.observed_periods()
     gaps += [
         f"no archived call record is dated within {span.start} to {span.end}; "

@@ -25,6 +25,8 @@ from tests.support.fakes import (
     FixtureScanner,
     OfflineCase,
     Reply,
+    ScriptedModel,
+    html,
     in_process_worker,
     pdf,
 )
@@ -127,6 +129,52 @@ class FailClosedTests(ReleaseCase):
         self.assertGreater(result["counts"]["failed"], 0)
         size = sum(path.stat().st_size for path in self.archived())
         self.assertLessEqual(size, 1000)
+
+    async def test_a_full_storage_ends_the_work_at_once(self) -> None:
+        """No more model turns, pages or downloads, and the reason is recorded."""
+        links = "".join(f"<a href='/files/{n}.pdf'>Call log 1/{n}/2023</a>" for n in range(1, 10))
+        seed = self.configuration.departments[0].seed_urls[0]
+        self.upstream.replies[seed] = html(f"<html>{links}</html>")
+        for n in range(1, 10):
+            self.upstream.replies[f"https://police.alphaville.example/files/{n}.pdf"] = pdf(f"{n}")
+        size = len(pdf("1").body)
+
+        def everything(seen: dict[str, Any]) -> list[Any]:
+            ids = ", ".join(link["id"] for link in seen["current_page"]["links"])
+            return [("download_series", {"links": ids, "classification": "dispatch_log"})] * 2
+
+        async def collect(department: int, total: int, mode: Mode = Mode.BACKFILL) -> Any:
+            self.upstream.requests.clear()
+            self.configuration = self.make_configuration(max_department_bytes=department)
+            self.configuration.settings.storage.max_total_bytes = total
+            self.model = ScriptedModel([everything] * 5)
+            summary = await run_collection(
+                self.configuration, self.configuration.departments, mode, self.dependencies()
+            )
+            files = [url for url in self.upstream.urls() if "/files/" in url]
+            return summary["departments"]["alphaville-pd"], len(files), len(self.model.observations)
+
+        result, files, turns = await collect(1_000 + 3 * size, 10**9)
+        self.assertEqual(result["stop_reason"], "department_storage_limit")
+        self.assertEqual(result["status"], "completed_with_gaps")
+        self.assertTrue(any("max_department_bytes" in gap for gap in result["known_gaps"]))
+        kept = len(self.archived())
+        self.assertGreater(kept, 0)
+        self.assertEqual((files, turns), (kept + 1, 1))  # One refusal is enough.
+        self.assertIsNotNone(result["handoff"])
+
+        # The next run has a new allowance and goes on with the files that are missing.
+        await collect(1_000 + 3 * size, 10**9)
+        self.assertGreater(len(self.archived()), kept)
+
+        # The archive as a whole is full from the start: not even a page is opened.
+        before = len(self.archived())
+        for mode in Mode:
+            result, files, turns = await collect(10**9, 1_000, mode)
+            self.assertEqual(result["stop_reason"], "archive_storage_limit")
+            self.assertEqual((self.upstream.requests, turns), ([], 0))
+        self.assertTrue(any("max_total_bytes" in gap for gap in result["known_gaps"]))
+        self.assertEqual(len(self.archived()), before)
 
 
 class HandoffTests(ReleaseCase):
