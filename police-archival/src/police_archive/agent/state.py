@@ -13,7 +13,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from police_archive.agent.relevance import looks_relevant, out_of_scope
+from police_archive.agent.relevance import (
+    about_police,
+    leads_to_records,
+    looks_relevant,
+    out_of_scope,
+)
 from police_archive.config import UNLIMITED, Department, Limits, Mode
 from police_archive.fetch.html import ParsedLink, ParsedPage, url_filename
 from police_archive.models import Category
@@ -25,11 +30,11 @@ if TYPE_CHECKING:
 LINK_WINDOW = 60
 EXTERNAL_WINDOW = 15
 OTHER_PAGES = 25
-NEW, ARCHIVED, UNAPPROVED = "new", "archived", "unapproved_host"
-# The model has no memory, so the application remembers what it was shown, and goes on from there.
-# A link that may be wanted gets a second look: the model often acts on a part of a list first.
-LOOKS = 2
-FOLDER_LOOKS = 8  # More, for the other folders in a list while the model opens them bit by bit.
+ELSEWHERE_WINDOW = 30
+ELSEWHERE_PER_PAGE = 8  # So that one page with hundreds of agendas does not hide all others.
+ELSEWHERE_TURNS = 4  # Then other promising links have their turn.
+SECTION_DEPTH = 2  # Levels below the police page. Names there, such as "Resources", say little.
+NEW, ARCHIVED, UNAPPROVED, SKIPPED = "new", "archived", "unapproved_host", "skipped"
 _DATED = re.compile(
     r"(?<!\d)(?:19|20)\d\d(?!\d)|\b(?:january|february|march|april|june|july|august|september|"
     r"october|november|december|quarter|older|previous|next|archives?)\b",
@@ -65,6 +70,9 @@ class PageRecord:
     url: str
     page: ParsedPage
     link_ids: list[str] = field(default_factory=list)
+    depth: int | None = None  # Below the police page. None: not in the section of the police.
+    view: list[str] | None = None  # Links that stay in view until the model asks for more.
+    untouched: bool = False  # Whether the model saw this view and acted on nothing in it.
 
 
 @dataclass
@@ -77,10 +85,14 @@ class AgentState:
     pages: dict[str, PageRecord] = field(default_factory=dict)
     source_ids: list[str] = field(default_factory=list)
     focus: str | None = None
-    shown: Counter[str] = field(default_factory=Counter)  # How often, since the last "again".
-    _looks: Counter[str] = field(default_factory=Counter)  # The same, but never reset.
+    shown: Counter[str] = field(default_factory=Counter)
+    reviewing: bool = False  # The model wants to finish, and passed over likely links.
+    reviewed: set[str] = field(default_factory=set)
+    _elsewhere: Counter[str] = field(default_factory=Counter)
     _listed: bool = False  # Whether a page was asked for since the last observation.
     _wanted: dict[str, bool] = field(default_factory=dict)
+    _relevant: dict[str, bool] = field(default_factory=dict)
+    _scores: dict[str, int] = field(default_factory=dict)
     recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=30))
     pages_used: int = 0
     files_used: int = 0
@@ -115,6 +127,11 @@ class AgentState:
         known = set(archived)
         record = PageRecord(f"P{len(self.pages) + 1}", source.id, final_url, page)
         self.pages[record.id] = record
+        parent = self.pages.get(source.page_id or "")
+        if about_police(page.title, source.link.text):
+            record.depth = 0
+        elif parent and parent.depth is not None and parent.depth < SECTION_DEPTH:
+            record.depth = parent.depth + 1
         # A redirect target is the same page; do not offer it again as something new.
         self._by_url.setdefault(final_url, source.id)
         for link in page.links:
@@ -140,28 +157,39 @@ class AgentState:
 
     # ---- what was shown
 
-    def list_page(self, page: PageRecord, again: bool, something_left: bool) -> tuple[bool, str]:
+    # The model has no memory, so the application remembers for it. Links of a page stay in view
+    # until the model has dealt with them or asks for more, and the best links of all other pages
+    # are always in view. A link that was passed over comes back before the end.
+
+    def list_page(self, page: PageRecord, something_left: bool) -> tuple[bool, str]:
         """Choose the page that the next observation shows."""
         if self._listed:
             return False, "one_page_per_turn"
-        if again:
-            for link_id in page.link_ids:
-                del self.shown[link_id]
-        elif not something_left:
+        if not something_left:
             return False, "all_links_were_shown"
         self.focus, self._listed = page.id, True
         return True, "shown_as_current_page"
 
+    def go_on(self, page: PageRecord) -> tuple[bool, str]:
+        """The next links of a page. Back on a page that the model is still busy with, the rest of
+        what it saw there comes first."""
+        view, elsewhere = page.view, page.id != self.focus
+        if not elsewhere or page.untouched:
+            page.view = None
+            if not self.left_to_show(page)[0]:
+                page.view = view  # Nothing follows. Back on this page, that is still of use.
+                if not elsewhere:
+                    return self.list_page(page, False)
+        return self.list_page(page, bool(self.left_to_show(page)[0]))
+
     def mark_shown(self, link_ids: Iterable[str]) -> None:
-        ids = list(link_ids)
-        self.shown.update(ids)
-        self._looks.update(ids)
+        self.shown.update(link_ids)
         self._listed = False
 
     @property
     def looked(self) -> int:
-        """Grows while the model sees links for the first or second time, so it always ends."""
-        return sum(min(count, LOOKS) for count in self._looks.values())
+        """Grows only while the model sees links for the first time, so it always ends."""
+        return len(self.shown) + len(self.reviewed)
 
     def _may_be_wanted(self, record: LinkRecord) -> bool:
         if record.id not in self._wanted:
@@ -171,33 +199,76 @@ class AgentState:
             ) is None and (self._promising(record) or bool(_DATED.search(text)))
         return self._wanted[record.id]
 
+    def _in_view(self, page: PageRecord) -> list[LinkRecord]:
+        return [self.links[item] for item in page.view or [] if self.links[item].status == NEW]
+
     def left_to_show(self, page: PageRecord) -> tuple[list[LinkRecord], int]:
-        """The unhandled links of a page that are still to be shown, in order, and how many of them
-        may be wanted. Menus repeat on every page of a site, so what is new on this page comes
-        first."""
-        records = [self.links[link_id] for link_id in page.link_ids]
-        # Next to something that was opened or saved, as with a list of years.
-        own = [r for r in records if r.link.heading and r.page_id == page.id]
-        lists = {r.link.heading for r in own if r.status not in (NEW, UNAPPROVED, "out_of_scope")}
-        opened = Counter(r.link.heading for r in own if r.status == "opened")
-        wanted, others = [], []
-        for record in records:
-            if record.status != NEW:
-                continue
-            if self._may_be_wanted(record) or (
-                record.page_id == page.id and record.link.heading in lists
-            ):
-                folder = record.page_id == page.id and record.link.kind == "page_or_unknown"
-                extra = min(opened[record.link.heading], FOLDER_LOOKS) if folder else 0
-                if self.shown[record.id] < LOOKS + extra:
-                    wanted.append(record)
-            elif not self.shown[record.id]:
-                others.append(record)
+        """What is in view on a page and not dealt with, then the links that were never shown, and
+        how many of all these may be wanted. A menu repeats on every page of a site, but counts
+        only for the first one."""
+        in_view = self._in_view(page)
+        records = [
+            record
+            for link_id in page.link_ids
+            if (record := self.links[link_id]).status == NEW
+            and not self.shown[link_id]
+            and (record.page_id == page.id or self._may_be_wanted(record))
+        ]
+        records.sort(key=lambda r: (not self._may_be_wanted(r), r.page_id != page.id))
+        left = [*in_view, *records]
+        return left, sum(self._may_be_wanted(record) for record in left)
 
-        def order(record: LinkRecord) -> tuple[int, bool]:
-            return self.shown[record.id], record.page_id != page.id
+    def _score(self, record: LinkRecord) -> int:
+        """How promising a link is that is not on the current page. The words of the wanted
+        categories count most. Below the police page, every page has a chance."""
+        if record.id not in self._scores:
+            link, page = record.link, self.pages.get(record.page_id or "")
+            in_section = page is not None and page.depth is not None and page.depth < SECTION_DEPTH
+            self._scores[record.id] = 0 if out_of_scope(
+                link.text, record.filename, link.heading
+            ) else (
+                3 * self._looks_relevant(record)
+                + leads_to_records(link.text, record.filename)
+                + (in_section and link.kind == "page_or_unknown")
+            )
+        return self._scores[record.id]
 
-        return [*sorted(wanted, key=order), *sorted(others, key=order)], len(wanted)
+    def _best_elsewhere(self, focus: PageRecord | None) -> list[LinkRecord]:
+        here = set(focus.link_ids) if focus else set()
+        scored = [
+            (score, record)
+            for record in self.links.values()
+            if record.status == NEW
+            and record.page_id
+            and record.id not in here
+            and (score := self._score(record))
+        ]
+        scored.sort(key=lambda item: (self._elsewhere[item[1].id] // ELSEWHERE_TURNS, -item[0]))
+        best: list[LinkRecord] = []
+        of_page: Counter[str | None] = Counter()
+        for _, record in scored:
+            of_page[record.page_id] += 1
+            if of_page[record.page_id] <= ELSEWHERE_PER_PAGE:
+                best.append(record)
+        return best[:ELSEWHERE_WINDOW]
+
+    # ---- before the end
+
+    def passed_over(self) -> list[LinkRecord]:
+        """Likely records, and pages that promise some, for a last decision by the model."""
+        return [
+            record
+            for record in self.links.values()
+            if record.status == NEW
+            and record.page_id
+            and record.id not in self.reviewed
+            and self._looks_relevant(record)
+        ]
+
+    def review(self) -> bool:
+        """Whether there is something that the model has to decide on before it may finish."""
+        self.reviewing = bool(self.passed_over())
+        return self.reviewing
 
     def likely_missed(self) -> list[LinkRecord]:
         """Links that look like wanted records but were never opened, collected or ruled out."""
@@ -210,8 +281,11 @@ class AgentState:
         ]
 
     def _looks_relevant(self, record: LinkRecord) -> bool:
-        link = record.link
-        return looks_relevant(link.text, record.filename, link.heading, self.categories)
+        if record.id not in self._relevant:
+            link = record.link
+            self._relevant[record.id] = looks_relevant(
+                link.text, record.filename, link.heading, self.categories)
+        return self._relevant[record.id]
 
     def observation(
         self, outcome_counts: Counter[str], max_chars: int, files: Counter[str] | None = None
@@ -219,19 +293,33 @@ class AgentState:
         """Serialize the state, showing fewer links if needed to stay within the limit."""
         left = {page.id: self.left_to_show(page) for page in self.pages.values()}
         if self.focus and not left[self.focus][0]:
-            # Nothing new here. Go on where most may be wanted, on the page that was opened last.
+            # Nothing left here. Go on where most may be wanted, on the page that was opened last.
             best = max(left, key=lambda name: (left[name][1], bool(left[name][0]), int(name[1:])))
             if left[best][0]:
                 self.focus = best
+        focus = self.pages.get(self.focus) if self.focus else None
+        undecided = self.passed_over() if self.reviewing else []
+        elsewhere = [] if undecided else self._best_elsewhere(focus)
         window = LINK_WINDOW
         while True:
-            text = self._render(outcome_counts, files or Counter(), left, window)
+            text = self._render(
+                outcome_counts, files or Counter(), left, window, elsewhere, undecided)
             if len(text) <= max_chars or window <= 1:
                 break
             window //= 2
-        if self.focus:
-            self.mark_shown(record.id for record in left[self.focus][0][:window])
+        if focus:
+            view = [record.id for record in left[focus.id][0][:window]]
+            self.mark_shown(view)
+            focus.view, focus.untouched = view, True
+        self._elsewhere.update(record.id for record in elsewhere[:window])
+        self.reviewed.update(record.id for record in undecided[:window])
         return text
+
+    def touched(self, link: LinkRecord) -> None:
+        """The model acted on a link, so it is still busy with the pages that show it."""
+        for page in self.pages.values():
+            if link.id in (page.view or ()):
+                page.untouched = False
 
     def _render(
         self,
@@ -239,6 +327,8 @@ class AgentState:
         files: Counter[str],
         left: dict[str, tuple[list[LinkRecord], int]],
         window: int,
+        elsewhere: list[LinkRecord],
+        undecided: list[LinkRecord],
     ) -> str:
         department = self.department
         focus = self.pages.get(self.focus) if self.focus else None
@@ -246,7 +336,7 @@ class AgentState:
             {
                 "id": page.id,
                 "title": page.page.title[:80],
-                "unhandled_links": len(left[page.id][0]),
+                "links_left": len(left[page.id][0]),
                 "may_be_wanted": left[page.id][1],
             }
             for page in self.pages.values()
@@ -276,10 +366,24 @@ class AgentState:
             "outcomes_so_far": dict(sorted(outcome_counts.items())),
             "starting_points": [_describe(self.links[item]) for item in self.source_ids[:40]],
             "current_page": self._page_view(focus, left[focus.id][0], window) if focus else None,
-            "other_pages_with_unhandled_links": others[:OTHER_PAGES],
+            "promising_links_on_other_pages": [
+                self._describe_elsewhere(record) for record in elsewhere[:window]
+            ],
+            "other_pages_with_links_left": others[:OTHER_PAGES],
             "results_of_last_turn": list(self.recent),
         }
+        if undecided:
+            value["decide_before_you_finish"] = {
+                "links_passed_over": [
+                    self._describe_elsewhere(record) for record in undecided[:window]
+                ],
+                "links_after_these": len(undecided[window:]),
+            }
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    def _describe_elsewhere(self, record: LinkRecord) -> dict[str, Any]:
+        page = self.pages.get(record.page_id or "")
+        return _describe(record) | ({"on_page": page.page.title[:60]} if page else {})
 
     def _promising(self, record: LinkRecord) -> bool:
         return record.link.kind == "document" or self._looks_relevant(record)

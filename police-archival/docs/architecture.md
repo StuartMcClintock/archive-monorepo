@@ -54,10 +54,12 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
   per turn does not grow, and injected page text does not persist in a transcript. The model relies
   on the observation for memory.
 - **The application remembers what the model was shown.** A page can have a thousand links, and an observation holds
-  60. The collector always shows links that were not shown yet, those that may be wanted first and twice, and goes on to
-  the next page by itself. Links shown for the first time count as progress, so an agent stops as `stalled` only when three
-  turns in a row brought nothing new. In the first live run, the model had to page by itself, and got stuck
-  on every website. For the scout, the links stay in view until it asks for more.
+  60. As in the scout, they stay in view until the model has dealt with them or asks for more, and the best unused links
+  of all other pages are always listed beside them. Pages below the police page count as promising whatever they are
+  called: in a live run, the collector missed daily call lists because they were below "Resources". With `skip_links`
+  the model notes what it does not want. When it wants to finish, or gets stuck, it is first shown the likely records
+  that it passed over, each once. Only links shown for the first time count as progress, so an agent still stops as
+  `stalled` when three turns in a row brought nothing new.
 - **Whole series in one call.** `download_series` takes ranges such as `L12-L40`, because the minutes of a town can be
   hundreds of files. Every link still passes the same checks as a single download. The ids are one string, because
   the CLI backends accept only plain values. A page that is itself a record, such as one news release, is kept without a

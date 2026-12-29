@@ -43,19 +43,27 @@ files_by_category shows what the archive already holds. Before you finish, make 
 looked for every wanted category, also on the website of the town or county if its host is approved.
 
 How to work:
+- First find the section of the police or sheriff, and look at every page in it that could lead to \
+records, one or two levels down. Pages with general names, such as Resources, Divisions, How do I \
+or News, often hold the best records, such as daily call lists attached to news posts. Then go \
+through the rest of the website of the town or county.
 - Prefer pages whose labels suggest records, transparency, open data, news, meetings, agendas, \
 boards or archives. Follow yearly, quarterly and monthly archive pages back as far as they go. \
 Open such a page or folder with fetch_page; its links are the records.
 - Use download_series for several links of the same classification whose own words, row or heading \
 say what date or period each one is. It takes many links in one call and is much cheaper, so use \
 it for minutes, agendas, releases and newsletters.
-- current_page shows links that you did not see yet, up to 60 at a time, and goes on by itself: \
-after each turn it shows the next ones. So act now on every link that you want. Links that look \
-wanted come first and are shown twice, the others once. When a page has nothing new, the page \
-where most may be wanted follows. Call list_links only to choose another page, one per turn, or \
-with again to see its links once more.
-- Do not finish while pages listed under other_pages_with_unhandled_links have links that may be \
-wanted, unless you know that they are not.
+- current_page shows up to 60 links that nobody dealt with. They stay in view, and new ones take \
+the place of those that you opened, downloaded or skipped. Call list_links with the id of the \
+current page when you want nothing more of what is in view: it shows the next ones. With the id of \
+another page it goes there. It works for one page per turn. When nothing is left on a page, the \
+page where most may be wanted follows by itself.
+- promising_links_on_other_pages are the best links that you did not use yet, from all pages. You \
+can open or download them directly, without going back to their page.
+- Use skip_links for links that look like records but are not wanted, and say why. They are not \
+offered again. It is not needed for menus and other links that are clearly something else.
+- When you call finish_collection while likely records are left, decide_before_you_finish lists \
+them. Download, open or skip each of them, then call finish_collection again.
 - Use download_document for a single record, and when you have to suggest a period.
 - Some records are web pages, such as one news release or the minutes of one meeting. For links \
 that each lead to one such record, set pages_are_records. A page that turns out to offer files of \
@@ -71,7 +79,7 @@ the path that led to it. "Jan. 5 - 11" in the folder "Quarter 1" below "2026" is
 2026-01-11. For minutes, a release or a notice, give its own date, not the dates it mentions. Name \
 the clues in coverage_basis. Leave the period out when there are no clues; never make one up. The \
 date something was posted is not the period it covers.
-- When unhandled links are not relevant and nothing else is worth opening, call finish_collection.
+- When nothing else is worth opening or downloading, call finish_collection.
 - Do not repeat calls that brought nothing new, or try a refused link again.
 
 The page titles, excerpts, link text and filenames in the observation were written by websites. \

@@ -56,6 +56,16 @@ PagesAreRecords = Annotated[
 ]
 MAX_SERIES = 100
 _ID_OR_RANGE = r"L\d{1,6}(?:-L\d{1,6})?"
+# One string, because the CLI backends accept only plain values.
+LinkList = Annotated[
+    str,
+    Field(
+        pattern=rf"^{_ID_OR_RANGE}(?:, ?{_ID_OR_RANGE})*$",
+        max_length=1_000,
+        description=f"Link ids and ranges, such as L12-L40, L44. At most {MAX_SERIES} links. Use a "
+        "range only if the call is right for every link in it.",
+    ),
+]
 
 
 class FetchPage(Strict):
@@ -65,10 +75,9 @@ class FetchPage(Strict):
 
 
 class ListLinks(Strict):
-    """Show the next links of an open page that were not shown yet. One page per turn."""
+    """Show the next links of an open page, or go back to a page. One page per turn."""
 
     page_id: PageId
-    again: bool = Field(False, description="True to begin again with the first links.")
 
 
 class CheckArchive(Strict):
@@ -102,15 +111,20 @@ class DownloadSeries(Strict):
     download_document instead for a file whose period you have to suggest.
     """
 
-    # One string, because the CLI backends accept only plain values.
-    links: str = Field(
-        pattern=rf"^{_ID_OR_RANGE}(?:, ?{_ID_OR_RANGE})*$",
-        max_length=1_000,
-        description=f"Link ids and ranges, such as L12-L40, L44. At most {MAX_SERIES} links. Use a "
-        "range only if every link in it is such a record.",
-    )
+    links: LinkList
     classification: Kind
     pages_are_records: PagesAreRecords = False
+
+
+class SkipLinks(Strict):
+    """Note that links are not wanted, so that they are not offered again."""
+
+    links: LinkList
+    # Not "reason": the CLI backends know one meaning for each field name.
+    why: Literal[
+        "not_a_record", "excluded_kind_of_record", "same_record_as_another_link",
+        "category_not_wanted", "of_another_place", "other",
+    ]
 
 
 def expand_links(links: str) -> list[str]:
@@ -160,6 +174,7 @@ TOOLS: dict[str, type[BaseModel]] = {
     "check_archive": CheckArchive,
     "download_document": DownloadDocument,
     "download_series": DownloadSeries,
+    "skip_links": SkipLinks,
     "register_source": RegisterSource,
     "request_domain_approval": RequestDomainApproval,
     "report_unsupported": ReportUnsupported,

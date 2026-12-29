@@ -13,6 +13,7 @@ from typing import Any, Literal, get_args
 
 from pydantic import BaseModel
 
+from police_archive.agent.relevance import leads_to_records
 from police_archive.agent.state import NEW, UNAPPROVED, AgentState, LinkRecord, PageRecord
 from police_archive.agent.tools import InvalidToolCall, ListLinks, parse_call
 from police_archive.config import Department, Limits, Mode
@@ -43,17 +44,6 @@ ROLES = ("typical", "oldest", "newest")
 BASES: tuple[str, ...] = get_args(Basis)
 OUT_OF_SCOPE = "records_about_named_people_are_out_of_scope"
 
-_POLICE = re.compile(r"\b(police|sheriff\w*|public safety|law enforcement|\w*pd)\b", re.I)
-_RECORDS = re.compile(
-    r"\b(records?|transparen\w+|open data|data|reports?|statistics|stats|logs?|calls?|dispatch|"
-    r"polic(?:y|ies)|general orders?|procedures?|manual|use of force|force|stops?|racial profiling|"
-    r"complaints?|internal affairs|oversight|accountability|surveillance|drones?|alpr|"
-    r"military equipment|ab ?481|crime|archives?|documents?|foia|public information|"
-    r"histor(?:y|ical)|newsletters?|bulletins?|directives?|memos?|memorand\w+|minutes|agendas?|"
-    r"commission|audits?|inspections?|agreements?|contracts?|mous?|budgets?|plans?|studies|study|"
-    r"surveys?|maps?|dashboards?|publications?|library)\b",
-    re.I,
-)
 # Records about named people stay out of the map, unless the label also names something wanted.
 _PEOPLE = re.compile(
     r"\b(arrest(?:s|ees?)?|bookings?|jail|inmates?|rosters?|mug ?shots?|warrants?|most wanted|"
@@ -82,8 +72,7 @@ def _labels(record: LinkRecord) -> tuple[str | None, ...]:
 
 
 def _score(record: LinkRecord) -> int:
-    words = re.sub(r"[_%+./-]+", " ", f"{record.link.text} {record.filename}")
-    return 2 * bool(_POLICE.search(words)) + bool(_RECORDS.search(words))
+    return leads_to_records(record.link.text, record.filename)
 
 
 class ScoutSession:
@@ -165,7 +154,7 @@ class ScoutSession:
         if page is None:
             return False, "unknown_page_id"
         if isinstance(call, ListLinks):
-            ok, result = state.list_page(page, call.again, bool(self._not_shown(page)))
+            ok, result = state.list_page(page, bool(self._not_shown(page)))
             if ok:
                 self._view = None
             return ok, result

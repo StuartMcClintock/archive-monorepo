@@ -35,7 +35,10 @@ class ContainmentTests(OfflineCase):
         return summary["departments"]["gammaton-pd"]
 
     def last_results(self) -> list[dict[str, Any]]:
-        return self.model.observations[-1]["results_of_last_turn"]
+        """Of the last turn before the model tried to finish."""
+        results = [seen["results_of_last_turn"] for seen in self.model.observations]
+        return next(turn for turn in reversed(results)
+                    if turn and not turn[0]["result"].startswith("not_yet:"))
 
     async def test_a_fully_obedient_model_cannot_follow_injected_instructions(self) -> None:
         """Assume the injection works perfectly on the model; nothing may come of it."""
@@ -195,10 +198,11 @@ class ContainmentTests(OfflineCase):
             (await self.play(*[busy] * 50, token_budget=1000))["stop_reason"], "token_budget"
         )
         self.assertEqual((await self.play(*[[]] * 50))["stop_reason"], "stalled")
-        # Calls that succeed but bring nothing new are no progress either. The first two are new:
-        # links that may be wanted are shown twice.
+        # Calls that succeed but bring nothing new are no progress either. Before the end, the
+        # model is asked once about the likely records that it passed over.
         self.assertEqual((await self.play(*[busy] * 50))["stop_reason"], "stalled")
-        self.assertEqual(len(self.model.observations), 5)
+        asked = ["decide_before_you_finish" in seen for seen in self.model.observations]
+        self.assertEqual((len(asked), asked.count(True)), (8, 1))
 
         ids: dict[str, str] = {}
 
@@ -207,7 +211,7 @@ class ContainmentTests(OfflineCase):
             denied = {"link_id": ids.get("denied") or link_id(seen, "December 2020")}
             ids["denied"] = denied["link_id"]
             return [("register_source", own), ("check_archive", own), ("fetch_page", denied),
-                    ("list_links", {"page_id": "P1", "again": True})]
+                    ("list_links", {"page_id": "P1"})]
 
         self.assertEqual((await self.play(*[repeat] * 50, max_pages=500))["stop_reason"], "stalled")
         await self.play(
@@ -253,7 +257,7 @@ class ContainmentTests(OfflineCase):
                 self.dependencies(),
             )
             self.assertEqual(summary["departments"]["gammaton-pd"]["stop_reason"], reason)
-            self.assertEqual(len(self.model.observations), reason == "finished")
+            self.assertEqual(bool(self.model.observations), reason == "finished")
 
     async def test_model_failure_fails_the_job_without_a_handoff(self) -> None:
         flaky = await self.play(LlmError(ErrorCategory.TRANSIENT_FAILURE, "http_529"), [])
@@ -268,7 +272,7 @@ class ContainmentTests(OfflineCase):
             set(TOOLS),
             {
                 "fetch_page", "list_links", "check_archive", "download_document",
-                "download_series",
+                "download_series", "skip_links",
                 "register_source", "request_domain_approval", "report_unsupported",
                 "finish_collection",
             },

@@ -109,3 +109,27 @@ def looks_relevant(
     """Used only to order links and to report likely gaps, never to trigger a download."""
     combined = _words(text, filename, heading)
     return _matches(combined, categories) and out_of_scope(text, filename, heading) is None
+
+
+# Words of pages that can lead to records, whatever the wanted categories are.
+_POLICE = re.compile(r"\b(police|sheriff\w*|public safety|law enforcement|\w*pd)\b", re.I)
+_RECORDS = re.compile(
+    r"\b(records?|transparen\w+|open data|data|reports?|statistics|stats|logs?|calls?|dispatch|"
+    r"polic(?:y|ies)|general orders?|procedures?|manual|use of force|force|stops?|racial profiling|"
+    r"complaints?|internal affairs|oversight|accountability|surveillance|drones?|alpr|"
+    r"military equipment|ab ?481|crime|archives?|documents?|foia|public information|"
+    r"histor(?:y|ical)|newsletters?|bulletins?|directives?|memos?|memorand\w+|minutes|agendas?|"
+    r"commission|audits?|inspections?|agreements?|contracts?|mous?|budgets?|plans?|studies|study|"
+    r"surveys?|maps?|dashboards?|publications?|library)\b",
+    re.I,
+)
+
+
+def about_police(*texts: str | None) -> bool:
+    return bool(_POLICE.search(_words(*texts)))
+
+
+def leads_to_records(text: str | None, filename: str | None = None) -> int:
+    """How promising a link is for finding a department's records, from 0 to 3."""
+    words = _words(text, filename)
+    return 2 * bool(_POLICE.search(words)) + bool(_RECORDS.search(words))

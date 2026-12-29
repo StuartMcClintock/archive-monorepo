@@ -200,8 +200,8 @@ class RuleModel:
         for link in (page or {}).get("unapproved_external_links", []):
             if link["status"] == "unapproved_host" and re.search(r"call log", link["text"], re.I):
                 calls.append(_call("request_domain_approval", link, reason="May host call logs"))
-        if not calls and seen["other_pages_with_unhandled_links"]:
-            for other in seen["other_pages_with_unhandled_links"]:
+        if not calls and seen["other_pages_with_links_left"]:
+            for other in seen["other_pages_with_links_left"]:
                 if not any(o["target"] == other["id"] for o in seen["results_of_last_turn"]):
                     if self._visits(other["id"]) < 2:
                         calls.append(
