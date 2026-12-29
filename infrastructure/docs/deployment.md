@@ -103,6 +103,7 @@ attestation and `archival authorize` still block every collection.
 
 - [ ] **M** Set `MAX_RUNTIME_MINUTES=30` and `STOP_GRACE_MINUTES=5`, run `./infra stop`, `start` and `bootstrap`, and close every session. After 30 minutes, `./infra status` shows `stopped`, not `terminated`. Set the values back, and run `bootstrap` again
 - [ ] **M** `./infra extend 30m` changes `./infra runtime`, and after a new start the normal limit is back
+- [ ] **E** Start a short collection with `--then-stop`. About 6 minutes after it ends, `./infra status` on your Mac shows `stopped`
 
 **Resources and cost**
 

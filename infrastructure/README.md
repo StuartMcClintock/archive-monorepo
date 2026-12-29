@@ -166,6 +166,8 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | M | `./infra pull-findings police --maps` | Download the scout's maps to `police-archival/data/maps/`. A later map replaces an earlier one |
 | E | `sudo archival findings police [name]` | Lists what these two left, or prints one file |
 | E | `sudo archival stop-jobs` | Ends collections cleanly |
+| E | `sudo archival collect <project> --then-stop -- <options>` | Also stops the instance, 5 minutes after the last job is done. For `scout` and `find` too |
+| E | `sudo archival then-stop`, `then-stop --cancel` | The same for a job that is already running, or not after all |
 | E | `sudo archival --help` | Everything else |
 
 When the sign-in expires or is too old, commands end with code 10 and tell you how to sign in again. Expect that after 12 hours. What was already running on the
@@ -277,6 +279,10 @@ sudo archival logs curriculum
 
 `collect` refuses to start without a build, tests, verification and authorization for this exact commit, with little disk space or runtime left, or beside another
 job. The police application's own live switch and attestation still apply. You can bypass `archival` with plain Docker commands. Don't.
+
+With `--then-stop`, before the `--`, the instance stops by itself when no job has been running for 5 minutes, also if the job failed or ran out of
+credits. The archive stays on its volume, and `./infra start` brings the instance back. Ending jobs yourself, updating and restarting cancel it. The
+normal time limit still applies as a backup, so extend it for a long run.
 
 Jobs do not continue after a stop. Start them again: both applications recognize what they already have.
 

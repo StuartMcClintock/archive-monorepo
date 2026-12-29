@@ -32,6 +32,8 @@ STATE = Path("/var/lib/archival/state")
 INCOMING = Path("/var/lib/archival/incoming")
 LOGS = Path("/var/log/archival")
 DEADLINE = Path("/run/archival/deadline")
+THEN_STOP = Path("/run/archival/then-stop")   # In /run too, so it is forgotten at the next start.
+IDLE_SECONDS = 300   # Without a job before the instance stops, so that you can start another one.
 CLEAN = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8", "COMPOSE_PARALLEL_LIMIT": "1"}
 MIB = 1024 * 1024
 LIVE_PHRASE = "I-AM-AUTHORIZED-TO-COLLECT"   # police-archival/src/police_archive/security/preflight.py
@@ -358,6 +360,7 @@ def up(args):
 
 def down(args):
     need_volume()
+    _forget_then_stop()   # An update begins with this, and must not be cut off.
     if containers(args.project, jobs=True):
         stop_containers(containers(args.project, jobs=True), settings()["STOP_GRACE_MINUTES"] * 60)
     compose(args.project, "--profile", "*", "down", log=LOGS / f"up-{args.project}.log")   # never --volumes
@@ -456,7 +459,11 @@ def start_job(args, service, command):
     alone = ["--no-deps"] if service != "finder_service" else []   # the finder starts its lookup service. The others are running already
     compose(project, "--profile", "*", "run", "--detach", *alone, "-T", "--name", name, rules[service], command, *args.arguments, extra=values)
     _watch_start(project, name)
+    if args.then_stop:
+        _remember_then_stop()
     print(f"started {name}{f' with the model {model}' if model else ''}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}\n  sudo archival jobs\n  sudo archival stop-jobs")
+    if THEN_STOP.exists():
+        print(THEN_STOP_NOTE)
 
 
 def _watch_start(project, name):
@@ -492,7 +499,54 @@ def stop_containers(items, grace):
     run("docker", "stop", "-t", "10", *ids, check=False)
 
 
+THEN_STOP_NOTE = "The instance stops by itself when no job has been running for 5 minutes. To keep it on: sudo archival then-stop --cancel"
+
+
+def _remember_then_stop(idle_since=None):
+    THEN_STOP.parent.mkdir(mode=0o755, exist_ok=True)
+    THEN_STOP.write_text(json.dumps({"idle_since": idle_since}) + "\n")
+
+
+def _forget_then_stop():
+    if THEN_STOP.exists():
+        THEN_STOP.unlink()
+        print("the instance no longer stops by itself when jobs are done. The normal time limit still applies")
+
+
+def then_stop(args):
+    """Stop the instance when the running collection is done, however it ends. The time limit stays as a backup."""
+    if args.check:
+        return _stop_if_done()
+    if args.cancel:
+        return _forget_then_stop() if THEN_STOP.exists() else print("nothing to cancel")
+    if not containers(jobs=True):
+        raise Refused("no job is running. To stop the instance now, on your Mac: ./infra stop")
+    _remember_then_stop()
+    print(THEN_STOP_NOTE)
+
+
+def _stop_if_done():
+    """Used by a timer. If Docker gives no answer, this fails and nothing is stopped before the time limit."""
+    if not THEN_STOP.exists():
+        return
+    if containers(jobs=True):
+        return _remember_then_stop()
+    try:
+        since = json.loads(THEN_STOP.read_text())["idle_since"]
+    except (ValueError, KeyError, TypeError):
+        since = None
+    if not isinstance(since, int):
+        return _remember_then_stop(uptime())
+    if uptime() - since < IDLE_SECONDS:
+        return
+    print("all jobs are done, so the instance is stopped now, as asked", flush=True)
+    if rest := [item["ID"] for item in containers()]:
+        run("docker", "stop", "-t", "20", *rest, check=False)
+    run("systemctl", "poweroff")   # AWS then counts the instance as stopped: InstanceInitiatedShutdownBehavior
+
+
 def stop_jobs(args):
+    _forget_then_stop()   # Whoever ends jobs by hand is there, and may have other plans.
     jobs = containers(jobs=True)
     if jobs:
         stop_containers(jobs, args.grace_seconds)
@@ -623,6 +677,8 @@ def show_runtime(_args=None):
     active = all(run("systemctl", "is-active", f"archival-{name}.timer", check=False).returncode == 0 for name in ("autostop", "hardstop"))
     print(f"running for {up_for // 3600}h{up_for % 3600 // 60:02d}m; automatic stop in {left // 3600}h{left % 3600 // 60:02d}m; "
           f"jobs are ended {values['STOP_GRACE_MINUTES']} minutes before that")
+    if THEN_STOP.exists():
+        print(THEN_STOP_NOTE)
     if not active:
         raise Refused("WARNING: the automatic stop is NOT active. Stop the instance yourself: ./infra stop")
 
@@ -854,12 +910,13 @@ def main():
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--services", action="store_true", help="the services instead of the latest job")
     add("models", show_models).add_argument("name", nargs="?", help="make this one the default")
-    add("check-findings", check_findings).set_defaults(alongside=False)
+    add("check-findings", check_findings).set_defaults(alongside=False, then_stop=False)
     add("findings", findings).add_argument("name", nargs="?")
     for name, handler in (("up", up), ("collect", collect), ("scout", scout), ("find", find)):   # all but up pass everything after "--" to the application
         command = add(name, handler)
         command.add_argument("--alongside", action="store_true", help="although the other project is running")
         if name != "up":
+            command.add_argument("--then-stop", action="store_true", help="stop the instance when the job is done, however it ends")
             command.add_argument("--model", metavar="name", help='police: a name from "archival models", for this run only')
         else:
             command.add_argument("--profile", action="append", choices=sorted({n for p in PROJECTS.values() for n in p["profiles"]}))
@@ -870,6 +927,9 @@ def main():
     stop = add("stop-jobs", stop_jobs, project=False, help="end running collections cleanly")
     stop.add_argument("--all", action="store_true", help="then stop the services too")
     stop.add_argument("--grace-seconds", type=int, default=900)
+    ending = add("then-stop", then_stop, project=False, help="stop the instance when the running job is done").add_mutually_exclusive_group()
+    ending.add_argument("--cancel", action="store_true", help="keep the instance on after all")
+    ending.add_argument("--check", action="store_true", help="used by a timer")
     add("set-secret", set_secret).add_argument("name")
     add("edit", edit, help="edit a settings file").add_argument("file")
     add("compose", compose_command, help='run any docker compose command, given after "--"')
