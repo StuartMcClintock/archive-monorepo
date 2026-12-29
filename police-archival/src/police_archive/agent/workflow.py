@@ -45,6 +45,8 @@ class StopReason(StrEnum):
     STEP_BUDGET = "step_budget"
     TOKEN_BUDGET = "token_budget"
     STALLED = "stalled"
+    DEPARTMENT_STORAGE_LIMIT = "department_storage_limit"  # limits.max_department_bytes
+    ARCHIVE_STORAGE_LIMIT = "archive_storage_limit"  # storage.max_total_bytes, for all departments
     NO_ACCESSIBLE_SOURCE = "no_accessible_source"
 
 
@@ -78,6 +80,13 @@ class DepartmentWorkflow:
         self._acquirer.log.write("stop", reason=reason.value)
         return Phase.DONE
 
+    def _storage_limit(self) -> StopReason | None:
+        """Every further download would fail, and each would cost tokens and a request."""
+        budget = self._acquirer.budget
+        if budget.parent is not None and budget.parent.full:
+            return StopReason.ARCHIVE_STORAGE_LIMIT
+        return StopReason.DEPARTMENT_STORAGE_LIMIT if budget.full else None
+
     async def _revisit(self) -> Phase:
         """Recheck known URLs, least recently checked first, using HTTP validators."""
         documents = sorted(
@@ -89,6 +98,8 @@ class DepartmentWorkflow:
             key=lambda known: (known.last_checked_at, known.source_url),
         )
         for known in documents[: self.state.limits.max_revisits]:
+            if self._storage_limit():
+                break  # The next run begins with those that were not checked now.
             entry = self._acquirer.archive.find_content(known.current_sha256)
             await self._acquirer.acquire(
                 AcquireRequest(
@@ -110,6 +121,8 @@ class DepartmentWorkflow:
         return Phase.SEED
 
     async def _seed(self) -> Phase:
+        if full := self._storage_limit():
+            return self._stop(full)
         # Opening pages is pointless if the model is already known to be unavailable.
         self._model.ensure_available()
         state, archive = self.state, self._acquirer.archive
@@ -142,6 +155,8 @@ class DepartmentWorkflow:
 
     async def _decide(self) -> Phase:
         state = self.state
+        if full := self._storage_limit():  # Another department may have used up the archive.
+            return self._stop(full)
         if state.steps_used >= state.limits.max_agent_steps:
             return self._stop(StopReason.STEP_BUDGET)
         counts = Counter(item.status.value for item in self._acquirer.outcomes.values())
@@ -190,6 +205,8 @@ class DepartmentWorkflow:
             self.state.recent.append(result)
             if self._toolbox.finished:
                 return self._stop(StopReason.FINISHED)
+            if full := self._storage_limit():
+                return self._stop(full)
             await asyncio.sleep(0)
         if not self._calls:
             self.state.recent.append(

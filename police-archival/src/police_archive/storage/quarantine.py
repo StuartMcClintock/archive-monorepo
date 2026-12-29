@@ -24,23 +24,31 @@ class ByteBudget:
     def __init__(self, limit: int, used: int = 0, parent: ByteBudget | None = None) -> None:
         self._limit = limit
         self._used = used
-        self._parent = parent
+        self.parent = parent
+        self._refused = False
 
     @property
     def used(self) -> int:
         return self._used
 
+    @property
+    def full(self) -> bool:
+        """This budget or its parent refused something or is used up, whatever was given back."""
+        own = self._refused or self._used >= self._limit
+        return own or (self.parent is not None and self.parent.full)
+
     def take(self, amount: int) -> None:
         if self._used + amount > self._limit:
+            self._refused = True
             raise StorageLimitError(f"storage budget of {self._limit} bytes reached")
-        if self._parent:
-            self._parent.take(amount)
+        if self.parent:
+            self.parent.take(amount)
         self._used += amount
 
     def give_back(self, amount: int) -> None:
         self._used -= amount
-        if self._parent:
-            self._parent.give_back(amount)
+        if self.parent:
+            self.parent.give_back(amount)
 
 
 def directory_bytes(root: Path) -> int:

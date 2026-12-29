@@ -169,6 +169,8 @@ class Toolbox:
             succeeded = succeeded or ok
             kept = 1 if result.startswith(_PAGE_OPENED) else 2
             counts[":".join(result.split(";", 1)[0].split(":")[:kept])] += 1
+            if self._acquirer.budget.full:
+                break  # The workflow stops too.
         return succeeded, ", ".join(f"{count} {result}" for result, count in counts.most_common())
 
     def _is_one_record(self, fetched: Fetched, data: bytes) -> bool:
