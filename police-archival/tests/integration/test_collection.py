@@ -59,7 +59,7 @@ class BackfillTests(CollectionCase):
         self.assertNotIn("https://www.betatown.example/finance/budget.pdf", self.upstream.urls())
 
         text = (self.archive / "runs" / summary["run_id"] / "summary.md").read_text()
-        self.assertIn("Observed coverage: 2021-01-01 to 2021-12-31; 2022-11-01", text)
+        self.assertIn("Observed coverage of calls: 2021-01-01 to 2021-12-31; 2022-11-01", text)
         self.assertIn("records.cloudshare.example", text)
 
     async def test_original_bytes_derivatives_and_provenance(self) -> None:

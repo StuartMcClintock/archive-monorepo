@@ -140,8 +140,10 @@ class FixtureScanner:
         )
 
 
-def in_process_worker(job: ProcessorJob, source: Path, output_dir: Path) -> None:
-    result = extract(job.format, source, output_dir, job.preview)
+def in_process_worker(
+    job: ProcessorJob, source: Path, output_dir: Path, recognize: bool = True
+) -> None:
+    result = extract(job.format, source, output_dir, job.preview, recognize)
     (output_dir / STATUS_FILE).write_text(
         json.dumps({"status": result.status, "detail": result.detail, "outputs": result.outputs})
     )
@@ -154,7 +156,7 @@ class FixtureExtractor(SpoolExtractor):
         self,
         quarantine: Path,
         staging: Path,
-        worker: Callable[[ProcessorJob, Path, Path], None] = in_process_worker,
+        worker: Callable[[ProcessorJob, Path, Path, bool], None] = in_process_worker,
     ) -> None:
         super().__init__(quarantine, staging, timeout_seconds=5, poll_seconds=0)
         (staging / "jobs").mkdir(parents=True, exist_ok=True)

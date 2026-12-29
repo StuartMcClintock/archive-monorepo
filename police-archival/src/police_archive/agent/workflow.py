@@ -8,6 +8,7 @@ Only DECIDE calls the model. REVISIT and SEED are deterministic.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
@@ -15,6 +16,7 @@ from enum import StrEnum
 from police_archive.agent.prompts import SYSTEM_PROMPT
 from police_archive.agent.state import ARCHIVED, NEW, AgentState
 from police_archive.agent.toolbox import Toolbox
+from police_archive.agent.tools import tool_definitions
 from police_archive.config import Mode
 from police_archive.fetch.html import ParsedLink
 from police_archive.llm.base import (
@@ -27,7 +29,7 @@ from police_archive.llm.session import RunModel
 from police_archive.orchestration.acquire import AcquireRequest, Acquirer
 
 MAX_IDLE_TURNS = 3
-_OVERHEAD_CHARS = len(SYSTEM_PROMPT) + 6_000  # Prompt plus tool definitions, roughly.
+_OVERHEAD_CHARS = len(SYSTEM_PROMPT) + len(json.dumps(tool_definitions()))
 
 
 class Phase(StrEnum):
@@ -79,7 +81,11 @@ class DepartmentWorkflow:
     async def _revisit(self) -> Phase:
         """Recheck known URLs, least recently checked first, using HTTP validators."""
         documents = sorted(
-            self._acquirer.archive.sources.documents.values(),
+            (
+                known
+                for known in self._acquirer.archive.sources.documents.values()
+                if known.classification.category in self.state.categories
+            ),
             key=lambda known: (known.last_checked_at, known.source_url),
         )
         for known in documents[: self.state.limits.max_revisits]:
@@ -139,7 +145,10 @@ class DepartmentWorkflow:
         if state.steps_used >= state.limits.max_agent_steps:
             return self._stop(StopReason.STEP_BUDGET)
         counts = Counter(item.status.value for item in self._acquirer.outcomes.values())
-        observation = state.observation(counts, MAX_OBSERVATION_CHARS)
+        files = Counter(
+            entry.classification.category.value for entry in self._acquirer.archive.entries
+        )
+        observation = state.observation(counts, MAX_OBSERVATION_CHARS, files)
         # Four characters per token is rough, but this only decides whether to start a turn.
         estimate = (len(observation) + _OVERHEAD_CHARS) // 4
         if state.tokens_used + estimate > state.limits.token_budget:

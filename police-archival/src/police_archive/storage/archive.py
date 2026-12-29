@@ -19,6 +19,8 @@ from pathlib import Path
 
 from police_archive.config import Department
 from police_archive.models import (
+    Category,
+    CategoryCoverage,
     Certainty,
     Classification,
     CollectionPage,
@@ -39,6 +41,7 @@ from police_archive.util import atomic_write_json, atomic_write_text, copy_verif
 
 COUNTRY = "US"
 UNKNOWN_COVERAGE = "unknown-coverage"
+LONG_SILENCE_DAYS = 92  # Most councils and newsletters appear at least every three months.
 
 
 @dataclass
@@ -302,8 +305,40 @@ class DepartmentArchive:
             self.directory / "sources.json", self.sources.model_dump(mode="json")
         )
 
+    def periods_of(self, category: Category) -> list[DateSpan]:
+        return merge_spans([
+            entry.coverage
+            for entry in self.entries
+            if entry.coverage and entry.classification.category is category
+        ])
+
     def observed_periods(self) -> list[DateSpan]:
-        return merge_spans([entry.coverage for entry in self.entries if entry.coverage])
+        """Of the call records. Mixed with minutes and news, gaps in the logs would be hidden."""
+        return self.periods_of(Category.CALLS)
+
+    def coverage_by_category(self) -> dict[str, CategoryCoverage]:
+        """Only the categories that the archive has something of."""
+        found = {}
+        for category in Category:
+            entries = [e for e in self.entries if e.classification.category is category]
+            spans = [entry.coverage for entry in entries if entry.coverage]
+            if entries:
+                found[category.value] = CategoryCoverage(
+                    files=len(entries),
+                    undated=len(entries) - len(spans),
+                    first=min((span.start for span in spans), default=None),
+                    last=max((span.end for span in spans), default=None),
+                )
+        return found
+
+    def long_silences(self) -> list[tuple[Category, DateSpan]]:
+        """Months without minutes or a newsletter. Other categories have no regular rhythm."""
+        return [
+            (category, span)
+            for category in (Category.MEETINGS, Category.NEWSLETTERS)
+            for span in uncovered_between(self.periods_of(category))
+            if (span.end - span.start).days >= LONG_SILENCE_DAYS
+        ]
 
     def write_metadata(self) -> None:
         department = self.department
@@ -332,15 +367,20 @@ class DepartmentArchive:
             {
                 "schema_version": 1,
                 "department_id": department.id,
-                "status": "partial" if periods else "unknown",
+                "status": "partial" if any(e.coverage for e in self.entries) else "unknown",
                 "observed_periods": [span.model_dump(mode="json") for span in periods],
                 "uncovered_intervals": [
                     span.model_dump(mode="json") for span in uncovered_between(periods)
                 ],
+                "by_category": {
+                    name: item.model_dump(mode="json")
+                    for name, item in self.coverage_by_category().items()
+                },
                 "versions_with_unknown_coverage": sum(
                     entry.coverage is None for entry in self.entries
                 ),
                 "note": (
+                    "observed_periods and uncovered_intervals are of the category calls. "
                     "Periods are confirmed or likely: see coverage_certainty in the manifests. "
                     "Uncertain guesses are not counted. Completeness "
                     "within or outside them has not been established. An uncovered interval may "

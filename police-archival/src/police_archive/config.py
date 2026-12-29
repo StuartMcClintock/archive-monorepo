@@ -14,7 +14,7 @@ import yaml
 from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_validator
 
 from police_archive.llm.contract import LlmFileSettings
-from police_archive.models import Strict
+from police_archive.models import Category, Strict
 from police_archive.network.url_policy import PolicyError, host_of, normalize_host, normalize_url
 
 US_STATES = frozenset(
@@ -176,6 +176,7 @@ class RunSettings(Strict):
     workers: int = Field(2, ge=1)
     max_workers: int = Field(8, ge=1, le=64)
     no_limits: bool = False
+    categories: list[Category] = Field(default_factory=lambda: list(Category), min_length=1)
     # For each department in one run, when no_limits lifts its token_budget. None: no ceiling.
     token_ceiling: int | None = Field(3_000_000, ge=1_000)
     user_agent: str = Field("police-archive/0.1", pattern=r"^[\x20-\x7e]{3,200}$")
@@ -215,7 +216,7 @@ class ServiceSettings(Strict):
     lookup_url: str = Field("http://lookup:8084", pattern=r"^http://[a-z0-9.-]+:\d+$")
     clamd_socket: Path = Path("/run/clamd/clamd.sock")
     max_definition_age_hours: float = Field(72, gt=0)
-    processor_timeout_seconds: float = Field(300, gt=0)
+    processor_timeout_seconds: float = Field(1200, gt=0)
 
 
 class ScoutSettings(Strict):

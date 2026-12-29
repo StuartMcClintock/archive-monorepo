@@ -24,6 +24,9 @@ run:
   workers: 2                   # Departments, or agencies for the finder, at the same time.
   max_workers: 8               # Ceiling for --workers.
   user_agent: "police-archive/0.1"
+  # What to collect. Leave some out to collect them in a later run, or name them for one run with
+  # --category. See README.md for what belongs to each.
+  categories: [calls, meetings, residents, news, accountability, newsletters, notices]
   # true lifts max_pages, max_files, max_revisits, max_agent_steps, token_budget and
   # agent_timeout_seconds, here, in departments.yaml and in hard_limits. Download sizes, storage,
   # request pacing, token_ceiling and any llm.broker_token_ceiling still apply. For one run: --limits
@@ -108,4 +111,5 @@ services:
   lookup_url: http://lookup:8084
   clamd_socket: /run/clamd/clamd.sock
   max_definition_age_hours: 72
-  processor_timeout_seconds: 300
+  # Includes waiting for the files of other departments. One scan can take two minutes to read.
+  processor_timeout_seconds: 1200

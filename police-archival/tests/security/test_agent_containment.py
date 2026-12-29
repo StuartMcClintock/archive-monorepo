@@ -267,6 +267,7 @@ class ContainmentTests(OfflineCase):
             set(TOOLS),
             {
                 "fetch_page", "list_links", "check_archive", "download_document",
+                "download_series",
                 "register_source", "request_domain_approval", "report_unsupported",
                 "finish_collection",
             },

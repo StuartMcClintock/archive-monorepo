@@ -6,6 +6,7 @@ import unittest
 import zipfile
 from datetime import date
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from police_archive.documents.dates import extract_spans, verify_span
@@ -13,7 +14,13 @@ from police_archive.documents.signature import FileFacts, SignatureRejected, ide
 from police_archive.models import ExtractionStatus, FileFormat
 from police_archive.processing import ocr
 from police_archive.processing.extract import PREVIEW_ROWS, extract, neutralize_cell
-from tests.support.documents import make_encrypted_pdf, make_pdf, make_scanned_pdf, make_xlsx
+from tests.support.documents import (
+    make_docx,
+    make_encrypted_pdf,
+    make_pdf,
+    make_scanned_pdf,
+    make_xlsx,
+)
 
 
 class DateTests(unittest.TestCase):
@@ -60,6 +67,8 @@ class SignatureTests(unittest.TestCase):
         cases = [
             (make_pdf("x"), "view.aspx", "application/pdf", FileFormat.PDF),
             (make_pdf("x"), "a.pdf", "application/octet-stream", FileFormat.PDF),
+            (make_docx(["x"]), "minutes.docx", "application/octet-stream", FileFormat.DOCX),
+            (make_docx(["x"]), "minutes.docx", "application/msword", FileFormat.DOCX),
             (b"a,b\n1,2\n", "a.csv", "application/vnd.ms-excel", FileFormat.CSV),
             (b'{"a": 1}', "export", "application/json", FileFormat.JSON),
             (b"plain", "a.txt", "text/plain", FileFormat.TEXT),
@@ -109,7 +118,7 @@ class ExtractionTests(unittest.TestCase):
         self.assertIn("SYN-1 ALARM", (self.out / "text.txt").read_text())
         blank = self.run_extract(FileFormat.PDF, make_pdf(""))
         self.assertEqual(blank.status, ExtractionStatus.UNSUPPORTED)
-        self.assertIn("ocr", blank.detail or "")
+        self.assertEqual(blank.detail, "pages:1;no_text_layer")
 
     def test_a_preview_recognizes_scans_and_reads_only_the_start(self) -> None:
         def preview(data: bytes, seen: dict[int, tuple[str, int]]) -> tuple[str, str]:
@@ -135,6 +144,50 @@ class ExtractionTests(unittest.TestCase):
         rows = make_xlsx([[number] for number in range(PREVIEW_ROWS + 50)])
         self.run_extract(FileFormat.XLSX, rows, preview=True)
         self.assertEqual(len((self.out / "sheet-01.csv").read_text().split()), PREVIEW_ROWS)
+
+    def test_scanned_pages_are_read_in_full_files(self) -> None:
+        def read(data: bytes, seen: Any, **options: Any) -> tuple[str, str]:
+            with (mock.patch.object(ocr, "available", return_value=True),
+                  mock.patch.object(ocr, "read_pages", side_effect=seen) as reader):
+                self.source.write_bytes(data)
+                result = extract(FileFormat.PDF, self.source, self.out, **options)
+            self.asked = reader.call_args.args if reader.called else None
+            return result.status.value, result.detail or ""
+
+        some = [{n: (f"PAGE {n} motion carried", 90) for n in range(4)}]
+        self.assertEqual(read(make_scanned_pdf(5), some),
+                         ("extracted", "pages:5;ocr_confidence:90;scanned_pages_not_read:1"))
+        self.assertEqual(self.asked[1], [0, 1, 2, 3, 4])
+        self.assertLessEqual(self.asked[2], 120)
+        text = (self.out / "text.txt").read_text()
+        self.assertIn("--- page 4 of 5 ---\nPAGE 3 motion carried", text)
+        self.assertEqual(read(make_scanned_pdf(), RuntimeError()),
+                         ("unsupported", "pages:1;ocr_failed:RuntimeError;no_text_layer"))
+        self.assertEqual(read(make_pdf("short"), RuntimeError()),
+                         ("extracted", "pages:1;ocr_failed:RuntimeError"))
+        self.assertEqual(read(make_scanned_pdf(), some, recognize=False),
+                         ("unsupported", "pages:1;no_text_layer"))
+        self.assertIsNone(self.asked)
+
+    def test_docx(self) -> None:
+        result = self.run_extract(FileFormat.DOCX, make_docx(
+            ["Town Council Minutes", "October 27, 2026"], [["Motion", "Vote"], ["Pave", "5-0"]]
+        ))
+        self.assertEqual((result.status, result.outputs),
+                         (ExtractionStatus.EXTRACTED, ["text.txt"]))
+        self.assertEqual((self.out / "text.txt").read_text(),
+                         "Town Council Minutes\nOctober 27, 2026\nMotion\tVote\nPave\t5-0\n")
+        for detail, data in {
+            "macro_enabled": make_docx(["x"], extra={"word/vbaProject.bin": b"x"}),
+            "embedded_objects": make_docx(["x"], extra={"word/embeddings/a.bin": b"x"}),
+            "xml_with_a_document_type": make_docx(["x"], prefix="<!DOCTYPE a [<!ENTITY b 'c'>]>"),
+            "not_a_docx": make_xlsx([["x"]]),
+        }.items():
+            with self.subTest(detail):
+                refused = self.run_extract(FileFormat.DOCX, data)
+                self.assertEqual((refused.status, refused.detail),
+                                 (ExtractionStatus.REJECTED, detail))
+        self.assertEqual(self.run_extract(FileFormat.DOCX, make_docx([""])).detail, "no_text")
 
     @unittest.skipUnless(ocr.available(), "needs the language data of the processor image")
     def test_real_text_recognition(self) -> None:

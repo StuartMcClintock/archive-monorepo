@@ -4,6 +4,7 @@ import unittest
 
 from police_archive.agent.relevance import looks_relevant, out_of_scope
 from police_archive.fetch.html import mask_sensitive, parse_page
+from police_archive.models import Category
 from police_archive.network.robots import parse_robots
 from police_archive.network.throttle import HostThrottle, parse_retry_after
 
@@ -29,6 +30,21 @@ class HtmlTests(unittest.TestCase):
             ],
         )
         self.assertEqual(page.links[0].heading, "2021")
+
+    def test_files_of_city_website_systems(self) -> None:
+        for path, kind in (
+            ("AgendaCenter/ViewFile/Minutes/_10272026-654", "document"),
+            ("AgendaCenter/ViewFile/Agenda/_12152026-813?packet=true", "document"),
+            ("Archive.aspx?ADID=5703", "document"),
+            ("DocumentCenter/View/3259/Activity-Report-PDF", "document"),
+            ("minutes.docx", "document"),
+            ("minutes.doc", "unsupported_file"),
+            ("AgendaCenter/City-Council-2", "page_or_unknown"),
+            ("Archive.aspx?AMID=72", "page_or_unknown"),
+        ):
+            with self.subTest(path):
+                (link,) = parse_page(f"<a href='/{path}'>x</a>".encode(), BASE).links
+                self.assertEqual(link.kind, kind)
 
     def test_table_bodies_never_reach_the_excerpt(self) -> None:
         page = parse_page(
@@ -61,6 +77,34 @@ class RelevanceTests(unittest.TestCase):
         self.assertIsNone(out_of_scope("Download CSV", "x.csv", "Calls for Service 2020"))
         self.assertTrue(looks_relevant("CAD export", "cad_2020.csv"))
         self.assertFalse(looks_relevant("Parking map"))
+
+    def test_wanted_records_may_mention_arrests_and_lists_of_people_stay_out(self) -> None:
+        news, minutes = Category.NEWS, Category.MEETINGS
+        for text, heading, category in (
+            ("Press Release: Arrest in Homicide", None, news),
+            ("2 Arrested in Lacey's Spring Shooting", None, news),
+            ("Warrant leads to arrest on Oak Street", "News", news),
+            ("Police respond to active shooter incident", None, news),
+            ("Jail Committee Minutes", None, minutes),
+            ("Most Recent Crime and Crash Report", None, Category.CALLS),
+            ("October 5, 2026 Minutes", "Jail Board", minutes),
+            ("Sheriff's Sale Listings", None, Category.NOTICES),
+            ("2025 Use of Force Report", None, Category.ACCOUNTABILITY),
+        ):
+            with self.subTest(text):
+                self.assertIsNone(out_of_scope(text, None, heading, category))
+        for text, heading in (
+            ("Arrest Log", "Press Releases"), ("Arrests for 08/04/2026", "Press Releases"),
+            ("Jail Roster", "News"), ("Daily Bookings", "News"), ("Inmate Search", "Minutes"),
+            ("Most Wanted", "Crime Alerts"), ("Inmates", "News"),
+        ):
+            for category in Category:  # Whatever the model claims it to be.
+                with self.subTest(text, category=category):
+                    self.assertEqual(
+                        out_of_scope(text, None, heading, category), "excluded_record_type"
+                    )
+        self.assertTrue(looks_relevant("October 5 Minutes"))
+        self.assertFalse(looks_relevant("October 5 Minutes", categories=[Category.CALLS]))
 
 
 class RobotsTests(unittest.TestCase):

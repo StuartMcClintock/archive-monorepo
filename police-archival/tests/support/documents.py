@@ -1,4 +1,4 @@
-"""Builds tiny synthetic PDF and XLSX files in memory."""
+"""Builds tiny synthetic PDF, XLSX and DOCX files in memory."""
 
 from __future__ import annotations
 
@@ -71,4 +71,31 @@ def make_xlsx(rows: list[list[object]], extra_entries: dict[str, bytes] | None =
         with zipfile.ZipFile(buffer, "a") as archive:
             for name, data in extra_entries.items():
                 archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def make_docx(
+    paragraphs: list[str],
+    rows: list[list[str]] | None = None,
+    extra: dict[str, bytes] | None = None,
+    prefix: str = "",
+) -> bytes:
+    def paragraph(text: str) -> str:
+        return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+    table = "".join(
+        "<w:tr>" + "".join(f"<w:tc>{paragraph(cell)}</w:tc>" for cell in row) + "</w:tr>"
+        for row in rows or []
+    )
+    body = "".join(map(paragraph, paragraphs)) + (f"<w:tbl>{table}</w:tbl>" if table else "")
+    space = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    parts = {
+        "[Content_Types].xml": b"<Types/>",
+        "word/document.xml": f"<?xml version='1.0' encoding='UTF-8'?>{prefix}<w:document "
+        f"xmlns:w='{space}'><w:body>{body}</w:body></w:document>".encode(),
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in (parts | (extra or {})).items():
+            archive.writestr(name, data)
     return buffer.getvalue()

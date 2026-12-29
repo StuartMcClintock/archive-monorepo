@@ -28,8 +28,9 @@
 3. Leading bytes, every claimed filename and the declared type must agree on a supported format.
 4. clamd must return a clean verdict with fresh definitions.
 5. The offline processor parses it. Encryption, macros, embedded objects, suspicious compression, a
-   crash or no answer leave it in quarantine. An ordinary parse failure, or a PDF without a text
-   layer, keeps the original and records that status.
+   crash or no answer leave it in quarantine. An ordinary parse failure, or a PDF without readable
+   text, keeps the original and records that status. Scanned pages are read last, for up to two minutes. If that
+   crashes the parser, the file is parsed once more without it.
 6. The original (re-hashed from quarantine) and the derivatives are copied into place atomically, and
    the manifest, sources and index are updated in that order.
 
@@ -52,6 +53,10 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
 - **Stateless model turns.** Each turn is a fresh request containing one bounded observation. Cost
   per turn does not grow, and injected page text does not persist in a transcript. The model relies
   on the observation for memory.
+- **Whole series in one call.** `download_series` takes ranges such as `L12-L40`, because the minutes of a town can be
+  hundreds of files. Every link still passes the same checks as a single download. The ids are one string, because
+  the CLI backends accept only plain values. A page that is itself a record, such as one news release, is kept without a
+  second turn, unless it has a login or links to files not seen before.
 - **Link ids instead of URLs.** This removes both invented URLs and data leakage through crafted
   query strings. The cost is that only links on a page, or listed by the operator, are reachable.
 - **Three agents, three prompts, one broker.** A request names the agent, and the broker maps that name to a
@@ -81,9 +86,12 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
   ever a guess. The document's text is read by the collector and never sent to the model. Only the scout sends
   the start of a few files, to describe them.
 
+  Only logs are dated by their entries. Minutes, a release or a newsletter mention many other dates, so for
+  these the link's own words are compared with the first lines of the document.
+
   | `coverage_certainty` | Meaning |
   | --- | --- |
-  | `confirmed` | A full period is stated, and the dates of the entries agree |
+  | `confirmed` | A full period is stated, and the dates of the entries, or the first lines, agree |
   | `likely` | Combined from several clues, or only stated, or only observed in the entries |
   | `uncertain` | Weak or contradictory clues. Stored as `coverage_guess`, never counted as covered |
   | `unknown` | No usable date |
@@ -115,6 +123,6 @@ A department is `completed`, `completed_with_gaps` (finalized safely, something 
 - Records behind a search form or a button have no link. They need `dataset_urls`.
 - Servers that ignore `Accept-Encoding: identity` and compress anyway are reported as unsupported.
 - `http://` links are requested as `https://`. Sites without HTTPS cannot be collected.
-- No OCR, legacy Office formats, archives, pagination by form submission, or range resume.
+- No legacy Office formats, archives, images, pagination by form submission, or range resume.
 - Relevance and gap detection use English keywords plus the model's judgement, and can miss things.
 - One run at a time per archive. Total size is measured at the start of a run, then counted.

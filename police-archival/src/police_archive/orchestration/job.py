@@ -16,7 +16,7 @@ from police_archive.fetch.client import Fetcher
 from police_archive.fetch.retry import Sleep
 from police_archive.llm.base import LlmError
 from police_archive.llm.session import RunModel
-from police_archive.models import DepartmentResult, JobStatus, OutcomeStatus
+from police_archive.models import Category, DepartmentResult, JobStatus, OutcomeStatus
 from police_archive.orchestration.acquire import Acquirer
 from police_archive.processing.client import Extractor
 from police_archive.storage.archive import DepartmentArchive, uncovered_between
@@ -56,6 +56,7 @@ class JobContext:
     quarantine: Quarantine
     storage: ByteBudget
     no_limits: bool = False
+    categories: tuple[Category, ...] = tuple(Category)
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,7 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
         log=log,
         sleep=dependencies.sleep,
     )
-    state = AgentState(department, limits, context.mode)
+    state = AgentState(department, limits, context.mode, context.categories)
     error: str | None = None
     try:
         async with asyncio.timeout(limits.agent_timeout_seconds):
@@ -129,14 +130,21 @@ def _build_result(
         if outcome.status not in _SUCCESS
     ]
     if missed:
-        gaps.append(f"{len(missed)} link(s) that look like call records were seen, not collected")
+        gaps.append(f"{len(missed)} link(s) that look like wanted records were seen, not collected")
     if reason not in (StopReason.FINISHED.value,):
         gaps.append(f"collection stopped early: {reason}")
     periods = archive.observed_periods()
     gaps += [
-        f"no archived record is dated within {span.start} to {span.end}; cause not established"
+        f"no archived call record is dated within {span.start} to {span.end}; "
+        "cause not established"
         for span in uncovered_between(periods)
     ]
+    gaps += [
+        f"no archived record of {category.value} is dated within {span.start} to {span.end}; "
+        "cause not established"
+        for category, span in archive.long_silences()
+    ]
+    by_category = archive.coverage_by_category()
     if error:
         status = JobStatus.FAILED
     elif reason != StopReason.FINISHED.value or missed or counts.keys() - {
@@ -157,7 +165,10 @@ def _build_result(
         counts={"relevant_discovered": len(outcomes) + len(missed)}
         | {item.value: counts.get(item.value, 0) for item in OutcomeStatus},
         observed_periods=periods,
-        coverage_status="partial" if periods else "unknown",
+        coverage_by_category=by_category,
+        coverage_status=(
+            "partial" if any(item.first for item in by_category.values()) else "unknown"
+        ),
         known_gaps=gaps,
         resources=outcomes,
         pending_domains=sorted(

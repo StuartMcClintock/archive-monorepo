@@ -62,7 +62,7 @@ class FailClosedTests(ReleaseCase):
         self.assertEqual(list((self.staging / "results").iterdir()), [])
 
     async def test_parser_crash_and_silence_release_nothing(self) -> None:
-        def crash(job: ProcessorJob, source: Path, output: Path) -> None:
+        def crash(job: ProcessorJob, source: Path, output: Path, recognize: bool) -> None:
             raise subprocess.CalledProcessError(-11, "worker")
 
         self.extractor = FixtureExtractor(self.quarantine, self.staging, crash)
@@ -78,7 +78,7 @@ class FailClosedTests(ReleaseCase):
         self.assertIn("processor_error", {item["reason"] for item in self.rejected()})
 
     async def test_lying_processor_output_is_refused(self) -> None:
-        def tamper(job: ProcessorJob, source: Path, output: Path) -> None:
+        def tamper(job: ProcessorJob, source: Path, output: Path, recognize: bool) -> None:
             in_process_worker(job, source, output)
             (output / "text.txt").unlink()
             (output / "text.txt").symlink_to("/etc/hosts")
