@@ -15,7 +15,7 @@ from police_archive.documents.period import (
     show,
     work_out,
 )
-from police_archive.models import DateSpan
+from police_archive.models import Classification, DateSpan
 
 TODAY = date(2026, 12, 24)
 PATH = ("Quarter 1: Jan. - March", "2026", "Call for Service Logs | City")
@@ -124,12 +124,33 @@ class PeriodTests(unittest.TestCase):
             ("nothing", ("Download",), (), "hello", "unknown", None),
         ):
             with self.subTest(name):
-                period = read_period(False, Labels(link, path), text, TODAY)
+                period = read_period(
+                    Classification.MEETING_MINUTES, Labels(link, path), text, TODAY
+                )
                 shown = show(period.span) if period.span else None
                 self.assertEqual((period.certainty.value, shown), (certainty, span), period.clues)
         claim = DateSpan(start=date(2020, 1, 1), end=date(2020, 1, 1))
-        guess = read_period(False, Labels(("Download",)), "", TODAY, None, claim)
+        guess = read_period(
+            Classification.MEETING_MINUTES, Labels(("Download",)), "", TODAY, None, claim
+        )
         self.assertEqual((guess.certainty.value, guess.guess), ("uncertain", claim))
+
+    def test_news_is_dated_below_its_title(self) -> None:
+        """Web pages begin with menus, and end with teasers of other news."""
+        title = "Man charged with OUI more than three times legal limit"
+        menu = f"Blog - {title}\nSkip to Main Content\n" + "Menu\n" * 30
+        page = menu + title + "\nPosted on December 16, 2026 at 10:38 AM\nOn December 14, police"
+        other = "\nRelated\nCouncil Meeting Times Changing\nPosted on December 18, 2026\n"
+        for name, link, text, certainty, span in (
+            ("the day it was posted", title, page + other, "likely", "2026-12-16"),
+            ("only the news below it", title, menu + title + "\nText" * 9 + other, "unknown", None),
+            ("a shortened label", title[:44] + "...", page, "likely", "2026-12-16"),
+            ("an event to come", "2027 Closures", menu + "January 1, 2027", "unknown", None),
+        ):
+            with self.subTest(name):
+                period = read_period(Classification.NEWS_RELEASE, Labels((link,)), text, TODAY)
+                shown = show(period.span) if period.span else None
+                self.assertEqual((period.certainty.value, shown), (certainty, span), period.clues)
 
     def test_the_agent_alone_proves_nothing(self) -> None:
         claim = DateSpan(start=date(2010, 1, 1), end=date(2021, 12, 31))

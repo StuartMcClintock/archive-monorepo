@@ -38,7 +38,8 @@ preserved as published.
 
 PDF, CSV, JSON, XLSX, DOCX, text and web pages are saved. Scanned PDFs go through text recognition (OCR), in English,
 for up to two minutes per file. `extraction_detail` in the manifest says how sure it was
-(`ocr_confidence`) and how many pages were left (`scanned_pages_not_read`). Old Word files (`.doc`), images, audio and
+(`ocr_confidence`), how many pages were left (`scanned_pages_not_read`), and how many could not be parsed
+(`pages_with_errors`). Old Word files (`.doc`), images, audio and
 video are reported as unsupported.
 
 A source that needs JavaScript or an unsupported format is recorded as unsupported, not worked
@@ -184,7 +185,8 @@ daily will grow the archive by its full size every run. HTML pages with changing
 the same way. Watch `max_total_bytes`, and collect such sources less often. Meeting packets take the most space: the
 agent leaves them for last. A department that reaches `max_department_bytes` stops with the reason
 `department_storage_limit`, and the next run continues with a new allowance. At `max_total_bytes`, every department
-stops with `archive_storage_limit`. What was archived stays.
+stops with `archive_storage_limit`. What was archived stays. Files over `max_download_bytes` (50 MB) wait until the end
+of a department, and are then taken up to `max_large_file_bytes` (250 MB) if storage is left.
 
 ## Inspecting results safely
 

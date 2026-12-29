@@ -44,11 +44,12 @@ limits:
   max_agent_steps: 60
   max_page_bytes: 3000000
   max_download_bytes: 50000000
+  max_large_file_bytes: 250000000    # Larger files wait until the end of a department, if storage is left.
   max_department_bytes: 1000000000   # New bytes per department per run.
   token_budget: 300000
   agent_timeout_seconds: 1800
   request_timeout_seconds: 60
-  download_timeout_seconds: 300
+  download_timeout_seconds: 600
   max_retries: 2
   max_redirects: 5
   max_retry_after_seconds: 120
@@ -63,6 +64,7 @@ hard_limits:
   max_agent_steps: 1000
   max_page_bytes: 10000000
   max_download_bytes: 250000000
+  max_large_file_bytes: 250000000
   max_department_bytes: 20000000000
   token_budget: 3000000
   agent_timeout_seconds: 21600

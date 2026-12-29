@@ -59,6 +59,8 @@ class Limits(Strict):
     max_agent_steps: int = Field(60, ge=1)
     max_page_bytes: int = Field(3_000_000, ge=1_000)
     max_download_bytes: int = Field(50_000_000, ge=1_000)
+    # Larger files wait until the end of the department, and are taken up to this size.
+    max_large_file_bytes: int = Field(250_000_000, ge=1_000)
     max_department_bytes: int = Field(1_000_000_000, ge=1_000)
     token_budget: int = Field(300_000, ge=1_000)
     agent_timeout_seconds: float = Field(1800, gt=0)
@@ -68,6 +70,13 @@ class Limits(Strict):
     max_redirects: int = Field(5, ge=0)
     max_retry_after_seconds: float = Field(120, ge=0)
     min_request_interval_seconds: float = Field(2.0, ge=0)
+
+    @property
+    def has_large_files(self) -> bool:
+        return self.max_large_file_bytes > self.max_download_bytes
+
+    def for_large_files(self) -> Limits:
+        return self.model_copy(update={"max_download_bytes": self.max_large_file_bytes})
 
 
 UNLIMITED = sys.maxsize
@@ -96,6 +105,7 @@ class LimitOverrides(Strict):
     max_agent_steps: int | None = Field(None, ge=1)
     max_page_bytes: int | None = Field(None, ge=1_000)
     max_download_bytes: int | None = Field(None, ge=1_000)
+    max_large_file_bytes: int | None = Field(None, ge=1_000)
     max_department_bytes: int | None = Field(None, ge=1_000)
     token_budget: int | None = Field(None, ge=1_000)
     agent_timeout_seconds: float | None = Field(None, gt=0)

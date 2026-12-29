@@ -34,7 +34,7 @@ time.sleep(step.get("sleep", 0))
 sys.exit(step.get("code", 0))
 '''
 
-CALL = {"name": "fetch_page", "link_id": "L1", "page_id": None, "offset": None}
+CALL = {"name": "fetch_page", "link_id": "L1", "page_id": None, "again": None}
 ANSWER = {"calls": [CALL]}
 
 

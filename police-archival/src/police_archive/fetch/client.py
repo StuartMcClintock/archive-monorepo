@@ -112,6 +112,10 @@ class GatewayClient:
                 if response.status_code != 200:
                     raise _error_from(await response.aread())
                 fetched = _decode_meta(response.headers.get("x-archive-meta", ""))
+                if fetched.content_length is not None and fetched.content_length > size_limit:
+                    raise FetchError(
+                        "response_too_large", f"declared size exceeds {size_limit} bytes", url=url
+                    )
                 yield fetched, _checked(
                     response.aiter_raw(), size_limit, fetched.content_length, url
                 )

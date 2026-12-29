@@ -60,6 +60,9 @@ the description that you judge from the link or the page.
 oldest_link and newest_link for the first and last of the series. Leave out what does not exist \
 or does not fit, such as for a search form, and use notes for whatever is useful and has no field \
 of its own. An incomplete finding is better than none.
+- A page shows up to 60 links at a time, and they stay in view until you call list_links, which \
+shows the next ones. links_not_shown_yet says how many are left. Call it for one page per turn, \
+after you have recorded what is in view.
 - To add or correct something, call record_documents again with the same series_name.
 - If open_page answers not_a_page_use_read_file, the link leads to a file.
 - Set keeps_only_recent when the website says or shows that old entries disappear, such as "last \

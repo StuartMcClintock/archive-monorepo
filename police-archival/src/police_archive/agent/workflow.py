@@ -1,8 +1,8 @@
 """The agent workflow as an explicit state machine.
 
-    REVISIT -> SEED -> DECIDE -> ACT -> DECIDE ... -> DONE
+    REVISIT -> SEED -> DECIDE -> ACT -> DECIDE ... -> LARGE -> DONE
 
-Only DECIDE calls the model. REVISIT and SEED are deterministic.
+Only DECIDE calls the model. REVISIT, SEED and LARGE are deterministic.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import asyncio
 import json
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from enum import StrEnum
 
 from police_archive.agent.prompts import SYSTEM_PROMPT
@@ -37,6 +38,7 @@ class Phase(StrEnum):
     SEED = "seed"
     DECIDE = "decide"
     ACT = "act"
+    LARGE = "large"
     DONE = "done"
 
 
@@ -58,6 +60,7 @@ class DepartmentWorkflow:
         self._toolbox = Toolbox(state, acquirer)
         self._calls: list[ToolCall] = []
         self._idle_turns = 0
+        self._progress = self._toolbox.progress()  # When the last turn ended.
         self.stop_reason: StopReason | None = None
 
     async def run(self) -> StopReason:
@@ -67,6 +70,7 @@ class DepartmentWorkflow:
             Phase.SEED: self._seed,
             Phase.DECIDE: self._decide,
             Phase.ACT: self._act,
+            Phase.LARGE: self._large,
         }
         phase = Phase.REVISIT if self.state.mode is Mode.INCREMENTAL else Phase.SEED
         while phase is not Phase.DONE:
@@ -78,6 +82,14 @@ class DepartmentWorkflow:
     def _stop(self, reason: StopReason) -> Phase:
         self.stop_reason = reason
         self._acquirer.log.write("stop", reason=reason.value)
+        return Phase.LARGE if self.state.large and not self._storage_limit() else Phase.DONE
+
+    async def _large(self) -> Phase:
+        """A few huge files could use up the storage of a department, so they come last."""
+        for request in self.state.large:
+            await self._acquirer.acquire(replace(request, large=True))
+            if full := self._storage_limit():
+                return self._stop(full)
         return Phase.DONE
 
     def _storage_limit(self) -> StopReason | None:
@@ -114,6 +126,7 @@ class DepartmentWorkflow:
                     publication_date=entry.publication_date if entry else None,
                     link_context=entry.link_context if entry else [],
                     found_through=entry.found_through if entry else [],
+                    large=bool(entry and entry.size > self.state.limits.max_download_bytes),
                     etag=known.etag,
                     last_modified=known.last_modified,
                 )
@@ -199,7 +212,6 @@ class DepartmentWorkflow:
 
     async def _act(self) -> Phase:
         self.state.recent.clear()
-        before = self._toolbox.progress()
         for call in self._calls:
             result = await self._toolbox.execute(call.name, call.arguments)
             self.state.recent.append(result)
@@ -213,8 +225,10 @@ class DepartmentWorkflow:
                 {"ok": False, "result": "no tool call received; use finish_collection to end"}
             )
         # A model without memory can repeat harmless calls forever, so "ok" alone is not progress.
-        progressed = self._toolbox.progress() != before
-        self._idle_turns = 0 if progressed else self._idle_turns + 1
+        # Links that this turn showed for the first time count too, also if none was of use.
+        progress = self._toolbox.progress()
+        self._idle_turns = 0 if progress != self._progress else self._idle_turns + 1
+        self._progress = progress
         if self._idle_turns >= MAX_IDLE_TURNS:
             return self._stop(StopReason.STALLED)
         return Phase.DECIDE

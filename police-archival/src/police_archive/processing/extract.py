@@ -113,16 +113,24 @@ def _pdf(source: Path, output_dir: Path, recognize: bool = True) -> Extraction:
         if page_count > MAX_PDF_PAGES:
             raise Unsupported(f"too_many_pages:{page_count}")
         texts: list[str] = []
-        characters = 0
+        failed: Exception | None = None
+        failures = characters = 0
         for number, page in enumerate(reader.pages, start=1):
-            text = page.extract_text() or ""
+            try:
+                text = page.extract_text() or ""
+            except MemoryError:
+                raise
+            except Exception as exc:  # One complicated drawing must not cost all other pages.
+                text, failed, failures = "", exc, failures + 1
             characters += len(text)
             if characters > MAX_TEXT_CHARS:
                 raise Unsupported("extracted_text_too_large")
             if time.monotonic() - started > SOFT_DEADLINE_SECONDS:
                 raise Unsupported(f"time_limit_at_page:{number}")
             texts.append(text)
-    detail = f"pages:{page_count}"
+    if failed and failures == page_count:
+        raise failed
+    detail = f"pages:{page_count}" + (f";pages_with_errors:{failures}" if failures else "")
     if recognize:
         left = OCR_DEADLINE_SECONDS - (time.monotonic() - started)
         detail += _recognize(source, texts, max(left, 0))

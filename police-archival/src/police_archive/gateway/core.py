@@ -133,7 +133,10 @@ class GatewayCore:
             raise GatewayError("unknown_department", "department is not configured")
         limits = self._configuration.limits_for(department)
         size_limit = (
-            limits.max_page_bytes if request.kind == "page" else limits.max_download_bytes
+            limits.max_page_bytes
+            if request.kind == "page"
+            # The collector asks for less at first, and checks that itself.
+            else max(limits.max_download_bytes, limits.max_large_file_bytes)
         )
         total_timeout = (
             limits.request_timeout_seconds
