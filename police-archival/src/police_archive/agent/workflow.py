@@ -230,5 +230,8 @@ class DepartmentWorkflow:
         self._idle_turns = 0 if progress != self._progress else self._idle_turns + 1
         self._progress = progress
         if self._idle_turns >= MAX_IDLE_TURNS:
+            if not self.state.reviewing and self.state.review():
+                self._idle_turns = 0  # A last look at what it passed over. Often it helps.
+                return Phase.DECIDE
             return self._stop(StopReason.STALLED)
         return Phase.DECIDE

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from police_archive.agent import tools
 from police_archive.agent.relevance import out_of_scope
-from police_archive.agent.state import ARCHIVED, NEW, UNAPPROVED, AgentState, LinkRecord
+from police_archive.agent.state import ARCHIVED, NEW, SKIPPED, UNAPPROVED, AgentState, LinkRecord
 from police_archive.documents.dates import verify_span
 from police_archive.fetch.client import Fetched, FetchError
 from police_archive.fetch.html import ParsedPage, parse_page
@@ -49,6 +49,8 @@ class Toolbox:
 
     async def _dispatch(self, call: BaseModel) -> tuple[bool, str]:
         if isinstance(call, tools.FinishCollection):
+            if self._state.review():
+                return False, "not_yet:decide_on_the_links_that_were_passed_over"
             self.finished = True
             return True, "finished"
         if isinstance(call, tools.DownloadSeries):
@@ -56,13 +58,14 @@ class Toolbox:
         if isinstance(call, tools.ListLinks):
             if call.page_id not in self._state.pages:
                 return False, "unknown_page_id"
-            page = self._state.pages[call.page_id]
-            left, _ = self._state.left_to_show(page)
-            return self._state.list_page(page, call.again, bool(left))
+            return self._state.go_on(self._state.pages[call.page_id])
+        if isinstance(call, tools.SkipLinks):
+            return self._skip(call)
 
         link = self._state.links.get(getattr(call, "link_id", ""))
         if link is None:
             return False, "unknown_link_id"
+        self._state.touched(link)
         if isinstance(call, tools.RequestDomainApproval):
             return self._request_approval(link, call.reason)
         if link.status == UNAPPROVED:
@@ -155,6 +158,19 @@ class Toolbox:
                         code="already_archived_not_rechecked",
                     )
                 )
+
+    def _skip(self, call: tools.SkipLinks) -> tuple[bool, str]:
+        """The model's own memory of what it decided against."""
+        try:
+            link_ids = tools.expand_links(call.links)
+        except ValueError:
+            return False, f"between_1_and_{tools.MAX_SERIES}_links_please"
+        known = [self._state.links[item] for item in link_ids if item in self._state.links]
+        skipped = [link for link in known if link.status == NEW]
+        for link in skipped:
+            self._state.touched(link)
+            link.status = SKIPPED
+        return bool(skipped), f"{len(skipped)} skipped:{call.why}"
 
     async def _download_series(self, call: tools.DownloadSeries) -> tuple[bool, str]:
         """Each link passes the same checks as a single download. Only the answer is shorter."""

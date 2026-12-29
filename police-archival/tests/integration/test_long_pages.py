@@ -77,9 +77,7 @@ class LongPageTests(OfflineCase):
         seen = [text for window in self.texts() for text in window]
         for name, count in (("Minutes", 200), ("Item", 130), ("Department", 149)):
             self.assertGreaterEqual(len({t for t in seen if t.startswith(name)}), count, name)
-        self.assertEqual(max(seen.count(text) for text in set(seen)), 2)
-        results = self.model.observations[-1]["results_of_last_turn"]
-        self.assertEqual(results[-1]["result"], "all_links_were_shown")
+        self.assertLessEqual(len(self.model.observations), 25)
 
     async def test_a_list_of_years_is_not_forgotten_after_a_part_of_it(self) -> None:
         years = [f"FY {number}" for number in range(1, 31)]
@@ -103,6 +101,99 @@ class LongPageTests(OfflineCase):
         self.assertEqual(result["counts"]["collected"], 30)
         names = {text for window in self.texts() for text in window}
         self.assertLessEqual(set(years), names)
+
+    async def test_records_below_a_dull_name_are_found_beside_a_flood_of_agendas(self) -> None:
+        """Dallas County, Iowa: the daily call lists are at Sheriff > Resources > Daily News
+        Report. The collector lost sight of "Resources" while it saved the agendas."""
+        agendas = "".join(f"<a href='/a/{n}.pdf'>Board agenda {n}</a>" for n in range(300))
+        pages = {
+            SEED: f"{MENU}<a href='/agendas'>Agendas</a><a href='/so'>Sheriff</a>",
+            f"{SITE}/agendas": f"{MENU}<h2>Agendas</h2>{agendas}",
+            f"{SITE}/so": f"<title>Sheriff's Office</title>{MENU}<a href='/x'>Resources</a>",
+            f"{SITE}/x": f"<title>Resources</title>{MENU}<a href='/news'>Daily News Report</a>",
+            f"{SITE}/news": f"{MENU}<a href='/calls.pdf'>Daily Calls For Service</a>",
+        }
+        self.upstream.replies |= {url: html(text) for url, text in pages.items()}
+        self.upstream.replies[f"{SITE}/calls.pdf"] = pdf("calls")
+        for n in range(300):
+            self.upstream.replies[f"{SITE}/a/{n}.pdf"] = pdf(f"agenda {n}")
+        way = {"Agendas", "Sheriff", "Resources", "Daily News Report"}
+
+        def act(seen: dict[str, Any]) -> list[Any]:
+            here = (seen["current_page"] or {"links": []})["links"]
+            calls: list[Any] = []
+            for link in {item["id"]: item for item in [
+                *here, *seen["promising_links_on_other_pages"]]}.values():
+                if link["text"] in way:
+                    calls.append(("fetch_page", {"link_id": link["id"]}))
+                elif "Calls" in link["text"]:
+                    calls.append(("download_document", {
+                        "link_id": link["id"], "classification": "calls_for_service_log"}))
+            ids = ", ".join(link["id"] for link in here if "agenda" in link["text"])
+            if ids:
+                calls.append(("download_series",
+                              {"links": ids, "classification": "meeting_agenda"}))
+            return calls or [("finish_collection", {"summary": "done"})]
+
+        result = await self.play(act)
+        self.assertEqual((result["counts"]["collected"], result["stop_reason"]),
+                         (301, "finished"))
+        self.assertLessEqual(len(self.model.observations), 12)
+
+    async def test_likely_records_that_were_passed_over_are_decided_before_the_end(self) -> None:
+        self.minutes(130)
+        turns = 0
+
+        def hasty(seen: dict[str, Any]) -> list[Any]:
+            nonlocal turns
+            turns += 1
+            finish = ("finish_collection", {"summary": "done"})
+            left = seen.get("decide_before_you_finish")
+            if not left:
+                return [finish]
+            ids = [link["id"] for link in left["links_passed_over"]]
+            if turns == 2:
+                return [("download_series", {"links": ", ".join(ids),
+                                             "classification": "meeting_minutes"}), finish]
+            if turns == 3:
+                return [("skip_links", {"links": f"{ids[0]}-{ids[-1]}",
+                                        "why": "of_another_place"}), finish]
+            return [finish]  # It does not have to give a reason.
+
+        result = await self.play(hasty)
+        self.assertEqual((result["counts"]["collected"], result["stop_reason"]), (60, "finished"))
+        asked = [seen.get("decide_before_you_finish") for seen in self.model.observations]
+        self.assertEqual([item and len(item["links_passed_over"]) for item in asked],
+                         [None, 60, 60, 10])
+        self.assertEqual(self.model.observations[1]["results_of_last_turn"][0]["result"],
+                         "not_yet:decide_on_the_links_that_were_passed_over")
+        self.assertEqual(self.model.observations[3]["results_of_last_turn"][0]["result"],
+                         "60 skipped:of_another_place")
+        # What was skipped on purpose is no gap. What was only ignored is.
+        self.assertEqual(result["counts"]["relevant_discovered"], 70)
+
+    async def test_links_stay_in_view_until_the_model_asks_for_more(self) -> None:
+        links = "".join(f"<a href='/s/{n}'>Topic {n}</a>" for n in range(100))
+        self.upstream.replies[SEED] = html(links)
+        self.upstream.replies[f"{SITE}/s/0"] = html("<a href='/s/0/a'>Below</a>")
+
+        def go(name: str, **arguments: Any) -> Any:
+            return [(name, arguments)]
+
+        self.configuration = self.make_configuration()
+        self.model = ScriptedModel([
+            lambda seen: go("register_source", link_id=seen["current_page"]["own_link"]),
+            lambda seen: go("fetch_page", link_id=seen["current_page"]["links"][0]["id"]),
+            go("list_links", page_id="P1"),  # Back, still busy there.
+            go("list_links", page_id="P1"),  # The rest.
+        ])
+        await run_collection(self.configuration, self.configuration.departments, Mode.BACKFILL,
+                             self.dependencies())
+        views = self.texts()
+        self.assertEqual(views[0], views[1])
+        self.assertEqual(views[2], ["Below"])
+        self.assertEqual(views[3], [*views[0][1:], "Topic 60"])
+        self.assertEqual(views[4], [f"Topic {n}" for n in range(61, 100)])
 
     async def test_large_files_come_last_and_only_if_storage_is_left(self) -> None:
         big, small = pdf("big" + "x" * 3_000), pdf("small")
