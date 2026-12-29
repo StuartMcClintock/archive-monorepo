@@ -169,6 +169,11 @@ class LongPageTests(OfflineCase):
                          "not_yet:decide_on_the_links_that_were_passed_over")
         self.assertEqual(self.model.observations[3]["results_of_last_turn"][0]["result"],
                          "60 skipped:of_another_place")
+        log = next(self.archive.glob("runs/*/logs/gammaton-pd.jsonl")).read_text().splitlines()
+        skipped = [event for line in log if (event := json.loads(line))["event"] == "skipped"]
+        self.assertEqual({event["reason"] for event in skipped}, {"of_another_place"})
+        self.assertEqual({event["url"] for event in skipped},
+                         {f"{SITE}/m/{n}.pdf" for n in range(60, 120)})
         # What was skipped on purpose is no gap. What was only ignored is.
         self.assertEqual(result["counts"]["relevant_discovered"], 70)
 
