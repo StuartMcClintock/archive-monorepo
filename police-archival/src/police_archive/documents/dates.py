@@ -101,6 +101,10 @@ _PATTERNS = (
         rf"{_NOT_DIGIT_BEFORE}({_YEAR})(1[0-2]|0[1-9])(3[01]|[12]\d|0[1-9]){_NOT_DIGIT_AFTER}",
         lambda g: _day(g[0], g[1], g[2]),
     ),
+    (  # 01052023, as in the addresses of some meeting calendars
+        rf"{_NOT_DIGIT_BEFORE}(1[0-2]|0[1-9])(3[01]|[12]\d|0[1-9])({_YEAR}){_NOT_DIGIT_AFTER}",
+        lambda g: _day(g[2], g[0], g[1]),
+    ),
     (  # Jan. - March 2023
         rf"(?<![a-z])({_MONTH}){_JOIN}({_MONTH})[\s,_-]*({_YEAR}){_NOT_DIGIT_AFTER}",
         lambda g: _range(g[2], _name(g[0]), 1, _name(g[1]), None),

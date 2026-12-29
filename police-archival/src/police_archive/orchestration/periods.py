@@ -15,10 +15,9 @@ from police_archive.documents.period import (
     Labels,
     Period,
     clean_clues,
-    read_document,
+    read_period,
     read_text,
     text_files,
-    work_out,
 )
 from police_archive.fetch.html import url_filename
 from police_archive.models import Certainty, ManifestEntry
@@ -74,9 +73,10 @@ def _redo(archive: DepartmentArchive, entry: ManifestEntry, dry_run: bool) -> Pe
     own = [name for name in names if name]
     known = entry.coverage
     chosen = verify_span(known.start, known.end, own) if known else None
-    period = work_out(
+    period = read_period(
+        entry.classification.lists_entries,
         Labels(tuple(own), tuple(path)),
-        read_document(read_text(files), latest),
+        read_text(files),
         latest,
         chosen[0] if chosen else None,
     )

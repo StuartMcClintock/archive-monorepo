@@ -12,12 +12,96 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class Category(StrEnum):
+    """What the archive preserves. Every classification belongs to one category."""
+
+    CALLS = "calls"
+    MEETINGS = "meetings"
+    RESIDENTS = "residents"
+    NEWS = "news"
+    ACCOUNTABILITY = "accountability"
+    NEWSLETTERS = "newsletters"
+    NOTICES = "notices"
+
+
 class Classification(StrEnum):
     CALLS_FOR_SERVICE_LOG = "calls_for_service_log"
     DISPATCH_LOG = "dispatch_log"
     CAD_RECORDS = "cad_records"
     CALLS_FOR_SERVICE_DATASET = "calls_for_service_dataset"
     COMBINED_INCIDENT_CALL_LOG = "combined_incident_call_log"
+    INCIDENT_LOG = "incident_log"
+    CITATION_LOG = "citation_log"
+
+    MEETING_MINUTES = "meeting_minutes"
+    MEETING_TRANSCRIPT = "meeting_transcript"
+    MEETING_AGENDA = "meeting_agenda"
+    MEETING_PACKET = "meeting_packet"
+
+    RESIDENT_SURVEY = "resident_survey"
+    COMMUNITY_INPUT = "community_input"
+    SERVICE_REQUESTS = "service_requests"
+
+    NEWS_RELEASE = "news_release"
+    CRIME_ALERT = "crime_alert"
+    UNSOLVED_CASE = "unsolved_case"
+
+    USE_OF_FORCE_RECORD = "use_of_force_record"
+    COMPLAINT_RECORD = "complaint_record"
+    STOP_DATA = "stop_data"
+    CRITICAL_INCIDENT_REVIEW = "critical_incident_review"
+    OVERSIGHT_REPORT = "oversight_report"
+    SURVEILLANCE_RECORD = "surveillance_record"
+
+    NEWSLETTER = "newsletter"
+    MANAGER_REPORT = "manager_report"
+
+    PROPERTY_SALE_NOTICE = "property_sale_notice"
+    FOUND_PROPERTY_NOTICE = "found_property_notice"
+    CODE_ENFORCEMENT_RECORD = "code_enforcement_record"
+
+    @property
+    def category(self) -> Category:
+        return _CATEGORY_OF[self]
+
+    @property
+    def lists_entries(self) -> bool:
+        """One dated entry after another, so the entries show which period the file covers."""
+        return self.category is Category.CALLS or self in (
+            Classification.STOP_DATA, Classification.SERVICE_REQUESTS
+        )
+
+
+_MEMBERS = {
+    Category.CALLS: (
+        Classification.CALLS_FOR_SERVICE_LOG, Classification.DISPATCH_LOG,
+        Classification.CAD_RECORDS, Classification.CALLS_FOR_SERVICE_DATASET,
+        Classification.COMBINED_INCIDENT_CALL_LOG, Classification.INCIDENT_LOG,
+        Classification.CITATION_LOG,
+    ),
+    Category.MEETINGS: (
+        Classification.MEETING_MINUTES, Classification.MEETING_TRANSCRIPT,
+        Classification.MEETING_AGENDA, Classification.MEETING_PACKET,
+    ),
+    Category.RESIDENTS: (
+        Classification.RESIDENT_SURVEY, Classification.COMMUNITY_INPUT,
+        Classification.SERVICE_REQUESTS,
+    ),
+    Category.NEWS: (
+        Classification.NEWS_RELEASE, Classification.CRIME_ALERT, Classification.UNSOLVED_CASE,
+    ),
+    Category.ACCOUNTABILITY: (
+        Classification.USE_OF_FORCE_RECORD, Classification.COMPLAINT_RECORD,
+        Classification.STOP_DATA, Classification.CRITICAL_INCIDENT_REVIEW,
+        Classification.OVERSIGHT_REPORT, Classification.SURVEILLANCE_RECORD,
+    ),
+    Category.NEWSLETTERS: (Classification.NEWSLETTER, Classification.MANAGER_REPORT),
+    Category.NOTICES: (
+        Classification.PROPERTY_SALE_NOTICE, Classification.FOUND_PROPERTY_NOTICE,
+        Classification.CODE_ENFORCEMENT_RECORD,
+    ),
+}
+_CATEGORY_OF = {member: category for category, members in _MEMBERS.items() for member in members}
 
 
 class FileFormat(StrEnum):
@@ -27,6 +111,7 @@ class FileFormat(StrEnum):
     TEXT = "txt"
     HTML = "html"
     XLSX = "xlsx"
+    DOCX = "docx"
 
 
 class OutcomeStatus(StrEnum):
@@ -177,6 +262,15 @@ class DepartmentSources(Strict):
     pending_domains: dict[str, PendingDomain] = Field(default_factory=dict)
 
 
+class CategoryCoverage(Strict):
+    """What the archive holds of one category. Gaps between dates are not listed here."""
+
+    files: int
+    undated: int
+    first: date | None = None
+    last: date | None = None
+
+
 class DepartmentResult(Strict):
     schema_version: int = 1
     run_id: str
@@ -188,7 +282,8 @@ class DepartmentResult(Strict):
     stop_reason: str
     error: str | None = None
     counts: dict[str, int]
-    observed_periods: list[DateSpan] = Field(default_factory=list)
+    observed_periods: list[DateSpan] = Field(default_factory=list)  # Of the category "calls" only.
+    coverage_by_category: dict[str, CategoryCoverage] = Field(default_factory=dict)
     coverage_status: str = "unknown"  # unknown | partial. "Complete" is never asserted.
     known_gaps: list[str] = Field(default_factory=list)
     resources: list[ResourceOutcome] = Field(default_factory=list)

@@ -1,7 +1,7 @@
 """Conversions run only inside the offline processor.
 
-No macros, no formula evaluation, no external references, no archive extraction to disk. Only a
-preview draws pages, to recognize the text of a scan. Outputs go to fixed names chosen here, never
+No macros, no formula evaluation, no external references, no archive extraction to disk. Pages are
+drawn only to recognize the text of a scan. Outputs go to fixed names chosen here, never
 to names taken from the document.
 """
 
@@ -19,6 +19,7 @@ from datetime import date, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 from police_archive.models import ExtractionStatus, FileFormat
 from police_archive.processing import ocr
@@ -31,6 +32,11 @@ MAX_ZIP_RATIO = 200
 MAX_SHEETS = 50
 MAX_CELLS = 20_000_000
 SOFT_DEADLINE_SECONDS = 150
+# Since the start of the file. The worker is stopped after 180 seconds of computing, and one page
+# can take 30.
+OCR_DEADLINE_SECONDS = 120
+MAX_DOCX_XML_BYTES = 50_000_000
+_WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 PREVIEW_PAGES, PREVIEW_ROWS = 3, 200
 MIN_PAGE_CHARS = 40  # With less, a page is probably a scan with a stamp or a page number.
 MIN_CONFIDENCE = 50  # Below this, recognized text is mostly noise.
@@ -62,13 +68,18 @@ def neutralize_cell(value: Any) -> Any:
 
 
 def extract(
-    file_format: FileFormat, source: Path, output_dir: Path, preview: bool = False
+    file_format: FileFormat,
+    source: Path,
+    output_dir: Path,
+    preview: bool = False,
+    recognize: bool = True,
 ) -> Extraction:
-    """A preview reads only the start of a PDF or workbook, and recognizes scanned pages."""
+    """A preview reads only the start of a PDF or workbook."""
     handlers: dict[FileFormat, Callable[[Path, Path], Extraction]] = {
-        FileFormat.PDF: _pdf_preview if preview else _pdf,
+        FileFormat.PDF: _pdf_preview if preview else partial(_pdf, recognize=recognize),
         FileFormat.HTML: _html,
         FileFormat.XLSX: partial(_xlsx, max_rows=PREVIEW_ROWS) if preview else _xlsx,
+        FileFormat.DOCX: _docx,
         FileFormat.CSV: _csv,
         FileFormat.JSON: _json,
         FileFormat.TEXT: _text,
@@ -90,7 +101,7 @@ def _write_text(output_dir: Path, name: str, text: str) -> str:
     return name
 
 
-def _pdf(source: Path, output_dir: Path) -> Extraction:
+def _pdf(source: Path, output_dir: Path, recognize: bool = True) -> Extraction:
     from pypdf import PdfReader
 
     started = time.monotonic()
@@ -101,22 +112,50 @@ def _pdf(source: Path, output_dir: Path) -> Extraction:
         page_count = len(reader.pages)
         if page_count > MAX_PDF_PAGES:
             raise Unsupported(f"too_many_pages:{page_count}")
-        parts: list[str] = []
+        texts: list[str] = []
         characters = 0
-        has_text = False
         for number, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
-            has_text = has_text or bool(text.strip())
             characters += len(text)
             if characters > MAX_TEXT_CHARS:
                 raise Unsupported("extracted_text_too_large")
             if time.monotonic() - started > SOFT_DEADLINE_SECONDS:
                 raise Unsupported(f"time_limit_at_page:{number}")
-            parts.append(f"--- page {number} of {page_count} ---\n{text}\n")
-    if not has_text:
-        raise Unsupported("no_text_layer:ocr_only_in_previews")
-    name = _write_text(output_dir, "text.txt", "".join(parts))
-    return Extraction(ExtractionStatus.EXTRACTED, f"pages:{page_count}", [name])
+            texts.append(text)
+    detail = f"pages:{page_count}"
+    if recognize:
+        left = OCR_DEADLINE_SECONDS - (time.monotonic() - started)
+        detail += _recognize(source, texts, max(left, 0))
+    if not any(text.strip() for text in texts):
+        raise Unsupported(f"{detail};no_text_layer")
+    name = _write_text(output_dir, "text.txt", "".join(
+        f"--- page {number} of {page_count} ---\n{text}\n"
+        for number, text in enumerate(texts, start=1)
+    ))
+    return Extraction(ExtractionStatus.EXTRACTED, detail, [name])
+
+
+def _scanned(texts: list[str]) -> list[int]:
+    return [n for n, text in enumerate(texts) if len("".join(text.split())) < MIN_PAGE_CHARS]
+
+
+def _recognize(source: Path, texts: list[str], seconds: float | None = None) -> str:
+    """Fill in the text of scanned pages. Returns what to add to the detail."""
+    scanned = _scanned(texts)
+    if not scanned or not ocr.available():
+        return ""
+    try:
+        seen = ocr.read_pages(source, scanned, seconds)
+    except Exception as exc:  # The text that the file has of its own is still good.
+        return f";ocr_failed:{type(exc).__name__}"
+    good = {n: found for n, found in seen.items() if found[1] >= MIN_CONFIDENCE}
+    for number, (text, _) in good.items():
+        if len(text.split()) > len(texts[number].split()):
+            texts[number] = text
+    added = f";ocr_confidence:{min(sure for _, sure in good.values())}" if good else ""
+    if seconds is not None and len(seen) < len(scanned):
+        added += f";scanned_pages_not_read:{len(scanned) - len(seen)}"
+    return added
 
 
 def _pdf_preview(source: Path, output_dir: Path) -> Extraction:
@@ -129,16 +168,7 @@ def _pdf_preview(source: Path, output_dir: Path) -> Extraction:
         page_count = len(reader.pages)
         first = range(min(page_count, PREVIEW_PAGES))
         texts = [reader.pages[number].extract_text() or "" for number in first]
-    detail = f"pages:{page_count}"
-    scanned = [n for n, text in enumerate(texts) if len("".join(text.split())) < MIN_PAGE_CHARS]
-    if scanned:
-        seen = ocr.read_pages(source, scanned) if ocr.available() else {}
-        good = {n: found for n, found in seen.items() if found[1] >= MIN_CONFIDENCE}
-        for number, (text, _) in good.items():
-            if len(text.split()) > len(texts[number].split()):
-                texts[number] = text
-        if good:
-            detail += f";ocr_confidence:{min(confidence for _, confidence in good.values())}"
+    detail = f"pages:{page_count}" + _recognize(source, texts)
     if not any(text.strip() for text in texts):
         raise Unsupported(f"{detail};no_readable_text")
     name = _write_text(output_dir, "text.txt", "\n".join(texts))
@@ -165,13 +195,13 @@ def _html(source: Path, output_dir: Path) -> Extraction:
     )
 
 
-def inspect_xlsx_container(source: Path) -> list[str]:
+def inspect_office_container(source: Path, kind: str, main_part: str) -> list[str]:
     """Check the zip directory before any XML is parsed. Returns non-fatal notes."""
     try:
         with zipfile.ZipFile(source) as archive:
             entries = archive.infolist()
     except zipfile.BadZipFile as exc:
-        raise Rejected("invalid_xlsx_container") from exc
+        raise Rejected(f"invalid_{kind}_container") from exc
     if len(entries) > MAX_ZIP_ENTRIES:
         raise Rejected("too_many_zip_entries")
     unzipped = sum(entry.file_size for entry in entries)
@@ -182,20 +212,67 @@ def inspect_xlsx_container(source: Path) -> list[str]:
         raise Rejected("suspicious_compression")
     names = {entry.filename.lower() for entry in entries}
     if any(entry.flag_bits & 0x1 for entry in entries):
-        raise Rejected("encrypted_xlsx")
+        raise Rejected(f"encrypted_{kind}")
     if any("vbaproject" in name or "/macrosheets/" in name for name in names):
         raise Rejected("macro_enabled")
     if any("/embeddings/" in name or "/activex/" in name for name in names):
         raise Rejected("embedded_objects")
     if any(".." in name or name.startswith(("/", "\\")) for name in names):
         raise Rejected("unsafe_zip_entry_name")
-    if "xl/workbook.xml" not in names:
-        raise Rejected("not_a_workbook")
+    if main_part not in names:
+        raise Rejected(f"not_a_{kind}")
     return ["external_links_ignored"] if any("/externallinks/" in name for name in names) else []
 
 
+def _docx(source: Path, output_dir: Path) -> Extraction:
+    """The text of the body, with table rows on one line. Nothing else in the file is read."""
+    inspect_office_container(source, "docx", "word/document.xml")
+    with zipfile.ZipFile(source) as archive:
+        with archive.open("word/document.xml") as handle:
+            data = handle.read(MAX_DOCX_XML_BYTES + 1)
+    if len(data) > MAX_DOCX_XML_BYTES:
+        raise Unsupported("document_too_large")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise Unsupported("not_utf8") from exc
+    if "<!doctype" in text.lower() or "<!entity" in text.lower():
+        raise Rejected("xml_with_a_document_type")
+    body = ElementTree.fromstring(text).find(f"{_WORD}body")
+    lines = _word_lines(body) if body is not None else []
+    if not any(line.strip() for line in lines):
+        raise Unsupported("no_text")
+    name = _write_text(output_dir, "text.txt", "\n".join(lines) + "\n")
+    return Extraction(ExtractionStatus.EXTRACTED, None, [name])
+
+
+def _word_lines(node: ElementTree.Element) -> list[str]:
+    lines: list[str] = []
+    for child in node:
+        if child.tag == f"{_WORD}p":
+            lines += _word_paragraph(child).split("\n")
+        elif child.tag == f"{_WORD}tr":
+            cells = (" ".join(_word_lines(cell)).strip() for cell in child.iter(f"{_WORD}tc"))
+            lines.append("\t".join(cells))
+        else:  # Tables, content controls and the like hold paragraphs or rows of their own.
+            lines += _word_lines(child)
+    return lines
+
+
+def _word_paragraph(paragraph: ElementTree.Element) -> str:
+    parts = []
+    for node in paragraph.iter():
+        if node.tag == f"{_WORD}t":
+            parts.append(node.text or "")
+        elif node.tag == f"{_WORD}tab":
+            parts.append("\t")
+        elif node.tag in (f"{_WORD}br", f"{_WORD}cr"):
+            parts.append("\n")
+    return "".join(parts)
+
+
 def _xlsx(source: Path, output_dir: Path, max_rows: int | None = None) -> Extraction:
-    notes = inspect_xlsx_container(source)
+    notes = inspect_office_container(source, "xlsx", "xl/workbook.xml")
     from openpyxl import load_workbook
 
     # data_only reads cached results; formulas are never evaluated. keep_links=False drops

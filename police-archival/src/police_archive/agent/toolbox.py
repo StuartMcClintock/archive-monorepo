@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from pydantic import BaseModel
@@ -19,6 +20,7 @@ from police_archive.orchestration.acquire import AcquireRequest, Acquirer, Unope
 from police_archive.util import clean_metadata
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_PAGE_OPENED = "not_a_file_opened_as_page"
 
 
 class Toolbox:
@@ -44,6 +46,8 @@ class Toolbox:
         if isinstance(call, tools.FinishCollection):
             self.finished = True
             return True, "finished"
+        if isinstance(call, tools.DownloadSeries):
+            return await self._download_series(call)
         if isinstance(call, tools.ListLinks):
             if call.page_id not in self._state.pages:
                 return False, "unknown_page_id"
@@ -148,13 +152,49 @@ class Toolbox:
                     )
                 )
 
+    async def _download_series(self, call: tools.DownloadSeries) -> tuple[bool, str]:
+        """Each link passes the same checks as a single download. Only the answer is shorter."""
+        try:
+            link_ids = tools.expand_links(call.links)
+        except ValueError:
+            return False, f"between_1_and_{tools.MAX_SERIES}_links_please"
+        counts: Counter[str] = Counter()
+        succeeded = False
+        for link_id in link_ids:
+            ok, result = await self._dispatch(tools.DownloadDocument(
+                link_id=link_id,
+                classification=call.classification,
+                pages_are_records=call.pages_are_records,
+            ))
+            succeeded = succeeded or ok
+            kept = 1 if result.startswith(_PAGE_OPENED) else 2
+            counts[":".join(result.split(";", 1)[0].split(":")[:kept])] += 1
+        return succeeded, ", ".join(f"{count} {result}" for result, count in counts.most_common())
+
+    def _is_one_record(self, fetched: Fetched, data: bytes) -> bool:
+        """A page with files that were not seen before is opened, so that they are not missed."""
+        page = parse_page(data, fetched.final_url, fetched.content_type)
+        return not (
+            page.login_form
+            or page.requires_javascript
+            or any(
+                link.kind == "document" and self._state.link_id_of(link.url) is None
+                for link in page.links
+            )
+        )
+
     async def _download(
         self, link: LinkRecord, call: tools.DownloadDocument
     ) -> tuple[bool, str]:
         state = self._state
         if link.status not in (NEW, "opened"):
             return False, f"already_handled:{link.status}"
-        if reason := out_of_scope(link.link.text, link.filename, link.link.heading):
+        classification = Classification(call.classification)
+        if classification.category not in state.categories:
+            return False, "category_not_wanted"
+        if reason := out_of_scope(
+            link.link.text, link.filename, link.link.heading, classification.category
+        ):
             link.status = "out_of_scope"
             return False, f"out_of_scope:{reason}"
         if link.link.kind == "unsupported_file":
@@ -162,12 +202,13 @@ class Toolbox:
 
         request = AcquireRequest(
             url=link.url,
-            classification=Classification(call.classification),
+            classification=classification,
             label=link.link.text,
             discovered_on=self._found_on(link),
             unopened=link.link.kind == "page_or_unknown"
             and link.id not in state.source_ids
             and all(page.link_id != link.id for page in state.pages.values()),
+            is_one_record=self._is_one_record if call.pages_are_records else None,
             link_context=[text for text in (link.link.row, link.link.heading) if text],
             found_through=state.path_to(link),
         )
@@ -189,7 +230,7 @@ class Toolbox:
             state.files_used -= 1
             state.pages_used += 1
             page_id, _ = self._add_page(link, page.fetched, page.data)
-            return True, f"not_a_file_opened_as_page:{page_id}"
+            return True, f"{_PAGE_OPENED}:{page_id}"
         link.status = outcome.status.value
         ok = outcome.status in (OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED)
         return ok, ";".join([f"{outcome.status.value}:{outcome.code}", *notes])

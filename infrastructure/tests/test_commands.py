@@ -376,6 +376,11 @@ class DeployTests(Commands):
     def test_unknown_commit(self):
         self.assertIn("not a commit", self.infra("deploy", "police", "--ref", "nowhere", code=1, answers=ready()))
 
+    def test_commands_that_print_nothing_leave_no_empty_lines(self):
+        text = self.infra("deploy", "police", "--no-build", answers=ready(ssm__get_command_invocation=[invocation(out="")]))
+        self.assertIn("parts", text)
+        self.assertNotIn("\n\n", text)
+
     def test_a_lost_part_stops_the_deployment(self):
         self.infra("deploy", "police", code=20, answers=ready(ssm__get_command_invocation=[invocation("TimedOut")]))
         self.assertEqual(self.sent(), [])

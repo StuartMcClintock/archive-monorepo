@@ -17,6 +17,8 @@ The collection focuses on publicly published records of requests for police serv
 - Downloadable calls-for-service datasets on government open-data portals.
 - Combined call and incident logs when they contain relevant calls-for-service information.
 
+Since December 2026, it also covers other published records that show the life of a community and how it was policed: public meetings, what residents said, police news, police accountability, local newsletters, and property and other notices. The [README](README.md#scope) lists what belongs to each. A survey of 400 departments showed that these are widely published and at risk of being lost.
+
 A call for service is not necessarily evidence that a crime occurred. The archive should preserve the terminology and distinctions used by the publishing agency, rather than treating all calls, incidents, reported crimes, and arrests as equivalent.
 
 Original source files are the authoritative archival materials. Where feasible, the project also preserves machine-readable derivatives, while documenting their relationship to the originals. Records should remain organized by the agency that published them, with date coverage and source information retained.
@@ -63,7 +65,7 @@ The MVP is successful when it can reliably demonstrate the above behavior, repor
 - Full coverage of every document format or interactive data portal.
 - Real-time dashboards, police scanner feeds, and alerts.
 - Automated public-records requests, authentication, or access to nonpublic systems.
-- General crime-news collection, individual police reports, and arrest-only logs.
+- News from the press, individual police reports, and arrest-only logs.
 - A universal incident-level data schema, individual-person search, or enrichment of agency-redacted data.
 - Public-facing search or visualization tools.
 - Production scheduling, distributed infrastructure, and direct cloud uploads.

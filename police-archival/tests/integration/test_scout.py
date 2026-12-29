@@ -205,7 +205,7 @@ class ScoutTests(OfflineCase):
 
     async def test_files_without_an_extension_and_unsupported_ones(self) -> None:
         self.upstream.replies[f"{SITE}/pd/rec"] = html(
-            "<title>Records</title><a href='/get/7'>Daily log</a><a href='/files/log.docx'>Memo</a>"
+            "<title>Records</title><a href='/get/7'>Daily log</a><a href='/files/log.doc'>Memo</a>"
             "<a href='/more'>More</a><a href='/files/arrests.pdf'>Arrest log</a>")
         self.upstream.replies[f"{SITE}/get/7"] = pdf("0815 ALARM")
         self.upstream.replies[f"{SITE}/more"] = html("<title>More</title>")

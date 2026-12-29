@@ -105,8 +105,8 @@ next `draft`, ahead of the homepage.
 The scout looks for records that will matter to historians and that the Wayback Machine probably does not have: first
 those that show the life of the community, as call logs do, then those about the department itself. Only call logs are a
 fixed kind. **There are no other categories, on purpose:** the scout names and describes each series in its own
-words, and you derive the types from the results of many departments. `maps --csv` lists them all for that. **The
-collector still collects only call records.** Records about named people, such as arrest logs and jail rosters, are
+words, so that it can also find what nobody expected. `maps --csv` lists them all. The seven categories of the collector
+(see the [README](../README.md#scope)) were derived from such a list, of 400 departments. Records about named people, such as arrest logs and jail rosters, are
 refused by the code.
 
 To describe a series, the scout reads the start of one typical file: the first 3 pages of a PDF, or 200 rows of each sheet. The
@@ -124,7 +124,7 @@ What to look at in `maps --csv`, and in the JSON files, which hold more:
 | `other_urls`, `notes`, `other_descriptions` | Whatever did not fit elsewhere. A better description never deletes the earlier one |
 
 A finding without examples or details is kept, and so is every file that the scout opened (`files_opened` in the JSON).
-Word files, images and old Excel files cannot be read. They are listed as `unsupported_type`.
+Old Word and Excel files and images cannot be read. They are listed as `unsupported_type`.
 
 - `archive_gap` is the model's estimate from how the website offers the records. Nobody looked in the Internet Archive, so
   check a sample there before you decide on a type.

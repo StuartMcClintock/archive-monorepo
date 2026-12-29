@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -12,10 +13,9 @@ from police_archive.documents.period import (
     Labels,
     Period,
     clean_clues,
-    read_document,
+    read_period,
     read_text,
     text_files,
-    work_out,
 )
 from police_archive.documents.scanner import Scanner, ScannerError
 from police_archive.documents.signature import SignatureRejected
@@ -59,14 +59,17 @@ class AcquireRequest:
     etag: str | None = None
     last_modified: str | None = None
     unopened: bool = False  # Nobody has looked at this link, so a web page is not yet a record.
+    # Decides from the content whether an unopened web page is a record after all.
+    is_one_record: Callable[[Fetched, bytes], bool] | None = None
 
 
 def _period(request: AcquireRequest, filename: str | None, texts: list[Path]) -> Period:
     latest = datetime.now(UTC).date()
     names = [request.label, *request.link_context, url_filename(request.url), filename]
-    return work_out(
+    return read_period(
+        request.classification.lists_entries,
         Labels(tuple(name for name in names if name), tuple(request.found_through)),
-        read_document(read_text(texts), latest),
+        read_text(texts),
         latest,
         request.coverage,
         request.suggestion,
@@ -154,8 +157,9 @@ class Acquirer:
             and download.size <= self.limits.max_page_bytes
         ):
             data = download.path.read_bytes()
-            self._discard(download)
-            raise UnopenedPage(fetched, data)
+            if request.is_one_record is None or not request.is_one_record(fetched, data):
+                self._discard(download)
+                raise UnopenedPage(fetched, data)
         try:
             scan = await self.scanner.scan(download.path)
         except ScannerError as exc:

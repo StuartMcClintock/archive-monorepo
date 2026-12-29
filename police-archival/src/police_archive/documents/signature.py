@@ -32,12 +32,14 @@ _MAGIC_REJECTIONS = (
     (b"\xfd7zXZ", "archive"),
 )
 _XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _GENERIC = frozenset(
     {"", "application/octet-stream", "binary/octet-stream", "application/download"}
 )
 _CONTENT_TYPES: dict[FileFormat, frozenset[str]] = {
     FileFormat.PDF: frozenset({"application/pdf", "application/x-pdf"}),
     FileFormat.XLSX: frozenset({_XLSX_TYPE}),
+    FileFormat.DOCX: frozenset({_DOCX_TYPE, "application/msword"}),
     FileFormat.JSON: frozenset({"application/json", "text/json", "text/plain"}),
     FileFormat.CSV: frozenset(
         {"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"}
@@ -48,6 +50,7 @@ _CONTENT_TYPES: dict[FileFormat, frozenset[str]] = {
 _EXTENSIONS: dict[str, FileFormat] = {
     "pdf": FileFormat.PDF,
     "xlsx": FileFormat.XLSX,
+    "docx": FileFormat.DOCX,
     "json": FileFormat.JSON,
     "csv": FileFormat.CSV,
     "html": FileFormat.HTML,
@@ -114,7 +117,9 @@ def _from_content(head: bytes, claimed: set[FileFormat], declared: str) -> FileF
     if head.startswith(b"PK"):
         if FileFormat.XLSX in claimed or declared == _XLSX_TYPE:
             return FileFormat.XLSX  # The offline processor inspects the container itself.
-        raise SignatureRejected("archive", "zip container that is not a declared .xlsx")
+        if FileFormat.DOCX in claimed or declared == _DOCX_TYPE:
+            return FileFormat.DOCX
+        raise SignatureRejected("archive", "zip container that is not a declared .xlsx or .docx")
     if not _looks_like_text(head):
         raise SignatureRejected("unknown_type", "unrecognized binary content")
     start = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()

@@ -3,40 +3,109 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 
-_CALL_TERMS = re.compile(
-    r"\b(calls?|dispatch(?:es)?|cad|cfs|call[- ]?logs?|calls?[- ]for[- ]service|"
-    r"incidents?|police logs?|activity logs?|daily logs?|media logs?)\b",
-    re.IGNORECASE,
+from police_archive.models import Category
+
+
+def _terms(pattern: str) -> re.Pattern[str]:
+    return re.compile(rf"\b(?:{pattern})\b", re.IGNORECASE)
+
+
+_TERMS = {
+    Category.CALLS: _terms(
+        r"calls?|dispatch(?:es)?|cad|cfs|call[- ]?logs?|calls?[- ]for[- ]service|incidents?|"
+        r"police logs?|activity logs?|daily logs?|media logs?|press logs?|blotters?|citations?|"
+        r"crimes? and (?:crash|accident|traffic) (?:reports?|logs?)"
+    ),
+    Category.MEETINGS: _terms(
+        r"minutes|agendas?|packets?|proceedings|(?:council|commission|board) journals?|"
+        r"(?:meeting|hearing) (?:transcripts?|summar(?:y|ies)|notes)|transcripts?"
+    ),
+    Category.RESIDENTS: _terms(
+        r"surveys?|listening sessions?|town halls?|task force|public comments?|"
+        r"community (?:forums?|conversations?|meetings?|input|feedback|engagement)|"
+        r"service requests?|311"
+    ),
+    Category.NEWS: _terms(
+        r"(?:press|news|media) (?:releases?|bulletins?|advisor(?:y|ies))|crime alerts?|"
+        r"cold cases?|unsolved"
+    ),
+    Category.ACCOUNTABILITY: _terms(
+        r"use of force|response to resistance|complaints?|internal affairs|misconduct|"
+        r"professional standards|discipline|disciplinary|pursuits?|officer involved|"
+        r"critical incidents?|(?:traffic |pedestrian )?stops?|racial profiling|bias|oversight|"
+        r"review board|settlements?|consent decree|drones?|uas|unmanned|alpr|lpr|"
+        r"license plate readers?|body (?:worn )?cameras?|military equipment|surveillance"
+    ),
+    Category.NEWSLETTERS: _terms(
+        r"newsletters?|(?:town|city|village|county) (?:manager|administrator)s?|weekly reports?"
+    ),
+    Category.NOTICES: _terms(
+        r"sheriff'?s? sales?|foreclosures?|estrays?|(?:lost|found|unclaimed|abandoned)"
+        r"(?: and found)? property|lost and found|code (?:enforcement|compliance)|nuisances?"
+    ),
+}
+_EXCLUDED_TERMS = _terms(
+    r"arrests?|bookings?|jail|inmates?|mugshots?|warrants?|sex offenders?|case reports?|"
+    r"(?:accident|crash) reports?"
 )
-_EXCLUDED_TERMS = re.compile(
-    r"\b(arrests?|bookings?|jail|inmates?|mugshots?|warrants?|sex offenders?|press releases?|"
-    r"case reports?|accident reports?)\b",
-    re.IGNORECASE,
+# Lists of people. Unlike a news release or minutes about an arrest, these are never wanted.
+_PEOPLE_LISTS = _terms(
+    r"(?:arrests?|bookings?|jail|inmates?|warrants?)"
+    r" (?:logs?|lists?|rosters?|reports?|records?|blotters?|sheets?)|"
+    r"(?:logs?|lists?|rosters?) of (?:arrests?|bookings?|inmates?|warrants?)|"
+    r"(?:daily|weekly|monthly|recent|current) (?:arrests?|bookings?|inmates?)|"
+    r"arrests? for \d+|inmate (?:search|lookup)|mugshots?|sex offenders?|most wanted|"
+    r"wanted persons?"
 )
 _LIVE_TERMS = re.compile(
     r"\b(live|real[- ]?time|active|current)\b[\w\s-]{0,20}"
-    r"\b(calls?|dispatch|incidents?|scanner|cad)\b"
-    r"|\b(scanner|dispatch)\s+(audio|feed|stream)\b",
+    r"\b(calls?|dispatch|incidents?|scanner|cad)\b",
     re.IGNORECASE,
 )
+_AUDIO_TERMS = _terms(r"(?:scanner|dispatch)\s+(?:audio|feed|stream)")
+_HEADLINE_WORDS = 4
 
 
 def _words(*texts: str | None) -> str:
-    return re.sub(r"[_%+./-]+", " ", " ".join(text for text in texts if text))
+    return " ".join(re.sub(r"[_%+./-]+", " ", " ".join(text for text in texts if text)).split())
 
 
-def out_of_scope(*texts: str | None) -> str | None:
-    """Return a reason to refuse a download, judged from its label, filename and heading."""
-    combined = _words(*texts)
-    if _LIVE_TERMS.search(combined):
+def _matches(text: str, categories: Collection[Category]) -> bool:
+    return any(_TERMS[category].search(text) for category in categories)
+
+
+def out_of_scope(
+    text: str | None,
+    filename: str | None = None,
+    heading: str | None = None,
+    category: Category | None = None,
+) -> str | None:
+    """Return a reason to refuse a download, judged from its label, filename and heading.
+
+    The category is the model's claim. It can only excuse words that are normal in such a document,
+    such as "arrest" in the headline of a news release, and never a list of people.
+    """
+    own, combined = _words(text, filename), _words(text, filename, heading)
+    if _AUDIO_TERMS.search(combined):
         return "live_or_audio_source"
-    if _EXCLUDED_TERMS.search(combined) and not _CALL_TERMS.search(combined):
+    if category in (None, Category.CALLS) and _LIVE_TERMS.search(combined):
+        return "live_or_audio_source"
+    if _PEOPLE_LISTS.search(own) and not _matches(own, (Category.CALLS, Category.MEETINGS)):
+        return "excluded_record_type"
+    headline = category is Category.NEWS and len(_words(text).split()) >= _HEADLINE_WORDS
+    if _EXCLUDED_TERMS.search(combined) and not headline and not _matches(combined, _TERMS):
         return "excluded_record_type"
     return None
 
 
-def looks_relevant(*texts: str | None) -> bool:
-    """Used only to report likely gaps, never to trigger a download."""
-    combined = _words(*texts)
-    return bool(_CALL_TERMS.search(combined)) and out_of_scope(*texts) is None
+def looks_relevant(
+    text: str | None,
+    filename: str | None = None,
+    heading: str | None = None,
+    categories: Collection[Category] = tuple(Category),
+) -> bool:
+    """Used only to order links and to report likely gaps, never to trigger a download."""
+    combined = _words(text, filename, heading)
+    return _matches(combined, categories) and out_of_scope(text, filename, heading) is None

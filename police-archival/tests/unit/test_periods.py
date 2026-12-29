@@ -11,6 +11,7 @@ from police_archive.documents.period import (
     Labels,
     Period,
     read_document,
+    read_period,
     show,
     work_out,
 )
@@ -92,6 +93,43 @@ class PeriodTests(unittest.TestCase):
                 shown = show(period.span) if period.span else None
                 self.assertEqual((period.certainty.value, shown), (certainty, span), period.clues)
                 self.assertEqual(period.coverage is None, certainty in ("uncertain", "unknown"))
+
+    def test_documents_about_one_day_or_issue(self) -> None:
+        minutes = (
+            "TOWN COUNCIL\nREGULAR MEETING MINUTES\nOctober 27, 2026\nCall to order\n"
+            + "\n" * 30 + "x\n" * 30
+            + "Minutes of October 13, 2026 approved. Grant due 12/01/2025. Fair on June 5, 2026.\n"
+        )
+        day, month = "2026-10-27", "2026-10-01 to 2026-10-31"
+        for name, link, path, text, certainty, span in (
+            ("link and heading agree", ("October 27, 2026",), (), minutes, "confirmed", day),
+            ("dates it mentions do not count", ("10/27/2026",), (), minutes, "confirmed", day),
+            ("a scan", ("October 27, 2026",), (), "", "likely", day),
+            ("the link leads to another file", ("Sept 8, 2026",), (), minutes, "uncertain",
+             "2026-09-08"),
+            ("only the document", ("Minutes",), (), minutes, "likely", day),
+            ("filed below a year", ("Minutes", "2026"), (), minutes, "likely", day),
+            ("in a folder of a year", ("Minutes",), ("2026 Minutes",), minutes, "likely", day),
+            ("in the folder of another year", ("Minutes",), ("2024",), minutes, "uncertain", day),
+            ("the filename says more", ("Minutes", "2026", "_10272026-6"), (), "", "likely", day),
+            ("the year is in the document", ("October 27",), (), minutes, "confirmed", day),
+            ("the year is in the heading", ("October 27", "2026"), (), "", "likely", day),
+            ("minutes of a whole year", ("2025 Minutes", "2025-Minutes-2.6.26.pdf"), (),
+             "January 8, 2025\nCall to order", "likely", "2025-01-01 to 2025-12-31"),
+            ("a yearly report", ("2025 Use of Force Report",), (), "Chief's message, May 2026",
+             "likely", "2025-01-01 to 2025-12-31"),
+            ("a newsletter", ("October 2026",), (), "Town News\nOctober 2026", "confirmed", month),
+            ("an agenda of a coming meeting", ("January 4, 2027 Agenda",), (),
+             "AGENDA\nJanuary 4, 2027", "confirmed", "2027-01-04"),
+            ("nothing", ("Download",), (), "hello", "unknown", None),
+        ):
+            with self.subTest(name):
+                period = read_period(False, Labels(link, path), text, TODAY)
+                shown = show(period.span) if period.span else None
+                self.assertEqual((period.certainty.value, shown), (certainty, span), period.clues)
+        claim = DateSpan(start=date(2020, 1, 1), end=date(2020, 1, 1))
+        guess = read_period(False, Labels(("Download",)), "", TODAY, None, claim)
+        self.assertEqual((guess.certainty.value, guess.guess), ("uncertain", claim))
 
     def test_the_agent_alone_proves_nothing(self) -> None:
         claim = DateSpan(start=date(2010, 1, 1), end=date(2021, 12, 31))

@@ -15,6 +15,7 @@ from typing import Any
 from police_archive.agent.relevance import looks_relevant
 from police_archive.config import UNLIMITED, Department, Limits, Mode
 from police_archive.fetch.html import ParsedLink, ParsedPage, url_filename
+from police_archive.models import Category
 from police_archive.network.url_policy import host_of
 
 LINK_WINDOW = 60
@@ -58,6 +59,7 @@ class AgentState:
     department: Department
     limits: Limits
     mode: Mode
+    categories: tuple[Category, ...] = tuple(Category)
     links: dict[str, LinkRecord] = field(default_factory=dict)
     pages: dict[str, PageRecord] = field(default_factory=dict)
     source_ids: list[str] = field(default_factory=list)
@@ -126,25 +128,31 @@ class AgentState:
         ]
 
     def likely_missed(self) -> list[LinkRecord]:
-        """Links that look like call records but were never opened, collected or ruled out."""
+        """Links that look like wanted records but were never opened, collected or ruled out."""
         return [
             record
             for record in self.links.values()
             if record.status == NEW
             and record.link.kind != "page_or_unknown"
-            and looks_relevant(record.link.text, record.filename, record.link.heading)
+            and self._looks_relevant(record)
         ]
 
-    def observation(self, outcome_counts: Counter[str], max_chars: int) -> str:
+    def _looks_relevant(self, record: LinkRecord) -> bool:
+        link = record.link
+        return looks_relevant(link.text, record.filename, link.heading, self.categories)
+
+    def observation(
+        self, outcome_counts: Counter[str], max_chars: int, files: Counter[str] | None = None
+    ) -> str:
         """Serialize the state, showing fewer links if needed to stay within the limit."""
         window = LINK_WINDOW
         while True:
-            text = self._render(outcome_counts, window)
+            text = self._render(outcome_counts, files or Counter(), window)
             if len(text) <= max_chars or window <= 1:
                 return text
             window //= 2
 
-    def _render(self, outcome_counts: Counter[str], window: int) -> str:
+    def _render(self, outcome_counts: Counter[str], files: Counter[str], window: int) -> str:
         department = self.department
         focus = self.pages.get(self.focus) if self.focus else None
         others = [
@@ -159,6 +167,10 @@ class AgentState:
                 "state": department.state,
             },
             "mode": self.mode.value,
+            "wanted_categories": [category.value for category in self.categories],
+            "files_by_category": {
+                category.value: files[category.value] for category in self.categories
+            },
             "wanted_dates": {
                 "from": department.collect_from.isoformat() if department.collect_from else None,
                 "to": department.collect_to.isoformat() if department.collect_to else None,
@@ -176,13 +188,16 @@ class AgentState:
         }
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
+    def _promising(self, record: LinkRecord) -> bool:
+        return record.link.kind == "document" or self._looks_relevant(record)
+
     def _page_view(self, page: PageRecord, window: int) -> dict[str, Any]:
         records = [self.links[link_id] for link_id in page.link_ids]
         # Menus repeat on every page of a site, so what is new on this page, or looks like a
         # record, comes first. The order never changes, so list_links offsets stay valid.
         internal = sorted(
             (record for record in records if record.status != UNAPPROVED),
-            key=lambda record: (record.page_id != page.id, not _promising(record)),
+            key=lambda record: (record.page_id != page.id, not self._promising(record)),
         )
         external = [record for record in records if record.status == UNAPPROVED]
         if self.focus_offset is None:
@@ -208,11 +223,6 @@ class AgentState:
                 "already_archived": sum(record.status == ARCHIVED for record in internal),
             },
         }
-
-
-def _promising(record: LinkRecord) -> bool:
-    link = record.link
-    return link.kind == "document" or looks_relevant(link.text, record.filename, link.heading)
 
 
 def _describe(record: LinkRecord) -> dict[str, Any]:

@@ -84,12 +84,13 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
   from the start of up to 10 files per department, with the same masking, so names in them reach the provider.
   Files whose link, page or first words are about named people, such as arrest logs, are not sent. The map holds
   the model's description, and never the text.
-- **Text recognition.** To preview a scan, the processor draws its pages with PDFium and reads them with
+- **Text recognition.** To read a scan, the processor draws its pages with PDFium and reads them with
   Tesseract. Both are native code that handles hostile files, in the container without network, in a process that
-  can start neither programs nor threads. The collector does not use them.
+  can start neither programs nor threads. A file that crashes them is parsed
+  again without them.
 - **Approved sites can turn hostile.** Approval covers everything on that hostname.
 - **Dependencies.** Locked hashes stop silent replacement, not a flawed release.
-- **XML.** `openpyxl` uses hardened parsing when `defusedxml` is installed. It could not be locked
+- **XML.** Word files are read with the interpreter's Expat, and refused if they declare a document type. `openpyxl` uses hardened parsing when `defusedxml` is installed. It could not be locked
   offline and is worth adding; until then, protection comes from the interpreter's Expat, the archive
   inspection and process limits.
 - **No disk quota.** Docker volumes are not size-limited here. The application enforces

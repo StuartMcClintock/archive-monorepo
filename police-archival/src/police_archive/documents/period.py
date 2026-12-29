@@ -7,6 +7,9 @@ Four kinds of clues are weighed by fixed rules:
 - document: a period stated near the top of the document, and the dates of its entries;
 - agent: what the model suggested. It can choose between readings, but proves nothing by itself.
 
+A log is dated by its entries. Minutes, a release or a newsletter is about one day or issue, and the
+dates in its text are mostly of other events, so only its first lines are read.
+
 Only a confirmed or likely period counts as coverage. An uncertain one is kept as a guess.
 Everything read here was written by a website, so a wrong period is possible at every level.
 """
@@ -36,6 +39,10 @@ _ONE_DAY = timedelta(days=1)
 _SHORT = 14  # Days. A week with a quiet day is still that week; a year with one month is not.
 _ENOUGH_ENTRIES = 5
 _LARGEST_GAP = 31  # Days without any entry before two groups of dates count as separate.
+_ONE_ISSUE = 31  # Days. A longer period in a label says where a single document is filed.
+_AHEAD = timedelta(days=366)  # An agenda is published before its meeting.
+_TOP_LINES = 25
+_TITLE_LINES = 8
 
 _DATE = re.compile(
     rf"(?<![\d/.-])(?P<m>1[0-2]|0?[1-9])(?:/(?P<d>{_DAY})/(?P<y>{_YEAR}|\d\d)"
@@ -360,6 +367,99 @@ def work_out(
         span = DateSpan(start=span.start, end=max(span.start, min(end, latest)))
         certainty = _lower(certainty) if certainty is Certainty.CONFIRMED else certainty
     return Period(certainty, span, clues)
+
+
+def read_period(
+    lists_entries: bool,
+    labels: Labels,
+    text: str,
+    latest: date,
+    stated_by_link: DateSpan | None = None,
+    suggestion: DateSpan | None = None,
+    basis: str | None = None,
+) -> Period:
+    """The rules for a log, or those for a document about one day or issue."""
+    if lists_entries:
+        document = read_document(text, latest)
+        return work_out(labels, document, latest, stated_by_link, suggestion, basis)
+    return _work_out_single(labels, text, latest, stated_by_link, suggestion, basis)
+
+
+def _first_dates(text: str, lines: int, horizon: date) -> list[DateSpan]:
+    """Days and months in the first lines, in their order. A whole year is no date of a document."""
+    first = [line for line in _PAGE_MARKER.sub("", text)[:20_000].splitlines() if line.strip()]
+    found: list[DateSpan] = []
+    for line in first[:lines]:
+        clean = _OTHER_DATE_IN_LABEL.sub(" ", " ".join(line.split())[:300])
+        found += [s for s in extract_spans(clean) if not _is_year(s) and s.start <= horizon]
+    unique = dict.fromkeys((span.start, span.end) for span in found)
+    return [DateSpan(start=start, end=end) for start, end in unique]
+
+
+def _narrowest(labels: Labels, span: DateSpan) -> tuple[DateSpan, str | None]:
+    """"Minutes" below "2026" can be the file 10-27-2026.pdf, which says more."""
+    said = None
+    for raw in labels.link:
+        inner = _single(extract_spans(_OTHER_DATE_IN_LABEL.sub(" ", " ".join(raw.split())[:400])))
+        if inner and _days(inner) < _days(span) and span.start <= inner.start <= span.end:
+            span, said = inner, raw
+    return span, said
+
+
+def _work_out_single(
+    labels: Labels,
+    text: str,
+    latest: date,
+    stated_by_link: DateSpan | None,
+    suggestion: DateSpan | None,
+    basis: str | None,
+) -> Period:
+    horizon = latest + _AHEAD
+    top = _first_dates(text, _TOP_LINES, horizon)
+    title = _first_dates(text, _TITLE_LINES, horizon)
+    named = _read_labels(labels)
+    clues = []
+    if stated_by_link:
+        named = _Named(labels.link[0] if labels.link else "", True, stated_by_link)
+    if named:
+        clues.append(f"{'link' if named.own else 'path'}: {named.text}")
+    span = named.span if named else None
+    if named and named.yearless and not span:  # The document supplies the missing year.
+        options = {
+            (option.start, option.end)
+            for near in top
+            for option in named.candidates(near)
+            if _overlap(option, near)
+        }
+        if len(options) == 1:
+            start, end = options.pop()
+            span = DateSpan(start=start, end=end)
+    if span and span.start > horizon:
+        span = None
+    # The link's own text names the document. A heading, a row or a folder can be about many.
+    direct = bool(named and named.own and (stated_by_link or named.text in labels.link[:1]))
+    if span and named and named.own and not direct:
+        span, said = _narrowest(labels, span)
+        if said:
+            clues.append(f"link: {said}")
+    if top:
+        clues.append(f"document: begins with {', '.join(show(item) for item in top[:3])}")
+    if suggestion:
+        clues.append(f"agent: {show(suggestion)}" + (f", from {basis}" if basis else ""))
+
+    if span and named and named.own and (direct or _days(span) <= _ONE_ISSUE):
+        if _days(span) > _ONE_ISSUE:  # "2025 minutes" or a yearly report.
+            end = max(span.start, min(span.end, latest))
+            return Period(Certainty.LIKELY, DateSpan(start=span.start, end=end), clues)
+        if any(_overlap(item, span) for item in top):
+            return Period(Certainty.CONFIRMED, span, clues)
+        return Period(Certainty.UNCERTAIN if top else Certainty.LIKELY, span, clues)
+    if title or top:
+        first = (title or top)[0]
+        alone = len(title) == 1 and (span is None or _overlap(first, span))
+        return Period(Certainty.LIKELY if alone else Certainty.UNCERTAIN, first, clues)
+    guess = suggestion or span
+    return Period(Certainty.UNCERTAIN if guess else Certainty.UNKNOWN, guess, clues)
 
 
 def _weigh(

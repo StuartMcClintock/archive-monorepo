@@ -28,6 +28,7 @@ from host_core import Refused, current_limit, parse_settings, printable  # noqa:
 BASE = Path("/srv/archival/police")
 SETTINGS, DEADLINE, UPTIME = Path("/etc/archival/host.env"), Path("/run/archival/deadline"), Path("/proc/uptime")
 ROWS = 200                      # files per page
+LOGS = {"calls_for_service_log", "dispatch_log", "cad_records", "calls_for_service_dataset", "combined_incident_call_log", "incident_log", "citation_log"}   # the police application's "calls"
 PREVIEW = 200_000               # characters of text per page
 SEARCH_BYTES = 300_000_000      # of extracted text read for one search
 QUIET_MINUTES = 10              # a pull without news for this long has probably ended without finishing
@@ -248,6 +249,27 @@ def months(archive, entries):
             '<i></i>nothing saved. The number is how many files cover the month. Uncertain periods are left out.</p>')
 
 
+def is_log(entry):
+    return entry.get("classification") in LOGS
+
+
+def held(archive, entries):
+    """The months of the call records, and one line for each other kind. Mixed together, minutes would hide gaps in the logs."""
+    logs, kinds = [entry for entry in entries if is_log(entry)], {}
+    for entry in entries:
+        if not is_log(entry):
+            kinds.setdefault(str(entry.get("classification")), []).append(entry)
+    body = f"<p>Months that the call and incident logs cover:</p>{months(archive, logs)}" if logs or not kinds else ""
+    rows = []
+    for kind, files in sorted(kinds.items()):
+        dates = [found for entry in files if (found := span(entry))]
+        shown = f"{min(first for first, _ in dates)} to {max(last for _, last in dates)}" if dates else "unknown"
+        department = {str(entry.get("department_id")) for entry in files}
+        more = {"department": department.pop()} if len(department) == 1 else {}
+        rows.append((f'<a href="{archive.link("/files", kind=kind, **more)}">{esc(kind.replace("_", " "))}</a>', len(files), shown))
+    return body + (table(("Other records", "Files#", "Dates"), rows) if rows else "")
+
+
 def file_rows(archive, entries, words=""):
     rows = []
     for entry in entries:
@@ -271,7 +293,7 @@ def pull_rows(archive, found):
 def concerns(archive, entries):
     """What a person should look at before trusting these files. Each is a (kind, text, files) triple."""
     checks = (
-        ("warning", "is a web page, not a document", "are web pages, not documents", lambda e: e.get("format") == "html"),
+        ("warning", "is a web page, not a document", "are web pages, not documents", lambda e: e.get("format") == "html" and is_log(e)),
         ("critical", "could not be read", "could not be read", lambda e: e.get("extraction_status") == "failed"),
         ("warning", "has no readable text, such as a scan", "have no readable text, such as scans", lambda e: e.get("extraction_status") == "unsupported"),
         ("warning", "has an uncertain period", "have uncertain periods", lambda e: certainty(e) == "uncertain"),
@@ -315,8 +337,8 @@ def overview(archive, _query):
     for entry in archive.entries:
         departments.setdefault((str(entry.get("department_id")), str(entry.get("publishing_agency"))), []).append(entry)
     for (department, agency), entries in sorted(departments.items()):
-        body += (f'<section><h2>{esc(agency)}</h2><p><a href="{archive.link("/files", department=department)}">{plural(len(entries), "file")}</a>. '
-                 f"Months that they cover:</p>{months(archive, entries)}</section>")
+        body += (f'<section><h2>{esc(agency)}</h2><p><a href="{archive.link("/files", department=department)}">{plural(len(entries), "file")}</a></p>'
+                 f"{held(archive, entries)}</section>")
     aside = sorted((path.name for path in (BASE / "previous").glob("*") if re.fullmatch(TAG, path.name)), reverse=True)
     if aside:
         links = "".join(f'<li><a href="/?archive={quote(tag)}">{pull_time(tag)}</a>, {plural(measure(BASE / "previous" / tag)[0], "file")} in total</li>' for tag in aside)
@@ -352,7 +374,7 @@ def pull_page(archive, query):
     if pending:
         body += "<section><h2>Sites waiting for your approval</h2>" + table(("Site", "Found on", "Why the agent wants it"), [(esc(host), outside(item.get("found_on")), esc(item.get("reason"))) for host, item in pending.items()]) + "</section>"
     if entries:
-        body += f"<section><h2>Months covered</h2>{months(archive, entries)}</section>"
+        body += f"<section><h2>What they cover</h2>{held(archive, entries)}</section>"
     body += f"<section><h2>Files saved by this pull</h2>{file_rows(archive, entries)}</section>"
     others = [item for result in results for item in result.get("resources") or [] if isinstance(item, dict) and item.get("status") != "collected"]
     if others:
@@ -380,7 +402,7 @@ def happened(event):
     """One line of the event log in plain words."""
     name, code, count = event.get("event"), str(event.get("code") or ""), event.get("count")
     if name == "tool":
-        words = {"fetch_page": "opened a page", "download_document": "downloaded a file", "list_links": "looked at more links", "register_source": "remembered a page", "check_archive": "checked the archive",
+        words = {"fetch_page": "opened a page", "download_document": "downloaded a file", "download_series": "downloaded a series", "list_links": "looked at more links", "register_source": "remembered a page", "check_archive": "checked the archive",
                  "request_domain_approval": "asked for approval of a site", "report_unsupported": "reported an unsupported source", "finish_collection": "finished"}
         text = f"Agent {words.get(event.get('tool'), event.get('tool'))}: {code.replace('_', ' ')}"
     elif name == "resource":
@@ -413,7 +435,7 @@ def search_text(archive, entry, words):
 
 def file_list(archive, query):
     words, entries, notes = query.get("q", "").strip().casefold()[:200], archive.entries, ""
-    for key, field in (("department", "department_id"), ("type", "format"), ("text", "extraction_status")):
+    for key, field in (("department", "department_id"), ("kind", "classification"), ("type", "format"), ("text", "extraction_status")):
         if query.get(key):
             entries = [entry for entry in entries if entry.get(field) == query[key]]
     if query.get("certainty"):
@@ -440,14 +462,14 @@ def file_list(archive, query):
     def choice(name, label, values, names=None):
         options = "".join(f'<option value="{esc(value)}"{" selected" if query.get(name) == value else ""}>{esc((names or {}).get(value, value))}</option>' for value in sorted(values))
         return f'<label>{label}<select name="{name}"><option value="">all</option>{options}</select></label>'
-    known = {key: {str(entry.get(field)) for entry in archive.entries} for key, field in (("department", "department_id"), ("type", "format"), ("text", "extraction_status"))}
+    known = {key: {str(entry.get(field)) for entry in archive.entries} for key, field in (("department", "department_id"), ("kind", "classification"), ("type", "format"), ("text", "extraction_status"))}
     years = {str(year) for entry in archive.entries if (dates := span(entry)) for year in range(dates[0].year, dates[1].year + 1)}
     form = (f'<form action="/files"><input type="hidden" name="archive" value="{esc(archive.tag)}"><label>Search<input type="search" name="q" value="{esc(query.get("q"))}"></label>'
             f'<label><input type="checkbox" name="inside" value="1"{" checked" if query.get("inside") else ""}> also inside the files</label>'
-            + choice("department", "Department", known["department"]) + choice("year", "Year", years) + choice("certainty", "Certainty", {certainty(entry) for entry in archive.entries}) + choice("type", "Type", known["type"])
+            + choice("department", "Department", known["department"]) + choice("kind", "Kind", known["kind"], {kind: kind.replace("_", " ") for kind in known["kind"]}) + choice("year", "Year", years) + choice("certainty", "Certainty", {certainty(entry) for entry in archive.entries}) + choice("type", "Type", known["type"])
             + choice("text", "Text", known["text"], {key: f"{text} ({key.replace('_', ' ')})" if key == "native_machine_readable" else text for key, (_, text) in TEXT_STATUS.items()}) + "<button>Show</button></form>")
     page = int(query["page"]) if re.fullmatch(r"\d{1,6}", query.get("page", "")) else 0
-    shown, kept = entries[page * ROWS:(page + 1) * ROWS], {key: query.get(key) for key in ("q", "inside", "department", "year", "month", "certainty", "type", "text")}
+    shown, kept = entries[page * ROWS:(page + 1) * ROWS], {key: query.get(key) for key in ("q", "inside", "department", "kind", "year", "month", "certainty", "type", "text")}
     turn = "".join(f'<a href="{archive.link("/files", **kept, page=number)}">{text}</a> ' for number, text, there in ((page - 1, "Previous", page > 0), (page + 1, "Next", (page + 1) * ROWS < len(entries))) if there)
     limits = f' in {esc(query["month"])}. <a href="{archive.link("/files")}">Show all</a>' if query.get("month") else ""
     return "Files", f"<section>{form}</section><section><p>{plural(len(entries), 'file')}{limits}</p>{notes}{file_rows(archive, shown, query.get('q', '') if query.get('inside') else '')}<p>{turn}</p></section>", False

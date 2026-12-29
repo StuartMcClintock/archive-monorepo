@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from police_archive.models import ExtractionStatus
+from police_archive.models import ExtractionStatus, FileFormat
 from police_archive.processing.protocol import (
     CRASHED,
     HEARTBEAT_FILE,
@@ -42,15 +42,16 @@ from police_archive.util import (
 WORKER_TIMEOUT_SECONDS = 240
 POLL_SECONDS = 1.0
 
-Worker = Callable[[ProcessorJob, Path, Path], None]
+Worker = Callable[[ProcessorJob, Path, Path, bool], None]
 
 
-def run_worker(job: ProcessorJob, source: Path, output_dir: Path) -> None:
+def run_worker(job: ProcessorJob, source: Path, output_dir: Path, recognize: bool) -> None:
     """Fixed argument vector, no shell, empty environment."""
+    mode = ["preview"] if job.preview else [] if recognize else ["no-ocr"]
     subprocess.run(
         [
             sys.executable, "-I", "-m", "police_archive.processing.worker",
-            job.format.value, str(source), str(output_dir), *(["preview"] if job.preview else []),
+            job.format.value, str(source), str(output_dir), *mode,
         ],
         check=True,
         timeout=WORKER_TIMEOUT_SECONDS,
@@ -89,6 +90,7 @@ class ProcessorService:
             known.add(job.job_id)
             if path.stem == job.job_id and not (self._results / job.job_id).exists():
                 self._process(job)
+                self.heartbeat()  # A queue of scans takes longer than a heartbeat may be old.
                 handled += 1
         for entry in self._results.iterdir():
             if entry.is_dir() and not entry.is_symlink() and entry.name not in known:
@@ -125,7 +127,13 @@ class ProcessorService:
             source = resolve_inside(self._quarantine, job.input_path)
             if sha256_file(source) != (job.sha256, job.size):
                 return finish(ExtractionStatus.REJECTED, "input_checksum_mismatch")
-            self._worker(job, source, work)
+            try:
+                self._worker(job, source, work, True)
+            except subprocess.SubprocessError:
+                if job.preview or job.format is not FileFormat.PDF:
+                    raise
+                # Reading scanned pages takes the most time and memory, and is not worth a file.
+                self._worker(job, source, work, False)
             reported = json.loads(read_regular(work / STATUS_FILE, MAX_RESULT_JSON))
             outputs = []
             for name in reported["outputs"]:

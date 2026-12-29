@@ -1,6 +1,6 @@
 # Police call archive
 
-Preserves calls-for-service, dispatch and released historical CAD records that US police
+Preserves call logs, minutes, news and other records of community life and policing that US police
 departments and municipalities have already published, before the pages that hold them disappear.
 Original files are kept byte for byte, with provenance, checksums, version history and an honest
 account of what is missing. Project background is in
@@ -12,13 +12,34 @@ real malware has been involved. Read [docs/deployment.md](docs/deployment.md) be
 
 ## Scope
 
-Collected: calls-for-service logs, dispatch logs, released historical CAD records, open-data
-datasets, and combined incident/call logs that contain calls for service.
+Collected, in seven categories:
 
-Not collected: arrest-only logs, case reports, scanner audio, live feeds, news, or anything behind a
-login. The collector does not discover departments, bypass access
+| Category | What belongs to it |
+| --- | --- |
+| `calls` | Calls for service, dispatch and CAD records, datasets, incident logs, blotters, citations |
+| `meetings` | Minutes, transcripts, agendas and packets of every public body on the website, not only the police board |
+| `residents` | Surveys, listening sessions, task forces, comment letters, service requests such as 311 |
+| `news` | News releases, crime alerts, accounts of unsolved cases |
+| `accountability` | Use of force, complaints, stops, reviews of shootings and pursuits, oversight, and the use of drones, plate readers, cameras and military equipment |
+| `newsletters` | Newsletters, and regular reports of a town manager |
+| `notices` | Sheriff's sales, found property and stray livestock, code enforcement |
+
+Not collected: lists of people such as arrest logs and jail rosters, case and crash reports, policy manuals,
+annual reports, crime totals, plans, budgets, ordinances, jail compliance and staffing reports, scanner audio,
+live feeds, or anything behind a login. The code refuses lists of people. For the rest, the model decides by
+its instructions, so a few unwanted files can slip in.
+
+`run.categories` sets what to collect, and `--category` replaces it for one run. An incremental run rechecks only
+files of those categories. Many of these records name private people. Decide how to handle that before you publish.
+
+The collector does not discover departments, bypass access
 controls, normalize incidents, search for people, compress files or upload to the cloud. Agency redactions are
 preserved as published.
+
+PDF, CSV, JSON, XLSX, DOCX, text and web pages are saved. Scanned PDFs go through text recognition (OCR), in English,
+for up to two minutes per file. `extraction_detail` in the manifest says how sure it was
+(`ocr_confidence`) and how many pages were left (`scanned_pages_not_read`). Old Word files (`.doc`), images, audio and
+video are reported as unsupported.
 
 A source that needs JavaScript or an unsupported format is recorded as unsupported, not worked
 around.
@@ -56,7 +77,7 @@ Each department runs as an independent job with its own state, budgets, timeout 
 
 1. **Revisit** (incremental only): recheck known files with ETag, Last-Modified and SHA-256.
 2. **Seed**: open the configured starting pages and registered collection pages.
-3. **Decide**: the model sees one bounded JSON observation and picks from eight fixed tools.
+3. **Decide**: the model sees one bounded JSON observation and picks from nine fixed tools.
 4. **Act**: deterministic code validates and performs each choice, then returns to 3.
 
 The model refers to links by id (`L12`), never by URL, so it cannot invent a destination. It cannot
@@ -80,6 +101,10 @@ archive/
   maps/              what the scout saw on each website
   archive-index.sqlite
 ```
+
+The name of a file says what it is, such as `2026-10-27_meeting-minutes_...`. `coverage.json` lists the periods and
+gaps of the call records, and how many files of each category there are, from when to when. For minutes
+and newsletters, a run reports only silences of more than three months.
 
 Manifests are authoritative. The SQLite index is a convenience that is rebuilt from them. Coverage is
 reported as `partial` or `unknown`, never as complete: the tool can show what it found, not what an
@@ -149,14 +174,15 @@ docker compose run --rm collector status --run-id <run-id>
 docker compose run --rm collector list-pending-sources
 ```
 
-Add `--department <id>` to limit a run. `collect` exits 1 if a department failed, 2 for a usage or
+Add `--department <id>` to limit a run, or `--category <name>`, which can be repeated. `collect` exits 1 if a department failed, 2 for a usage or
 configuration error, 3 if a safety check refused to start, and 4 if model access stopped the run, for
 example because a plan limit or quota ran out. Archived files are kept, and the next run continues.
 
 Backfill skips files that are already archived. Only incremental mode detects that an agency replaced
 a file at the same URL. Each changed version is kept in full, so a large dataset that is regenerated
 daily will grow the archive by its full size every run. HTML pages with changing boilerplate behave
-the same way. Watch `max_total_bytes`, and collect such sources less often.
+the same way. Watch `max_total_bytes`, and collect such sources less often. Meeting packets take the most space: the
+agent leaves them for last, and `max_department_bytes` ends the downloads of one department in a run.
 
 ## Inspecting results safely
 

@@ -41,7 +41,7 @@ from police_archive.llm.contract import (
 )
 from police_archive.llm.roles import AgentName
 from police_archive.llm.session import RunModel
-from police_archive.models import Certainty, DepartmentSources
+from police_archive.models import Category, Certainty, DepartmentSources
 from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.periods import redo_periods
 from police_archive.orchestration.runner import RunLockedError, run_collection
@@ -83,6 +83,14 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--mode", type=Mode, choices=list(Mode), required=True)
     _add_workers(collect, "departments")
     collect.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    collect.add_argument(
+        "--category",
+        action="append",
+        type=Category,
+        choices=list(Category),
+        help="Collect only this category; repeatable. The default is run.categories in the "
+        "settings file.",
+    )
     collect.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
     collect.add_argument(
         "--limits",
@@ -253,6 +261,8 @@ async def _collect(args: argparse.Namespace) -> int:
     ceiling = configuration.settings.run.token_ceiling
     tokens = f"at most {ceiling:,} tokens" if ceiling else "no token ceiling"
     print(f"work limits: {f'OFF, {tokens} per department' if no_limits else 'on'}")
+    wanted = args.category or configuration.settings.run.categories
+    print(f"categories: {', '.join(category.value for category in wanted)}")
     model = RunModel(
         services.broker,
         llm,
@@ -267,6 +277,7 @@ async def _collect(args: argparse.Namespace) -> int:
             Dependencies(services.gateway, model, services.scanner, services.extractor),
             workers,
             no_limits=no_limits,
+            categories=args.category,
         )
     finally:
         await services.aclose()

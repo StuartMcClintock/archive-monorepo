@@ -6,13 +6,13 @@ import asyncio
 import fcntl
 import os
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from police_archive.config import Configuration, Department, Mode
-from police_archive.models import DepartmentResult, OutcomeStatus
+from police_archive.models import Category, DepartmentResult, OutcomeStatus
 from police_archive.orchestration.job import Dependencies, JobContext, JobReport, run_department
 from police_archive.storage.index import ArchiveIndex
 from police_archive.storage.quarantine import ByteBudget, Quarantine, directory_bytes
@@ -53,10 +53,13 @@ async def run_collection(
     workers: int | None = None,
     run_id: str | None = None,
     no_limits: bool | None = None,
+    categories: Collection[Category] | None = None,
 ) -> dict[str, Any]:
     """Collect every department and return the run summary."""
     settings = configuration.settings
     no_limits = settings.run.no_limits if no_limits is None else no_limits
+    chosen = set(settings.run.categories if categories is None else categories)
+    wanted = tuple(category for category in Category if category in chosen)
     count = workers if workers is not None else settings.run.workers
     if not 1 <= count <= settings.run.max_workers:
         raise ValueError(f"workers must be between 1 and {settings.run.max_workers}")
@@ -76,6 +79,7 @@ async def run_collection(
             "mode": mode.value,
             "workers": count,
             "no_limits": no_limits,
+            "categories": [category.value for category in wanted],
             "started_at": started,
             "departments_requested": [department.id for department in departments],
         }
@@ -94,6 +98,7 @@ async def run_collection(
                 quarantine=quarantine,
                 storage=ByteBudget(storage.max_total_bytes, used),
                 no_limits=no_limits,
+                categories=wanted,
             )
             reports = await _run_pool(context, departments, count)
         finally:
@@ -130,6 +135,7 @@ def _summarize(reports: list[tuple[str, JobReport | str]]) -> dict[str, Any]:
                 "error": report,
                 "counts": {},
                 "observed_periods": [],
+                "coverage_by_category": {},
                 "coverage_status": "unknown",
                 "known_gaps": ["the department job did not finalize"],
                 "pending_domains": [],
@@ -142,6 +148,7 @@ def _summarize(reports: list[tuple[str, JobReport | str]]) -> dict[str, Any]:
             mode="json",
             include={
                 "status", "stop_reason", "error", "counts", "observed_periods",
+                "coverage_by_category",
                 "coverage_status", "known_gaps", "pending_domains", "usage",
             },
         ) | {"handoff": report.handoff, "handoff_error": report.handoff_error}
@@ -199,6 +206,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"# Collection run {summary['run_id']}",
         "",
         f"- Mode: {summary['mode']}",
+        f"- Categories: {', '.join(summary['categories'])}",
         f"- Work limits: {'off' if summary['no_limits'] else 'on'}",
         f"- Started: {summary['started_at']}",
         f"- Finished: {summary['finished_at']}",
@@ -219,7 +227,11 @@ def render_markdown(summary: dict[str, Any]) -> str:
         shown = [f"{n} {name.replace('_', ' ')}" for name, n in item["counts"].items() if n]
         lines.append(f"- Resources: {', '.join(shown) or 'none'}")
         periods = [f"{span['start']} to {span['end']}" for span in item["observed_periods"]]
-        lines.append(f"- Observed coverage: {'; '.join(periods) or 'unknown'}")
+        lines.append(f"- Observed coverage of calls: {'; '.join(periods) or 'unknown'}")
+        for name, held in item["coverage_by_category"].items():
+            dates = f"{held['first']} to {held['last']}" if held["first"] else "no known dates"
+            undated = f", {held['undated']} without a date" if held["undated"] else ""
+            lines.append(f"- In the archive, {name}: {held['files']} file(s), {dates}{undated}")
         lines.append(f"- Handoff: {item['handoff'] or 'not ready'}")
         for title, values in (
             ("Known gaps", [_escape(gap) for gap in item["known_gaps"]]),

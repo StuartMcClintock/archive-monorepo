@@ -54,7 +54,7 @@ def build(base):
     run = archive / "runs" / PULL
     for name in ("department-results", "logs"):
         (run / name).mkdir(parents=True)
-    department = {"status": "completed_with_gaps", "known_gaps": ["pending_domain_approval (host): Live map <javascript:alert(1)>", "2 link(s) that look like call records were seen, not collected"], "pending_domains": [], "error": None}
+    department = {"status": "completed_with_gaps", "known_gaps": ["pending_domain_approval (host): Live map <javascript:alert(1)>", "2 link(s) that look like wanted records were seen, not collected"], "pending_domains": [], "error": None}
     (run / "summary.json").write_text(json.dumps({"run_id": PULL, "status": "finished", "mode": "backfill", "no_limits": True, "finished_at": "2026-12-24T19:10:00Z", "departments": {"x-pd": department},
                                                   "totals": {"relevant_discovered": 29, "collected": len(entries), "access_denied": 0, "pending_domain_approval": 1}}, indent=2))
     (run / "department-results/x-pd.json").write_text(json.dumps({"resources": [{"status": "pending_domain_approval", "label": "Live map", "source_url": "javascript:alert(1)", "code": "host"}],
@@ -149,11 +149,28 @@ class DashboardTests(unittest.TestCase):
 
     def test_what_a_person_should_look_at(self):
         text = self.page(f"/pull?id={PULL}")
-        for expected in ("1 file is a web page, not a document", "1 file has no readable text", "2 link(s) that look like call records", "map.example", "9,400", "Agent downloaded a file: http 403", "finished"):
+        for expected in ("1 file is a web page, not a document", "1 file has no readable text", "2 link(s) that look like wanted records", "map.example", "9,400", "Agent downloaded a file: http 403", "finished"):
             self.assertIn(expected, text)
         self.assertIn("August 2026: 15 of 31 days, 1 file", text)
         self.assertNotIn("pending_domain_approval (host)", text)   # it is in the table of what was not saved
         self.assertNotIn("October 2026", text)   # nothing covers it, so the month is empty
+
+    def test_minutes_do_not_hide_gaps_in_the_call_logs(self):
+        manifest = self.base / "archive/US/CA/x-pd/2026/manifest.jsonl"
+        before = manifest.read_text()
+        self.addCleanup(manifest.write_text, before)
+        entry = json.loads(before.splitlines()[0]) | {"version_id": "m1-v001", "format": "html", "classification": "meeting_minutes", "coverage": {"start": "2026-10-27", "end": "2026-10-27"}}
+        manifest.write_text(before + json.dumps(entry) + "\n")
+        for address in ("/", f"/pull?id={PULL}"):
+            text = self.page(address)
+            self.assertIn("meeting minutes</a>", text)
+            self.assertIn("2026-10-27 to 2026-10-27", text)
+            self.assertNotIn("October 2026", text)
+        self.assertIn("1 file is a web page, not a document", text)   # the log, not the minutes
+        self.assertIn("1 file</p>", self.page("/files?kind=meeting_minutes"))
+        models = (Path(__file__).parents[2] / "police-archival/src/police_archive/models.py").read_text()
+        for name in dashboard.LOGS:
+            self.assertIn(f'"{name}"', models)
 
     def test_how_certain_a_period_is(self):
         scan = self.entries[-2]["version_id"]
