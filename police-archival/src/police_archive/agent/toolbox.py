@@ -170,6 +170,7 @@ class Toolbox:
         for link in skipped:
             self._state.touched(link)
             link.status = SKIPPED
+            self._acquirer.log.write("skipped", url=link.url, reason=call.why)
         return bool(skipped), f"{len(skipped)} skipped:{call.why}"
 
     async def _download_series(self, call: tools.DownloadSeries) -> tuple[bool, str]:

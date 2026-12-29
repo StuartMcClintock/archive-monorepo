@@ -45,7 +45,7 @@ limits:
   max_page_bytes: 3000000
   max_download_bytes: 50000000
   max_large_file_bytes: 250000000    # Larger files wait until the end of a department, if storage is left.
-  max_department_bytes: 1000000000   # New bytes per department per run.
+  max_department_bytes: 3000000000   # New bytes per department per run.
   token_budget: 300000
   agent_timeout_seconds: 1800
   request_timeout_seconds: 60
@@ -105,7 +105,7 @@ storage:
   archive_dir: /data/archive
   quarantine_dir: /data/quarantine
   staging_dir: /data/staging
-  max_total_bytes: 20000000000
+  max_total_bytes: 90000000000   # For an archive volume of 100 GiB. On a smaller one, the disk is full first.
 
 services:
   gateway_url: http://gateway:8080
