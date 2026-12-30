@@ -98,6 +98,7 @@ async def run_collection(
             "mode": mode.value,
             "workers": count,
             "no_limits": no_limits,
+            "exploring_minutes": settings.run.exploring_minutes,
             "categories": [category.value for category in wanted],
             "started_at": started,
             "departments_requested": [department.id for department in departments],

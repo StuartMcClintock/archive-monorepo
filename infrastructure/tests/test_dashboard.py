@@ -4,6 +4,7 @@ import html.parser
 import http.client
 import json
 import os
+import random
 import re
 import socket
 import tempfile
@@ -84,7 +85,7 @@ class Checker(html.parser.HTMLParser):
 
     def handle_starttag(self, tag, attributes):
         attributes = dict(attributes)
-        if tag in ("script", "img", "iframe", "object", "embed", "svg", "style", "base") or any(name.startswith("on") or name == "style" for name in attributes):
+        if tag in ("script", "img", "iframe", "object", "embed", "style", "base") or ("svg" in self.open and tag != "rect") or any(name.startswith("on") or name == "style" for name in attributes):
             self.active.append((tag, attributes))
         if "href" in attributes:
             self.links.append(attributes["href"])
@@ -412,6 +413,111 @@ class DashboardTests(unittest.TestCase):
             self.assertNotIn("http-equiv", text)
             self.assertIn("cut off", row(text, "exploring"))
             self.assertIn("Never started: 3", text)
+
+    def test_how_long_a_pull_still_takes(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve() / "police"
+        base.mkdir()
+        build(base)
+        now = time.time()
+
+        def at(ago):
+            return datetime.fromtimestamp(now - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def pull(name, status, logs, **more):
+            run = base / "archive/runs" / name
+            (run / "logs").mkdir(parents=True, exist_ok=True)
+            (run / "summary.json").write_text(json.dumps({"status": status, "mode": "backfill", "workers": 2, "exploring_minutes": 120} | more))
+            for department, events in logs.items():
+                (run / "logs" / f"{department}.jsonl").write_text("".join(json.dumps({"at": at(ago), "event": event} | extra) + "\n" for ago, event, extra in events))
+
+        def ended(ago, minutes, reason="finished"):
+            return [(ago + 60 * minutes, "job_started", {}), (ago, "job_finished", {"reason": reason})]
+
+        def phase(ago, name):
+            return ago, "phase", {"phase": name}
+
+        def left():
+            text = self.page("/live")
+            return re.sub(r"<[^>]+>", "", text[text.index("<h2>Progress"):].split("</section>")[0])
+
+        def still(department):
+            row = re.search(rf"<tr><td[^>]*><a [^>]*>{department}</a></td>.*?</tr>", self.page("/live"))[0]
+            return re.sub(r"<[^>]+>", "|", row)
+        now_running = {
+            "early": [phase(4800, "download"), phase(1800, "seed"), (60, "decision", {})], "first": [phase(1200, "download"), (1200, "queue", {"count": 60}), *((1200 - 30 * n, "download", {}) for n in range(1, 40))],
+            "last": [phase(6000, "decide"), phase(900, "second_look"), phase(600, "download"), (600, "queue", {"count": 40}), *((600 - 30 * n, "download", {}) for n in range(1, 21))],
+            "slow": [phase(9000, "decide"), (5400, "paused", {"count": 3600}), (60, "decision", {})], "new": [phase(50, "download"), (50, "queue", {"count": 9}), (10, "download", {})],
+            "over": [phase(9000, "decide"), phase(1200, "second_look")], "done": ended(60, 30), "stopping": [phase(900, "download"), (2, "stop", {"reason": "finished"})]}
+        names = [*now_running, "later"]
+        with mock.patch.object(dashboard, "BASE", base), mock.patch.dict(dashboard.LENGTHS, clear=True):
+            pull("20261230T070331Z-4cdd47a3", "running", now_running, departments_requested=names, started_at=at(9000))
+            text = left()
+            for part in ("1 of 9 departments ended. Time so far: 2 h 30 min", "7 working now", "1 not started", "shows once 10 departments have ended"):
+                self.assertIn(part, text)
+            self.assertNotIn("Roughly", text)
+            for department, words in {"early": "|at most 1.5 hours of exploring|", "first": "|about 10 min for its queue, then at most 2 hours of exploring|", "last": "|about 10 min for its queue|", "slow": "|at most 30 min of exploring|",
+                                      "new": "|its queue, then at most 2 hours of exploring|", "over": "|nearly done exploring|", "stopping": "|almost nothing|"}.items():
+                self.assertIn(words, still(department))   # The wait of the slow one does not count.
+
+            # Each took an hour, so nothing is uncertain. Failed ones and another mode say nothing.
+            pull("20261229T070331Z-4cdd47a3", "finished", {f"d{n}": ended(90_000, 60) for n in range(12)} | {f"e{n}": ended(90_000, 1, "llm_error") for n in range(12)})
+            pull("20261228T070331Z-4cdd47a3", "finished", {f"d{n}": ended(190_000, 600) for n in range(12)}, mode="incremental")
+            running = {"one": [phase(1800, "decide"), (5, "decision", {})], "two": [phase(1200, "decide")]}
+            pull("20261230T080331Z-4cdd47a3", "running", running, departments_requested=["one", "two", "three", "four"], started_at=at(1800))
+            text = left()
+            self.assertIn("Roughly 1.5 hours left", text)   # 30 and 40 minutes, then an hour for each of the others
+            self.assertNotIn("The instance stops", text)
+            (base.parent / "uptime").write_text("13500 1.0")   # of four hours
+            with mock.patch.object(dashboard, "UPTIME", base.parent / "uptime"):
+                self.assertIn("The instance stops in 15 min, which may be too early", left())
+            running["two"] = [phase(1300, "decide"), (1200, "paused", {"count": 4800})]
+            pull("20261230T080331Z-4cdd47a3", "running", running, departments_requested=["one", "two", "three", "four"], started_at=at(1800))
+            text = left()
+            self.assertIn("Waiting for the plan limit to reset, until", text)
+            self.assertRegex(text, r"Roughly ([\d.]+ to )?[\d.]+ hours? left after that")
+
+            pull("20261230T080331Z-4cdd47a3", "finished", {name: ended(600, 20) for name in ("one", "two", "three", "four")}, departments_requested=["one", "two", "three", "four"], started_at=at(4200), finished_at=at(600))
+            text = left()
+            self.assertIn("4 of 4 departments ended. Time taken: 1 h 0 min", text)
+            self.assertNotIn("Roughly", text)
+
+    def test_the_range_of_time_left_holds(self):
+        """Pulls are invented from how long real departments took. The end has to be in the range in most of them."""
+        minutes = [180] + [120] * 18 + [111, 104, 76, 56, 56, 54, 54, 52, 46, 37, 33, 32, 26, 26, 17, 16, 15, 14, 13, 10, 9, 5, 5, 4, 1]
+        chance, inside, shorter = random.Random(7), 0, 0
+        for number in range(60):
+            free, times = [0] * 8, []
+            for _ in range(50):
+                begin = min(free)
+                times.append((begin, begin + 60 * chance.choice(minutes)))
+                free[free.index(begin)] = times[-1][1]
+            now = max(free) * (0.3, 0.5, 0.7)[number % 3]
+            found = dashboard.time_range([b - a for a, b in times if b <= now] + [60 * value for value in minutes], [(now - a, 0, 0) for a, b in times if a <= now < b], sum(a > now for a, _ in times), 8)
+            inside += found[0] * 0.9 <= max(free) - now <= found[1] * 1.1
+            shorter += max(free) - now < found[0] * 0.9
+        self.assertGreaterEqual(inside, 45)
+        self.assertLessEqual(shorter, 12)
+        self.assertIsNone(dashboard.time_range([60] * 9, [], 5, 8))
+        self.assertEqual(dashboard.time_range([60] * 10, [(50, 700, None)], 0, 8), (700, 700))   # Only its queue is left.
+        self.assertEqual(dashboard.time_range([60] * 10, [(50, 700, 0)], 0, 8), (700, 700))   # The queue takes longer than what is usual.
+        low, high = dashboard.time_range([60] * 10, [(50, 7000, 7200)], 0, 8)   # Exploring goes on after the queue.
+        self.assertTrue(7700 < low < 9000 and 12_500 < high < 14_200, (low, high))
+        self.assertGreater(dashboard.time_range([60] * 10, [(500, 0, 0)], 0, 8)[1], 0)   # Longer than any before.
+        # Those that run for long already show that the short ones are not typical, only first.
+        self.assertEqual(dashboard.likely([10, 30], [20, 20]), [(10, 0.25), (30, 0.75)])
+        self.assertGreater(dashboard.time_range([60] * 20 + [600], [(120, 0, 0)] * 30, 3, 30)[0], 1000)
+
+    def test_which_earlier_departments_count(self):
+        def events(minutes, *more):
+            return [{"at": "2026-12-30T10:00:00Z", "event": "job_started"}, *more, {"at": f"2026-12-30T10:{minutes}:00Z", "event": "job_finished", "reason": "finished"}]
+        self.assertEqual(dashboard.length_of(events(30, {"event": "paused", "count": 600})), 1200)
+        self.assertIsNone(dashboard.length_of(events(30)[:1]))
+        archive = mock.Mock(root=self.base / "archive", logs=lambda name: {"old": events(50)}, pull=lambda name: ({"mode": "backfill"}, [], []))
+        with mock.patch.dict(dashboard.LENGTHS, clear=True):
+            self.assertEqual(dashboard.lengths_for(archive, "20261231T000000Z-00000000", "backfill", {"a": events(10)}), [600, 3000])
+            self.assertEqual(dashboard.lengths_for(archive, "20261231T000000Z-00000000", "backfill", {n: events(10) for n in range(15)}), [600] * 15)   # Enough of its own.
 
     def test_how_one_agent_works(self):
         folder = tempfile.TemporaryDirectory()
