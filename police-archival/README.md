@@ -86,6 +86,7 @@ Each department runs as an independent job with its own state, budgets, timeout 
    they have new links. Links that were skipped as "not a record", or passed over, come back once.
 6. **Download**: work through the queue without the model, in the order of `storage/queue.py`: call logs and notices,
    which vanish first, before minutes, and very large files last. If a link led to a page, return to 3.
+   If an earlier run left files in the queue, this step also comes first.
 
 The model refers to links by id (`L12`), never by URL, so it cannot invent a destination. It cannot
 approve a domain, name a file, or set a date that is not written on the page. The workflow is a small
@@ -119,8 +120,8 @@ were decided against. Later runs need both, the manifests and `handoff/`, so bac
 files in `originals/` and `extracted/` can be moved elsewhere once a handoff lists them: the collector does not
 fetch them again. Without `memory.json`, the next run explores the website again, and nothing else is lost.
 
-`queue.json` holds files that were chosen but not downloaded yet, for example because the time ran out. The next run
-goes on with them, also if no model is available. A file that fails is tried in three runs. `left-out.json` lists
+`queue.json` holds files that were chosen but not downloaded yet, for example because the server stopped. The next run
+begins with them, also if no model is available. Agendas wait until the pages were read, because of their minutes. A file that fails is tried in three runs. `left-out.json` lists
 packets, and agendas of meetings with minutes, with their addresses, so that they can be submitted to another archive.
 
 Manifests are authoritative. The SQLite index is a convenience that is rebuilt from them. Coverage is
@@ -146,10 +147,11 @@ agency never published.
   `llm.broker_token_ceiling`, for all departments together, is off (`null`), so many departments can
   still use up your plan. The scout and the finder keep their budgets for each
   department or agency, but `finder.search_ceiling`, for all searches together, is off too.
-- **Time.** `run.department_minutes` (120) always applies, so that one slow website does not hold up a run. The
-  department stops as `time_limit`, and the next run continues with what was left.
+- **Time.** `run.exploring_minutes` (120) always applies, so that one endless website does not hold up a run. Then the
+  department downloads its queue, which has no time limit and needs no model, and stops as `time_limit`. The next run
+  continues with what was left. A department with thousands of files can take most of a day.
 - **Plan limits.** When a Claude subscription reaches its limit, the collector downloads what is queued, waits for the
-  reset and goes on, for up to `run.max_pause_minutes` (360) in a row. The wait does not count as time of a department.
+  reset and goes on, for up to `run.max_pause_minutes` (360) in a row. The wait does not count as exploring.
   A weekly limit lasts longer, so it ends the run. The time limit of the server still applies while the run waits. The
   scout and the finder do not wait.
 - **Second looks.** `run.second_looks` sets how often later runs open pages without records again, and when a link that

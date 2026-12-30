@@ -159,7 +159,7 @@ class RememberTests(MemoryCase):
             return explorer("none")(seen)  # Opens the pages, and has no time to decide.
 
         with mock.patch.object(agent_state.AgentState, "spent", lambda _: clock[0]):
-            result = await self.play(slow, department_minutes=1)
+            result = await self.play(slow, exploring_minutes=1)
         self.assertEqual((result["stop_reason"], result["status"]),
                          ("time_limit", "completed_with_gaps"))
         await self.play(explorer())

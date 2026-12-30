@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import functools
 import json
+from datetime import timedelta
 from typing import Any
 from unittest import mock
 
 from police_archive.agent.state import AgentState
-from police_archive.config import Mode
+from police_archive.config import Mode, SecondLooks
 from police_archive.llm.base import ErrorCategory, LlmError
 from police_archive.models import Category
 from police_archive.orchestration.runner import run_collection
+from police_archive.storage.queue import DownloadQueue
 from tests.support.fakes import Reply, ScriptedModel, html, pdf
 from tests.integration.test_memory import FINISH, SEED, SITE, MemoryCase, visible
 
@@ -41,6 +44,12 @@ class QueueTests(MemoryCase):
     def waiting(self) -> list[dict[str, Any]]:
         return json.loads(next(self.archive.glob("US/**/queue.json")).read_text())["files"]
 
+    def stopped_after(self, files: int) -> Any:
+        """As if the server had stopped then."""
+        real = DownloadQueue.next
+        return mock.patch.object(DownloadQueue, "next", lambda queue, kinds: (
+            real(queue, kinds) if len(self.asked()) < files else None))
+
     def seconds_per_request(self, seconds: float) -> Any:
         return mock.patch.object(
             AgentState, "spent", lambda _: seconds * len(self.upstream.urls()))
@@ -62,14 +71,15 @@ class QueueTests(MemoryCase):
     async def test_the_next_run_goes_on_without_choosing_again(self) -> None:
         names = [f"Minutes 5 {day} 2024" for day in range(1, 11)]
         self.offer(*names)
-        with self.seconds_per_request(10):
-            first = await self.play(choose, department_minutes=1)
-        self.assertEqual((first["stop_reason"], first["counts"]["collected"]), ("time_limit", 5))
+        with self.stopped_after(5):
+            first = await self.play(choose)
+        self.assertEqual(first["counts"]["collected"], 5)
         self.assertIn("5 file(s) wait in the download queue for the next run",
                       first["known_gaps"])
         done = self.asked()
         second = await self.play(choose)
         self.assertEqual(second["counts"]["collected"], 5)
+        self.assertEqual(self.upstream.urls()[-1], SEED)  # The files came before all pages.
         self.assertEqual(sorted(done + self.asked()), sorted(names))
         self.assertEqual(self.seen(), set())  # The model saw none of them again.
 
@@ -84,8 +94,8 @@ class QueueTests(MemoryCase):
             # What waits from an earlier run needs no model at all.
             self.offer("Minutes 4", "Minutes 5")
             turns[:] = [choose, [FINISH]]
-            with self.seconds_per_request(40):
-                await self.play(None, department_minutes=1)
+            with self.stopped_after(1):
+                await self.play(None)
             self.assertEqual(len(self.waiting()), 1)
             turns[:] = [error]
             result = await self.play(None)
@@ -114,16 +124,69 @@ class QueueTests(MemoryCase):
         gaps = [gap for gap in result["known_gaps"] if "could_not_be_saved" in gap]
         self.assertEqual(len(gaps), 2)
 
-    async def test_a_long_exploration_is_interrupted_for_the_downloads(self) -> None:
-        self.offer("Call log 1", more="<a href='/p0'>Page 0</a>")
+    async def test_when_the_time_is_up_everything_chosen_is_still_downloaded(self) -> None:
         for n in range(8):
-            self.offer(path=f"/p{n}", more=f"<a href='/p{n + 1}'>Page {n + 1}</a>")
-        self.offer("Minutes 9", path="/p8")
+            self.offer(f"Minutes {n}", path=f"/p{n}", more=f"<a href='/p{n + 1}'>Page {n + 1}</a>")
+        self.offer("Call log 1", more="<a href='/p0'>Page 0</a>")
         with self.seconds_per_request(14):
-            result = await self.play(choose, department_minutes=3)
-        order = [url.rsplit("/", 1)[1] for url in self.upstream.urls()]
-        self.assertLess(order.index("Call-log-1.pdf"), order.index("p7"))
-        self.assertEqual((result["counts"]["collected"], result["stop_reason"]), (2, "finished"))
+            result = await self.play(choose, exploring_minutes=1)
+        self.assertEqual(self.upstream.urls()[:5], [SEED, *(f"{SITE}/p{n}" for n in range(4))])
+        self.assertEqual(self.asked(), ["Call log 1", *(f"Minutes {n}" for n in range(3))])
+        self.assertEqual((result["stop_reason"], self.waiting()), ("time_limit", []))
+        await self.play(choose)
+        # The fourth page was opened too late to be looked at, so the next run begins there.
+        self.assertEqual(self.asked(), [f"Minutes {n}" for n in range(3, 8)])
+
+    async def test_downloads_do_not_use_up_the_time_for_exploring(self) -> None:
+        self.offer(*(f"Minutes {n}" for n in range(9)), more="<a href='/a'>Page A</a>")
+        with self.stopped_after(1):
+            await self.play(choose)
+        self.offer(more="<a href='/a'>Page A</a><a href='/b'>Page B</a>")
+        self.offer("Call log 1", path="/b")
+        state = functools.partial(AgentState, clock=lambda: 15.0 * len(self.upstream.urls()))
+        with mock.patch("police_archive.orchestration.job.AgentState", state):
+            result = await self.play(choose, exploring_minutes=1)
+        self.assertEqual((result["stop_reason"], len(self.asked())), ("finished", 9))
+        self.assertEqual(self.asked()[-1], "Call log 1")
+
+    async def test_agendas_of_an_earlier_run_wait_for_the_minutes(self) -> None:
+        self.rules = {"agendas_without_minutes_after_days": 90}
+        body = "<h2>City Council</h2>"
+        self.offer("News 1", "Agenda 5 1 2014", "Agenda 5 8 2014")
+        links = "".join(f"<a href='/f/{name.replace(' ', '-')}.pdf'>{name}</a>"
+                        for name in ("News 1", "Agenda 5 1 2014", "Agenda 5 8 2014"))
+        self.upstream.replies[SEED] = html(f"<html>{body}{links}")
+        with self.stopped_after(0):
+            await self.play(choose)
+        self.assertEqual(len(self.waiting()), 3)
+        self.offer("Minutes 5 1 2014")
+        self.upstream.replies[SEED] = html(
+            f"<html>{body}{links}<a href='/f/Minutes-5-1-2014.pdf'>Minutes 5 1 2014</a>")
+        await self.play(choose)
+        self.assertEqual(self.upstream.urls()[:2], [f"{SITE}/f/News-1.pdf", SEED])
+        self.assertEqual(self.asked(), ["News 1", "Minutes 5 1 2014", "Agenda 5 8 2014"])
+
+    async def test_a_backfill_does_not_read_the_same_pages_again_at_once(self) -> None:
+        self.rules = {"second_looks": SecondLooks(record_page_days=3)}
+        self.offer(more="<a href='/a'>Page A</a>")
+        self.offer("Minutes 1", path="/a")
+        page = f"{SITE}/a"
+        await self.play(choose)
+        self.today += timedelta(days=2)
+        await self.play(choose)
+        self.assertEqual(self.upstream.urls(), [SEED])
+        self.assertNotIn("Page A", self.seen())
+        await self.play(choose, mode=Mode.INCREMENTAL)
+        self.assertIn(page, self.upstream.urls())
+        self.today += timedelta(days=3)
+        await self.play(choose)
+        self.assertIn(page, self.upstream.urls())
+        # An agenda that waits needs to know of the minutes on that page.
+        self.offer("Agenda 5 1 2014", more="<a href='/a'>Page A</a>")
+        with self.stopped_after(0):
+            await self.play(choose)
+        await self.play(choose)
+        self.assertIn(page, self.upstream.urls())
 
     async def test_an_agenda_is_dropped_when_its_minutes_turn_up_later(self) -> None:
         self.rules = {"agendas_without_minutes_after_days": 90}
@@ -153,8 +216,8 @@ class QueueTests(MemoryCase):
 
     async def test_a_narrow_run_leaves_other_files_in_the_queue(self) -> None:
         self.offer("Minutes 1", "Minutes 2")
-        with self.seconds_per_request(40):
-            await self.play(choose, department_minutes=1)
+        with self.stopped_after(1):
+            await self.play(choose)
         self.assertEqual(len(self.waiting()), 1)
         await self.play(choose, categories=[Category.CALLS])
         self.assertEqual((self.asked(), len(self.waiting())), ([], 1))
@@ -163,8 +226,8 @@ class QueueTests(MemoryCase):
 
     async def test_the_queue_cannot_widen_what_is_approved(self) -> None:
         self.offer("Minutes 1", "Minutes 2")
-        with self.seconds_per_request(40):
-            await self.play(choose, department_minutes=1)
+        with self.stopped_after(1):
+            await self.play(choose)
         path = next(self.archive.glob("US/**/queue.json"))
         path.write_text(path.read_text().replace(SITE, "https://attacker.example"))
         await self.play([FINISH])
@@ -172,8 +235,8 @@ class QueueTests(MemoryCase):
 
     async def test_a_damaged_queue_only_means_choosing_again(self) -> None:
         self.offer("Minutes 1", "Minutes 2")
-        with self.seconds_per_request(40):
-            await self.play(choose, department_minutes=1)
+        with self.stopped_after(1):
+            await self.play(choose)
         next(self.archive.glob("US/**/queue.json")).write_text("{broken")
         result = await self.play(choose)
         self.assertEqual(result["counts"]["collected"], 1)

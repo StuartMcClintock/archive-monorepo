@@ -185,10 +185,12 @@ class DepartmentsFile(Strict):
 class SecondLooks(Strict):
     """When a later run looks again at what an earlier one decided against."""
 
+    # A backfill does not open a page with records again so soon. An incremental run always does.
+    record_page_days: int = Field(0, ge=0)
     page_days: int = Field(30, ge=1)  # Doubles each time a page has nothing new,
     page_max_days: int = Field(365, ge=1)  # up to this.
     link_days: int = Field(180, ge=1)
-    share: float = Field(0.2, gt=0, le=1)  # Of department_minutes, after everything that is new.
+    share: float = Field(0.2, gt=0, le=1)  # Of exploring_minutes, after everything that is new.
 
 
 class RunSettings(Strict):
@@ -200,7 +202,8 @@ class RunSettings(Strict):
     # Take the agenda of a meeting only if it has no minutes, and none came within this many days.
     agendas_without_minutes_after_days: int | None = Field(None, ge=0)
     # For each department in one run, also with no_limits. The next run continues. None: no limit.
-    department_minutes: int | None = Field(None, ge=1)
+    # Working through the download queue and waiting for a plan limit do not count.
+    exploring_minutes: int | None = Field(None, ge=1)
     # When a subscription reaches its limit, wait up to this long for the reset. 0: end the run.
     max_pause_minutes: int = Field(0, ge=0)
     second_looks: SecondLooks = Field(default_factory=SecondLooks)

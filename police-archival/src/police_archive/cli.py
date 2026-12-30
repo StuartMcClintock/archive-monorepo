@@ -287,7 +287,7 @@ async def _collect(args: argparse.Namespace) -> int:
     print(json.dumps(summary["totals"], indent=2))
     for reason, advice in (
         ("department_storage_limit", "run again to continue, or raise limits.max_department_bytes"),
-        ("time_limit", "run again to continue, or raise run.department_minutes"),
+        ("time_limit", "run again to continue, or raise run.exploring_minutes"),
         ("archive_storage_limit", "raise storage.max_total_bytes, and the disk if it is full"),
     ):
         ids = [k for k, d in summary["departments"].items() if d["stop_reason"] == reason]

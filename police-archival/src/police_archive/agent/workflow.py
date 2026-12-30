@@ -3,8 +3,8 @@
     REVISIT -> SEED -> DECIDE -> ACT -> DECIDE ... -> SECOND_LOOK -> DECIDE ... -> DOWNLOAD -> DONE
 
 Only DECIDE calls the model. In ACT, most files are only put in a queue, so that the model gets to
-see the whole website early. DOWNLOAD goes back to DECIDE if a link led to a page and not to a file,
-or if the exploration took so long that it was interrupted.
+see the whole website early. DOWNLOAD goes back to DECIDE if a link led to a page and not to a file.
+If an earlier run left files in the queue, DOWNLOAD also comes first. It has no time limit.
 """
 
 from __future__ import annotations
@@ -28,14 +28,15 @@ from police_archive.llm.base import (
     ToolCall,
 )
 from police_archive.llm.session import ModelPaused, RunModel
+from police_archive.models import Classification
 from police_archive.orchestration.acquire import AcquireRequest, Acquirer
 from police_archive.storage.memory import KNOWN, LATER, PageMemory
+from police_archive.storage.queue import QueuedFile
 
 MAX_IDLE_TURNS = 3
 # The most time for what earlier runs found, so that discovery has the rest. First files that may
-# have changed, then, up to the second share, pages that may list new records. After the third,
-# files that wait in the queue come before more exploration.
-REVISIT_SHARE, KNOWN_SHARE, EXPLORE_SHARE = 0.2, 0.35, 0.6
+# have changed, then, up to the second share, pages that may list new records.
+REVISIT_SHARE, KNOWN_SHARE = 0.2, 0.35
 SAVE_EVERY = 20  # Downloads. After a crash, files that were saved since are recognized.
 _OVERHEAD_CHARS = len(SYSTEM_PROMPT) + len(json.dumps(tool_definitions()))
 
@@ -57,7 +58,7 @@ class StopReason(StrEnum):
     STALLED = "stalled"
     DEPARTMENT_STORAGE_LIMIT = "department_storage_limit"  # limits.max_department_bytes
     ARCHIVE_STORAGE_LIMIT = "archive_storage_limit"  # storage.max_total_bytes, for all departments
-    TIME_LIMIT = "time_limit"  # run.department_minutes
+    TIME_LIMIT = "time_limit"  # run.exploring_minutes. The queue was still downloaded.
     NO_ACCESSIBLE_SOURCE = "no_accessible_source"
 
 
@@ -71,6 +72,7 @@ class DepartmentWorkflow:
         self._idle_turns = 0
         self._progress = self._toolbox.progress()  # When the last turn ended.
         self._looked_again = False
+        self._first: Phase | None = None  # What follows the files that an earlier run left.
         self._ending: StopReason | None = None  # Once the model is done, or may not go on.
         self.stop_reason: StopReason | None = None
 
@@ -85,6 +87,8 @@ class DepartmentWorkflow:
             Phase.DOWNLOAD: self._download,
         }
         phase = Phase.REVISIT if self.state.mode is Mode.INCREMENTAL else Phase.SEED
+        if self._next_leftover():
+            self._first, phase = phase, Phase.DOWNLOAD
         while phase is not Phase.DONE:
             self._acquirer.log.write("phase", phase=phase.value)
             try:
@@ -109,12 +113,26 @@ class DepartmentWorkflow:
         self._acquirer.log.write("stop", reason=reason.value)
         return Phase.DONE
 
+    def _next_leftover(self) -> QueuedFile | None:
+        """What an earlier run chose and can be downloaded before any page is opened. An agenda has
+        to wait, because its minutes may turn up. Large files always come last."""
+        item = self.state.queue.next(self.state.kinds - {Classification.MEETING_AGENDA})
+        return None if item is None or item.large else item
+
     async def _download(self) -> Phase:
         """Download what the model chose, in this run or an earlier one, the most urgent first."""
+        started = self.state.clock()
+        try:
+            return await self._work_through_queue()
+        finally:
+            self.state.download_seconds += self.state.clock() - started
+
+    async def _work_through_queue(self) -> Phase:
         state, pages, count = self.state, len(self.state.pages), 0
+        first, self._first = self._first, None
         self._acquirer.log.write("queue", count=len(state.queue))
-        while item := state.queue.next(state.kinds):
-            if full := self._limit():
+        while item := self._next_leftover() if first else state.queue.next(state.kinds):
+            if full := self._storage_limit():
                 return self._stop(full)
             new_pages = len(state.pages) - pages
             if new_pages and item.large and self._may_ask():
@@ -128,10 +146,10 @@ class DepartmentWorkflow:
             if count % SAVE_EVERY == 0:
                 state.queue.save()
         self._remember()
+        if first:
+            return first
         new_pages = len(state.pages) - pages
         if self._ending is None or (new_pages and self._may_ask()):
-            if full := self._limit():
-                return self._stop(full)
             self._ending, self._toolbox.finished, self._idle_turns = None, False, 0
             state.recent.append(
                 {"ok": True, "result": f"downloads_done:{count};were_pages_and_opened:{new_pages}"}
@@ -143,11 +161,6 @@ class DepartmentWorkflow:
     def _may_ask(self) -> bool:
         """Whether the model could still look at pages that the downloads opened."""
         return self._ending in (None, StopReason.FINISHED, StopReason.STALLED)
-
-    def _limit(self) -> StopReason | None:
-        if full := self._storage_limit():
-            return full
-        return StopReason.TIME_LIMIT if self.state.out_of_time() else None
 
     def _storage_limit(self) -> StopReason | None:
         """Every further download would fail, and each would cost tokens and a request."""
@@ -203,7 +216,11 @@ class DepartmentWorkflow:
             for page in archive.sources.collection_pages
         ]
         to_open: list[LinkRecord] = []
-        for url, label in pages:
+        for number, (url, label) in enumerate(pages):
+            if number >= len(state.department.seed_urls) and self._skip_recent() and (
+                state.memory and state.memory.opened_recently(url)
+            ):
+                continue
             # Registration never outlives approval: add_link marks unapproved hosts again.
             link = state.add_link(ParsedLink(url=url, text=label), None, False)
             if link.status in (KNOWN, LATER):
@@ -212,7 +229,7 @@ class DepartmentWorkflow:
                 state.source_ids.append(link.id)
                 to_open.append(link)
         seeds = len(state.department.seed_urls)
-        for page in state.memory.pages_to_open() if state.memory else []:
+        for page in state.memory.pages_to_open(self._skip_recent()) if state.memory else []:
             link = self._known_page(page)
             if link not in to_open:
                 to_open.append(link)
@@ -240,6 +257,12 @@ class DepartmentWorkflow:
         )
         return Phase.DECIDE if usable else self._stop(StopReason.NO_ACCESSIBLE_SOURCE)
 
+    def _skip_recent(self) -> bool:
+        """A backfill that goes on after some hours has no use for pages that it has just read. But
+        an incremental run looks for what is new, and an agenda needs to know of all minutes."""
+        return self.state.mode is Mode.BACKFILL and not any(
+            item.classification is Classification.MEETING_AGENDA for item in self.state.queue)
+
     def _known_page(self, page: PageMemory) -> LinkRecord:
         """A page of an earlier run, with what led there, because that helps to date its files."""
         link = self.state.add_link(ParsedLink(url=page.url, text=page.label), None, False)
@@ -256,7 +279,7 @@ class DepartmentWorkflow:
         found = self._show_again()
         started, share = state.spent(), memory.rules.share if memory else 0
         for page in memory.pages_due() if memory else []:
-            if state.out_of_time(EXPLORE_SHARE) or state.pages_used >= state.limits.max_pages or (
+            if state.out_of_time() or state.pages_used >= state.limits.max_pages or (
                 state.seconds is not None and state.spent() - started >= share * state.seconds
             ):
                 break
@@ -293,9 +316,10 @@ class DepartmentWorkflow:
 
     async def _decide(self) -> Phase:
         state = self.state
-        if full := self._limit():  # Another department may have used up the archive.
+        if full := self._storage_limit():  # Another department may have used up the archive.
             return self._stop(full)
-        if state.out_of_time(EXPLORE_SHARE) and state.queue.next(state.kinds):
+        if state.out_of_time():
+            self._ending = StopReason.TIME_LIMIT
             return Phase.DOWNLOAD
         if state.steps_used >= state.limits.max_agent_steps:
             self._ending = StopReason.STEP_BUDGET
@@ -358,8 +382,10 @@ class DepartmentWorkflow:
             self.state.recent.append(result)
             if self._toolbox.finished:
                 return self._end(StopReason.FINISHED)
-            if full := self._limit():
+            if full := self._storage_limit():
                 return self._stop(full)
+            if self.state.out_of_time():
+                break  # DECIDE ends the exploration.
             await asyncio.sleep(0)
         if not self._calls:
             self.state.recent.append(

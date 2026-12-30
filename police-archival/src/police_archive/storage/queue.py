@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -96,6 +96,9 @@ class DownloadQueue:
 
     def __len__(self) -> int:
         return len(self._files)
+
+    def __iter__(self) -> Iterator[QueuedFile]:
+        return iter(self._files.values())
 
     def add(self, item: QueuedFile) -> None:
         self._files[stable_url(item.url)] = item

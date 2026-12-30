@@ -332,7 +332,7 @@ class PauseTests(OfflineCase):
 
         model = self.plan([(50, 18_000)], answer=answer)
         self.configuration.settings.run.no_limits = True
-        self.configuration.settings.run.department_minutes = 60
+        self.configuration.settings.run.exploring_minutes = 60
         dependencies = dataclasses.replace(self.dependencies(), model=model)
         state = functools.partial(AgentState, clock=lambda: self.now)
         with mock.patch("police_archive.orchestration.job.AgentState", state):

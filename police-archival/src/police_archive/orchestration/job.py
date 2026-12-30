@@ -45,7 +45,7 @@ _LIMITS = {
     ),
     StopReason.ARCHIVE_STORAGE_LIMIT.value: "the archive reached storage.max_total_bytes",
     StopReason.TIME_LIMIT.value: (
-        "this department used up run.department_minutes, and the next run continues"
+        "exploring took all of run.exploring_minutes, and the next run continues"
     ),
 }
 _SUCCESS = frozenset({OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED})
@@ -122,7 +122,7 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
         department, limits, context.mode, context.categories,
         kinds=kinds, memory=memory, queue=queue,
         agendas_after_days=run.agendas_without_minutes_after_days,
-        seconds=run.department_minutes * 60 if run.department_minutes else None,
+        seconds=run.exploring_minutes * 60 if run.exploring_minutes else None,
     )
     error: str | None = None
     try:
