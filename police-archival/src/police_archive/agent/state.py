@@ -13,7 +13,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from police_archive.agent.relevance import (
     about_police,
@@ -29,9 +29,7 @@ from police_archive.fetch.html import ParsedLink, ParsedPage, url_filename
 from police_archive.models import Category, Classification
 from police_archive.network.url_policy import host_of
 from police_archive.storage.memory import KNOWN, LATER, Memory, stable_url
-
-if TYPE_CHECKING:
-    from police_archive.orchestration.acquire import AcquireRequest
+from police_archive.storage.queue import DownloadQueue
 
 LINK_WINDOW = 60
 EXTERNAL_WINDOW = 15
@@ -42,6 +40,7 @@ ELSEWHERE_TURNS = 4  # Then other promising links have their turn.
 SECTION_DEPTH = 2  # Levels below the police page. Names there, such as "Resources", say little.
 NEW, ARCHIVED, UNAPPROVED, SKIPPED = "new", "archived", "unapproved_host", "skipped"
 LEFT_OUT, HAS_MINUTES = "kind_left_out_for_now", "its_meeting_has_minutes"
+QUEUED = "queued"
 MINUTES_MAY_FOLLOW = "minutes_may_follow"  # A later run decides.
 _DATED = re.compile(
     r"(?<!\d)(?:19|20)\d\d(?!\d)|\b(?:january|february|march|april|june|july|august|september|"
@@ -120,7 +119,7 @@ class AgentState:
     tokens_out: int = 0
     tokens_estimated: int = 0  # Stands in for unreported usage, for the budget only.
     turns_without_usage: int = 0
-    large: list[AcquireRequest] = field(default_factory=list)  # For the end, if storage is left.
+    queue: DownloadQueue = field(default_factory=DownloadQueue)
     _by_url: dict[str, str] = field(default_factory=dict)
     _minutes: dict[date, list[frozenset[str]]] = field(default_factory=dict)  # Bodies by day.
     _minutes_urls: set[str] = field(default_factory=set)
@@ -149,6 +148,8 @@ class AgentState:
             record.status = UNAPPROVED
         elif archived:
             record.status = ARCHIVED
+        elif link.url in self.queue:
+            record.status = QUEUED
         elif self.memory and (decided := self.memory.status_of(link.url)):
             record.status = decided
         else:
@@ -197,7 +198,7 @@ class AgentState:
 
     # ---- meetings
 
-    def _days(self, record: LinkRecord) -> list[date]:
+    def days_of(self, record: LinkRecord) -> list[date]:
         """The day of a meeting. A row can also name the day when the file was posted, after it."""
         if record.id not in self._meeting_days:
             link, days = record.link, []
@@ -229,12 +230,12 @@ class AgentState:
         # Not every file has an ending in its address, but a page has no day of a meeting.
         files = [
             (record, part) for record, part in files
-            if part and (record.link.kind == "document" or self._days(record))
+            if part and (record.link.kind == "document" or self.days_of(record))
         ]
         for record, part in files:
             if part == "minutes":
                 self._minutes_urls.add(self._pair(record.url, "minutes"))
-                for day in self._days(record):
+                for day in self.days_of(record):
                     self._minutes.setdefault(day, []).append(self._body(record))
             elif part == "agenda":
                 self._agendas.append(record)
@@ -255,11 +256,11 @@ class AgentState:
         if (pair := self._pair(record.url, "agenda")) and pair in self._minutes_urls:
             return True
         body = self._body(record)
-        return any(body == other for day in self._days(record)
+        return any(body == other for day in self.days_of(record)
                    for other in self._minutes.get(day, ()))
 
     def minutes_may_follow(self, record: LinkRecord) -> bool:
-        days = self._days(record)
+        days = self.days_of(record)
         return bool(days) and self.agendas_after_days is not None and (
             max(days) > date.today() - timedelta(days=self.agendas_after_days)
         )
@@ -474,6 +475,7 @@ class AgentState:
             "files_by_category": {
                 category.value: files[category.value] for category in self.categories
             },
+            "files_waiting_for_download": dict(sorted(self.queue.waiting(self.kinds).items())),
             "wanted_dates": {
                 "from": department.collect_from.isoformat() if department.collect_from else None,
                 "to": department.collect_to.isoformat() if department.collect_to else None,

@@ -95,7 +95,8 @@ class CategoryTests(OfflineCase):
         result = await self.play(lambda seen: [
             ("download_series", {"links": ids(seen, "2026"), "classification": "meeting_minutes"})
         ])
-        self.assertEqual(self.results(), ["3 collected:new_document, 1 unavailable:http_404"])
+        self.assertEqual(self.results(), ["4 queued"])
+        self.assertEqual((result["counts"]["collected"], result["counts"]["unavailable"]), (3, 1))
         found = {entry["source_url"].rsplit("/", 1)[-1]: entry for entry in self.entries()}
         self.assertEqual(
             {name: (entry["coverage"]["start"], entry["coverage_certainty"], entry["format"])
@@ -143,10 +144,13 @@ class CategoryTests(OfflineCase):
         result = await self.play(
             lambda seen: [("download_series", call | {"links": ids(seen, "elease")})]
         )
-        self.assertEqual(self.results(), [
-            "2 collected:new_document, 1 not_a_file_opened_as_page, "
-            "1 out_of_scope:excluded_record_type"
+        # The first shows that these links are records. The others wait for the end.
+        self.assertEqual(self.results(1), [
+            "2 queued, 1 collected:new_document, 1 out_of_scope:excluded_record_type"
         ])
+        self.assertEqual(self.results()[-1], "downloads_done:2;were_pages_and_opened:1")
+        self.assertEqual(self.model.observations[-1]["current_page"]["links"][0]["text"],
+                         "The report")
         self.assertNotIn(f"{SITE}/roster", self.upstream.urls())
         self.assertEqual((result["usage"]["files"], result["usage"]["pages"]), (2, 2))
         self.assertEqual(
@@ -158,7 +162,7 @@ class CategoryTests(OfflineCase):
         self.upstream.replies[f"{SITE}/n/9"] = html("<html><p>October 7, 2026</p>")
         await self.play(lambda seen: [("download_series", {
             "links": ids(seen, "lost dog"), "classification": "news_release"})])
-        self.assertEqual(self.results(), ["1 not_a_file_opened_as_page"])
+        self.assertEqual(self.results(1), ["1 not_a_file_opened_as_page"])
 
     async def test_only_the_wanted_categories(self) -> None:
         self.council()
@@ -172,7 +176,7 @@ class CategoryTests(OfflineCase):
 
         await self.play(both, categories=[Category.NEWSLETTERS])
         self.assertEqual(self.results(),
-                         ["1 category_not_wanted", "1 collected:new_document"])
+                         ["1 category_not_wanted", "1 queued"])
         self.assertEqual(self.model.observations[0]["wanted_categories"], ["newsletters"])
         self.assertEqual(self.summary["categories"], ["newsletters"])
 

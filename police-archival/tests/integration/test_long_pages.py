@@ -220,7 +220,7 @@ class LongPageTests(OfflineCase):
         result = await self.play(save, **sizes)
         self.assertEqual(
             self.model.observations[1]["results_of_last_turn"][0]["result"],
-            "2 too_large_for_now:tried_again_at_the_end, 1 collected:new_document",
+            "3 queued",
         )
         entries = [json.loads(line) for path in self.archive.glob("US/*/*/*/manifest.jsonl")
                    for line in path.read_text().splitlines()]

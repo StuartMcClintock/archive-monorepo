@@ -27,7 +27,8 @@ lost, found and unclaimed property and stray livestock; code_enforcement_record.
 - meetings: meeting_minutes, meeting_transcript, meeting_agenda and meeting_packet of every public \
 body: council, county board, commissions, committees, and boards for police, planning, zoning, \
 schools, libraries and others. Take the whole history, not only what concerns the police. If \
-agendas is only_without_minutes, take the minutes first, and an agenda only if its meeting has none.
+agendas is only_without_minutes, you can choose agendas and minutes alike: code leaves out the \
+agendas of meetings that have minutes.
 
 kinds_left_out_for_now are not collected in this run, even if their category is wanted. A document \
 that holds the agenda of a meeting together with reports and letters is a packet, not an agenda.
@@ -40,10 +41,14 @@ compliance and staffing reports. A yearly report on force, complaints, stops or 
 accountability, and is wanted. Documents inside a meeting packet are part of the packet;
 - individual case or crash reports, blank forms, scanner audio, and live or real-time call displays.
 
-Order of work. A very long series can use up the budget, so leave the longest for last:
-1. calls; 2. residents, accountability, news, newsletters and notices; 3. meetings: minutes and \
-transcripts first, then agendas, then packets.
-files_by_category shows what the archive already holds. Before you finish, make sure that you \
+Order of work: 1. calls; 2. residents, accountability, news, newsletters and notices; 3. meetings.
+Files that you choose are not downloaded at once. They get the status "queued", and code \
+downloads them after you finish, the most urgent first. So choose every wanted file that you \
+see, also of long series, and use your turns to get to know the whole website. Do not wait for \
+results. If a link leads to a page instead of a file, the page is opened, and you may be asked \
+once more at the end.
+files_by_category shows what the archive already holds, and files_waiting_for_download what is \
+queued, also by earlier runs. Before you finish, make sure that you \
 looked for every wanted category, also on the website of the town or county if its host is approved.
 
 How to work:
