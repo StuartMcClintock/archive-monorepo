@@ -339,7 +339,8 @@ class _ClaudeStream:
                     self.credits_required = True
                 if info.get("status") == "rejected":
                     self.limit_reached = True
-                    self.resets_at = _timestamp(info.get("resetsAt"))
+                if self.credits_required or self.limit_reached:
+                    self.resets_at = _timestamp(info.get("resetsAt")) or self.resets_at
                 if isinstance(info.get("overageEnabled"), bool):
                     self.credits_enabled = info["overageEnabled"]
             case "result":
@@ -400,8 +401,8 @@ class _ClaudeStream:
         limited = re.search(r"hit your .{0,40}limit|usage credits|usage limit reached", text)
         limited = limited and "not your usage limit" not in text
         if self.credits_required or self.limit_reached or limited:
-            # Without a time, only waiting for credits that somebody has to buy would be pointless.
-            wait = None if self.credits_required else TRY_AGAIN_SECONDS
+            # "credits_required" can also mean that the included usage is used up until the reset.
+            wait = TRY_AGAIN_SECONDS
             if self.resets_at is not None:
                 wait = max(0.0, self.resets_at - time.time())
             return LlmError(
