@@ -289,7 +289,8 @@ Jobs do not continue after a stop. Start them again: both applications recognize
 ## Look at results safely
 
 `./infra dashboard` shows the police archive in your browser: pulls, what deserves a check, which months are covered, search, extracted text and downloads. It
-is view only, and works while the instance runs. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.
+is view only, and works while the instance runs. Its page "Live" shows what each department of the running collection is doing, whether that uses credits, and
+how much is queued. It updates itself every 10 seconds. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.
 Pages have no scripts, and show text only. **An original that you download is a file from a website**, so open it with care. Curriculum is not in it yet.
 
 Archived originals are untrusted, even after a clean virus scan. In a terminal on the instance, look at them as text:

@@ -8,7 +8,9 @@ import re
 import socket
 import tempfile
 import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 from urllib.parse import unquote
@@ -80,7 +82,7 @@ class Checker(html.parser.HTMLParser):
             self.active.append((tag, attributes))
         if "href" in attributes:
             self.links.append(attributes["href"])
-        if tag not in ("meta", "link", "input"):
+        if tag not in ("meta", "link", "input", "br"):
             self.open.append(tag)
 
     def handle_endtag(self, tag):
@@ -272,6 +274,73 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("set aside as 20261224T185746Z", text)
             links = [unquote(link) for link in Checker(text).links if link.startswith("/file?")]
             self.assertTrue(links and all("archive=20261224T185746Z" in link for link in links))
+
+    def test_what_each_department_is_doing_now(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve() / "police"
+        base.mkdir()
+        build(base)
+        archive, now = base / "archive", time.time()
+        run = archive / "runs" / "20261230T070331Z-4cdd47a3"
+        (run / "logs").mkdir(parents=True)
+
+        def at(ago):
+            return datetime.fromtimestamp(now - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def log(department, *events, queue=None, known=False):
+            (run / "logs" / f"{department}.jsonl").write_text("".join(json.dumps({"at": at(ago), "event": event, **more}) + "\n" for ago, event, more in events) + "[1]\nbroken")
+            place = archive / "US/CA" / department
+            place.mkdir(parents=True, exist_ok=True)
+            if queue is not None:
+                (place / "queue.json").write_text(json.dumps({"files": [{}] * queue}))
+            if known:
+                (place / "memory.json").write_text("{}")
+
+        def phase(ago, name):
+            return ago, "phase", {"phase": name}
+
+        def row(text, department):
+            return re.sub(r"<[^>]+>", "|", re.search(rf"<tr><td[^>]*>{department}</td>.*?</tr>", text)[0])
+
+        spent = {"count": 2, "tokens_in": 1000, "tokens_out": 234}
+        log("exploring", (3000, "decision", spent), phase(65, "decide"), (61, "decision", spent), phase(60, "act"), queue=7)
+        log("loading", phase(300, "decide"), phase(200, "download"), (200, "queue", {"count": 5}), (100, "download", {"code": "collected"}), (90, "archived", {"url": "https://pd.example/a.pdf", "bytes": 5}), queue=99)
+        log("reopening", phase(30, "seed"), (20, "page", {"url": "javascript:alert(1)", "count": 3}), known=True)
+        log("opening", phase(30, "seed"))
+        log("silent", phase(900, "decide"))
+        log("strange", (5, "phase", {"phase": EVIL}), (4, "decision", {"tokens_in": "many", "tokens_out": -5}), (3, "paused", {"count": 10 ** 30}))
+        log("done", (4000, "job_started", {}), (400, "job_finished", {"reason": "time_limit"}), queue=3)
+        names = ["exploring", "loading", "reopening", "opening", "silent", "strange", "done", "later-pd", EVIL]
+        (run / "summary.json").write_text(json.dumps({"status": "running", "departments_requested": names}))
+        with mock.patch.object(dashboard, "BASE", base):
+            with mock.patch.object(dashboard, "span", side_effect=AssertionError):   # It must not read all manifests.
+                text = self.page("/live")
+            self.assertEqual(Checker(text).active, [])
+            self.assertIn('http-equiv="refresh"', text)
+            for part in ("1 of 9", "Not started yet: 2", "later-pd", "<strong>2,468</strong>", "<strong>1,234</strong>"):
+                self.assertIn(part, text)
+            for department, parts in {"exploring": ("Exploring: opening", "yes", "|7|", "2,468", "1 min ago"), "loading": ("Downloading its queue", "|no|", "|4|", "Saved a file"), "reopening": ("Reopening pages", "|no|"),
+                                      "opening": ("Opening its starting pages",), "silent": ("Exploring", "15 min ago"), "strange": ("Starting",), "done": ("reached its time limit", "|3|", "1 h 0 min")}.items():
+                for part in parts:
+                    self.assertIn(part, row(text, department))
+            self.assertLess(text.index("<td class=\"\">exploring"), text.index("<td class=\"\">loading"))
+
+            # While it waits for the plan limit, nothing is written. That is not the end of the run.
+            log("exploring", phase(4000, "decide"), (4000, "paused", {"count": 9000}), queue=0)
+            for path in run.rglob("*"):
+                os.utime(path, (1, 1))
+            for address in ("/live", f"/pull?id={run.name}"):
+                self.assertIn('http-equiv="refresh"', self.page(address))
+            self.assertIn("Waiting for the plan limit to reset, until", row(self.page("/live"), "exploring"))
+            log("exploring", phase(9000, "decide"), (9000, "paused", {"count": 60}))
+            (run / "logs/strange.jsonl").unlink()   # Its last event is a wait, a moment ago.
+            for path in run.rglob("*"):
+                os.utime(path, (1, 1))
+            text = self.page("/live")
+            self.assertNotIn("http-equiv", text)
+            self.assertIn("cut off", row(text, "exploring"))
+            self.assertIn("Never started: 3", text)
 
 
 if __name__ == "__main__":
