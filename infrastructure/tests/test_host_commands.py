@@ -239,6 +239,33 @@ class HostCommandTests(unittest.TestCase):
             "--profile", "*", "run", "--detach", "--no-deps", "-T", "--name", "verifier", "police_archive.lookup.verify", "--live"])
         self.assertEqual(self.extra, [{}])
 
+    def test_the_wayback_job_runs_beside_a_collection(self):
+        self.models(MODELS)
+        labels = "com.docker.compose.project=police-archive,com.docker.compose.service="
+        collecting, submitting = {"Labels": labels + "collector"}, {"Labels": labels + "wayback"}
+        with self.assertRaisesRegex(Refused, "set-secret police internet_archive_key"):
+            self.job(self.host.wayback)
+        with self.assertRaisesRegex(Refused, "only police"):
+            self.job(self.host.wayback, project="curriculum")
+        secrets = self.host.CONFIG / "police/secrets"
+        secrets.mkdir()
+        (secrets / "internet_archive_key").write_text("synthetic")
+        done = self.job(self.host.wayback, running=[collecting])
+        self.assertEqual(done[:8], ["--profile", "*", "run", "--detach", "--no-deps", "-T", "--name", self.composed[-1][7]])
+        self.assertRegex(done[7], "^archival-wayback-police-")
+        self.assertEqual(done[8:], ["wayback", "police_archive.wayback.submit", "--live"])
+        self.assertEqual(self.extra, [{}])   # no model
+        with self.assertRaisesRegex(Refused, "already running"):
+            self.job(self.host.wayback, running=[collecting, submitting])
+        self.job(self.host.collect, running=[submitting], services=("police-archive-gateway-1", "police-archive-llm-anthropic-cli-1"))
+        with self.assertRaisesRegex(Refused, "already running"):
+            self.job(self.host.collect, running=[submitting, collecting])
+
+    def test_a_short_submission_shows_its_result(self):
+        answers = lambda *command, **k: mock.Mock(stdout="3 addresses\nnothing was sent. Add --live" if command[1] == "logs" else "Exited (0) 1 second ago", stderr="")
+        with mock.patch.object(self.host, "run", answers), mock.patch.object(self.host.time, "sleep"):
+            self.watch()
+
     def models(self, text):
         (self.host.CONFIG / "police/models.conf").write_text(text)
 
@@ -318,10 +345,10 @@ class HostCommandTests(unittest.TestCase):
     def test_the_finder_counts_as_a_job(self):
         def listed(*command, **options):
             labels = "com.docker.compose.project=police-archive,com.docker.compose.service="
-            rows = [f'{{"Names": "{name}", "Labels": "{labels}{name}"}}' for name in ("gateway", "lookup", "finder", "collector", "verifier")]
+            rows = [f'{{"Names": "{name}", "Labels": "{labels}{name}"}}' for name in ("gateway", "lookup", "finder", "collector", "verifier", "wayback")]
             return mock.Mock(stdout="\n".join(rows))
         with mock.patch.object(self.host, "run", listed):
-            self.assertEqual([item["Names"] for item in self.real_containers(jobs=True)], ["finder", "collector", "verifier"])
+            self.assertEqual([item["Names"] for item in self.real_containers(jobs=True)], ["finder", "collector", "verifier", "wayback"])
 
     def test_findings_are_printed_without_control_characters(self):
         self.assertIn("nothing yet", self.call(self.host.findings, project="police", name=None))

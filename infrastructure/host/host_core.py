@@ -28,18 +28,25 @@ PROJECTS = {
         "compose_name": "police-archive",
         "job_service": "collector",
         "verifier_service": "verifier",
+        "wayback_service": "wayback",   # may run beside a collection
         "finder_service": "finder",   # searches for missing websites, apart from everything that collects
         "build": ["browser", "gateway", "collector", "processor", "test"],   # finder and lookup use the images of collector and gateway
         "pull": ["clamd"],
         "profiles": ["openai-api", "anthropic-api", "openai-cli", "anthropic-cli"],
         "always": {"browser", "gateway", "processor", "clamd"},
         "secrets": {"llm-openai-api": {"openai_api_key"}, "llm-anthropic-api": {"anthropic_api_key"},
-                    "lookup": {"brave_api_key", "tavily_api_key", "exa_api_key", "youcom_api_key", "serper_api_key"}},
-        "internet": {"gateway", "lookup", "verifier", "llm-openai-api", "llm-anthropic-api", "llm-openai-egress", "llm-anthropic-egress", "clamav-update"},
+                    "lookup": {"brave_api_key", "tavily_api_key", "exa_api_key", "youcom_api_key", "serper_api_key"},
+                    "wayback": {"internet_archive_key"}},
+        "internet": {"gateway", "lookup", "verifier", "wayback", "llm-openai-api", "llm-anthropic-api", "llm-openai-egress", "llm-anthropic-egress", "clamav-update"},
         "offline": {"processor", "clamd", "test"},
     },
 }
 VOLUME_LABEL = "archival-data"
+# Police jobs with a route out and no gateway: network, user, and what they may read (True) or write.
+ALONE = {
+    "verifier": ("verify_egress", "10011:10011", {"/data/results": ("/srv/archival/police/finder/results", True), "/data/checks": ("/srv/archival/police/verifications", False)}),
+    "wayback": ("wayback_egress", "10005:10005", {"/data/archive": ("/srv/archival/police/archive", True), "/data/wayback": ("/srv/archival/police/wayback", False)}),
+}
 
 
 class Refused(Exception):
@@ -233,19 +240,15 @@ def compose_problems(project, config, release, cpus):
             if value and re.search(r"^AWS_|_API_KEY$|TOKEN$|SECRET|PASSWORD", variable):
                 bad(f"the variable {variable} looks like a credential")
         joined = [] if service.get("network_mode") == "none" else list(service.get("networks") or {"default": None})
-        if project == "police" and name == "verifier":
-            if joined != ["verify_egress"] or any("verify_egress" in (other.get("networks") or {})
-                                                  for peer, other in services.items() if peer != name):
-                bad("verification requires a dedicated network")
-            expected = {
-                "/data/results": ("/srv/archival/police/finder/results", True),
-                "/data/checks": ("/srv/archival/police/verifications", False),
-                "/config/deployment-attestation.yaml": ("/etc/archival/police/deployment-attestation.yaml", True),
-                "/config/collection.yaml": (release.rstrip("/") + "/police-archival/config/collection.yaml", True),
-            }
+        if project == "police" and name in ALONE:
+            network, user, expected = ALONE[name]
+            if joined != [network] or any(network in (other.get("networks") or {}) for peer, other in services.items() if peer != name):
+                bad("needs a network of its own")
+            expected = {**expected, "/config/deployment-attestation.yaml": ("/etc/archival/police/deployment-attestation.yaml", True),
+                        "/config/collection.yaml": (release.rstrip("/") + "/police-archival/config/collection.yaml", True)}
             actual = {m["target"]: (m.get("source"), bool(m.get("read_only"))) for m in service.get("volumes", [])}
-            if actual != expected or service.get("user") != "10011:10011":
-                bad("unexpected verification mounts or user")
+            if actual != expected or service.get("user") != user:
+                bad("has unexpected mounts or another user")
         exits = [network for network in joined if not (networks.get(network) or {}).get("internal")]
         if exits and name not in rules["internet"]:
             bad(f"has a route out through {', '.join(exits)}")

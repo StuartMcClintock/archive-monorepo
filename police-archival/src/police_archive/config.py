@@ -284,6 +284,22 @@ class FinderSettings(Strict):
     search_ceiling: int | None = Field(1_000, ge=1)  # None: no ceiling.
 
 
+class WaybackSettings(Strict):
+    """For submitting public addresses to the Wayback Machine. See wayback/submit.py."""
+
+    # Records that often name private people are better chosen on purpose: a copy there is public
+    # for good, also if the town removes its own.
+    categories: list[Category] = Field(
+        default_factory=lambda: [Category.MEETINGS, Category.NEWS, Category.NEWSLETTERS],
+        min_length=1,
+    )
+    # The documented limits for one account are 7 captures a minute and 5 GB a day.
+    captures_per_minute: float = Field(5, gt=0, le=7)
+    max_active: int = Field(6, ge=1, le=12)
+    max_daily_bytes: int = Field(4_500_000_000, ge=1_000_000, le=5_000_000_000)
+    keep_days: int = Field(3650, ge=1)  # A copy that is newer than this is enough.
+
+
 class Settings(Strict):
     schema_version: Literal[1]
     llm: LlmFileSettings = Field(default_factory=LlmFileSettings)
@@ -294,6 +310,7 @@ class Settings(Strict):
     services: ServiceSettings = Field(default_factory=ServiceSettings)
     scout: ScoutSettings = Field(default_factory=ScoutSettings)
     finder: FinderSettings = Field(default_factory=FinderSettings)
+    wayback: WaybackSettings = Field(default_factory=WaybackSettings)
 
 
 class Configuration(BaseModel):

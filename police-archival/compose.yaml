@@ -292,6 +292,31 @@ services:
       - ${FINDER_DIR:-./data/finder}/results:/data/results:ro
       - ./data/verifications:/data/checks
 
+  # One batch job. Sends addresses of public files to the Internet Archive, which fetches them itself. It
+  # can read the archive but not change it, and has a network of its own.
+  wayback:
+    <<: *hardening
+    profiles: [wayback]
+    build:
+      context: .
+      dockerfile: docker/gateway.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
+    image: police-archive-gateway:local
+    user: "10005:10005"
+    command: ["police_archive.wayback.submit"]
+    mem_limit: 512m
+    memswap_limit: 512m
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+    networks: [wayback_egress]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+      - ./config/deployment-attestation.yaml:/config/deployment-attestation.yaml:ro
+      - ${ARCHIVE_DIR:-./data/archive}:/data/archive:ro
+      - ./data/wayback:/data/wayback
+    secrets: [internet_archive_key]
+
   # Parses untrusted documents. No network, no credentials, no archive access.
   processor:
     <<: *hardening
@@ -364,6 +389,7 @@ networks:
   llm_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-llm}}
   lookup_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-lookup}}
   verify_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-verify}}
+  wayback_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-wayback}}
   update_egress: {driver_opts: {com.docker.network.bridge.name: pa-out-update}}
 
 volumes:
@@ -392,3 +418,5 @@ secrets:
     file: ./secrets/youcom_api_key
   serper_api_key:
     file: ./secrets/serper_api_key
+  internet_archive_key:
+    file: ./secrets/internet_archive_key

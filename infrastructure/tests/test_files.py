@@ -130,8 +130,13 @@ class ComposeTests(unittest.TestCase):
         config["services"]["lookup"]["networks"]["verify_egress"] = {}
         next(m for m in verifier["volumes"] if m["target"] == "/data/results")["read_only"] = False
         problems = " ".join(host_core.compose_problems("police", config, release, 2))
-        self.assertIn("dedicated network", problems)
-        self.assertIn("unexpected verification mounts", problems)
+        self.assertIn("verifier: needs a network of its own", problems)
+        self.assertIn("verifier: has unexpected mounts", problems)
+
+    def test_the_wayback_job_cannot_change_the_archive(self):
+        config, release = merged_compose("police", "police-archival", VARIABLES["police"])
+        next(m for m in config["services"]["wayback"]["volumes"] if m["target"] == "/data/archive")["read_only"] = False
+        self.assertEqual(host_core.compose_problems("police", config, release, 2), ["wayback: has unexpected mounts or another user"])
 
     def test_without_the_overrides_the_checks_would_object(self):
         """Shows that the policy sees the problems which the overrides solve."""

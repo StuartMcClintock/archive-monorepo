@@ -138,6 +138,7 @@ agency never published.
 | `.env` | Archive location, LLM selection, live switch. No secrets |
 | [`../images/pins.conf`](../images/README.md) | Docker images by digest, shared with the curriculum project |
 | `secrets/openai_api_key`, `secrets/anthropic_api_key` | For API backends; each goes only to its broker |
+| `secrets/internet_archive_key` | Only for [submitting to the Wayback Machine](docs/wayback.md) |
 | `secrets/<search>_api_key` | Only for the finder, which needs at least one; they go only to its lookup service. See [discovery](docs/discovery.md) |
 
 - **No limits.** `run.no_limits` is on, so pages, files, revisits and turns per

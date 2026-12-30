@@ -124,6 +124,7 @@ install -d -m 0755 -o 10001 -g 10001 $data/police/archive $data/police/quarantin
 install -d -m 0755 -o root -g root $data/police/finder   # holds agencies.json, which only you edit
 install -d -m 0755 -o 10010 -g 10010 $data/police/finder/results   # the finder's user
 install -d -m 0700 -o 10011 -g 10011 $data/police/verifications
+install -d -m 0755 -o 10005 -g 10005 $data/police/wayback   # what was submitted to the Wayback Machine
 install -d -m 0755 $data/police/previous   # what "archival data" sets aside
 install -d -m 0755 /opt/archival/releases /opt/archival/current
 for project in curriculum police; do
@@ -135,7 +136,7 @@ done
 # Compose needs the files to exist. They are empty until ./infra connect and "archival set-secret".
 secret() { [[ -e $1 ]] || install -m 0400 -o "$2" -g "$2" /dev/null "$1"; }
 for name in anthropic_api_key openai_api_key brave_api_key; do secret /etc/archival/curriculum/secrets/$name $curriculum_id; done
-for name in anthropic_api_key openai_api_key brave_api_key tavily_api_key exa_api_key youcom_api_key serper_api_key; do secret /etc/archival/police/secrets/$name 10005; done
+for name in anthropic_api_key openai_api_key brave_api_key tavily_api_key exa_api_key youcom_api_key serper_api_key internet_archive_key; do secret /etc/archival/police/secrets/$name 10005; done
 
 step "install the archival command"
 rm -f /run/archival/then-stop   # a stop that is still planned must not cut this off

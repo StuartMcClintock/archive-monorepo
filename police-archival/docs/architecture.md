@@ -12,6 +12,7 @@
 | `scout` | collector | Maps which records a website has. Reads the start of a few files, and keeps none |
 | `finder` | finder | Searches for missing websites and proposes them |
 | `lookup` | lookup | Web search and page opening for the finder |
+| `wayback` | wayback | Asks the Wayback Machine to keep public files. See [wayback](wayback.md) |
 | `fetch` | collector | Gateway client, HTML parsing, retries |
 | `documents` | collector | Signature checks, clamd client, date evidence |
 | `processing` | processor (client in collector) | Isolated conversion through a file spool |

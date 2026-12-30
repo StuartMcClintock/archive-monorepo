@@ -20,9 +20,9 @@ case $command in
     logs)
         for ((i = 1; i <= $#; i++)); do
             case ${!i} in
-                --services) ;;
-                --lines) i=$((i + 1)); [[ $i -le $# && ${!i} =~ ^[0-9]{1,4}$ ]] || usage_error "logs <project> [--lines <n>] [--services]" ;;
-                *) usage_error "logs <project> [--lines <n>] [--services]" ;;
+                --services|--wayback) ;;
+                --lines) i=$((i + 1)); [[ $i -le $# && ${!i} =~ ^[0-9]{1,4}$ ]] || usage_error "logs <project> [--lines <n>] [--services | --wayback]" ;;
+                *) usage_error "logs <project> [--lines <n>] [--services | --wayback]" ;;
             esac
         done ;;
     extend) [[ $# -eq 1 && $1 =~ ^([0-9]+h)?([0-9]+m)?$ && -n $1 ]] || usage_error "extend <duration, such as 2h or 90m>" ;;
