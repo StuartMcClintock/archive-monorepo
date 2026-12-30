@@ -131,7 +131,7 @@ class FailClosedTests(ReleaseCase):
         self.assertLessEqual(size, 1000)
 
     async def test_a_full_storage_ends_the_work_at_once(self) -> None:
-        """No more model turns, pages or downloads, and the reason is recorded."""
+        """No more downloads, and the reason is recorded. What the model chose is not forgotten."""
         links = "".join(f"<a href='/files/{n}.pdf'>Call log 1/{n}/2023</a>" for n in range(1, 10))
         seed = self.configuration.departments[0].seed_urls[0]
         self.upstream.replies[seed] = html(f"<html>{links}</html>")
@@ -160,7 +160,8 @@ class FailClosedTests(ReleaseCase):
         self.assertTrue(any("max_department_bytes" in gap for gap in result["known_gaps"]))
         kept = len(self.archived())
         self.assertGreater(kept, 0)
-        self.assertEqual((files, turns), (kept + 1, 1))  # One refusal is enough.
+        self.assertEqual(files, kept + 1)  # One refusal is enough.
+        self.assertTrue(any(f"{9 - kept} file(s) wait" in gap for gap in result["known_gaps"]))
         self.assertIsNotNone(result["handoff"])
 
         # The next run has a new allowance and goes on with the files that are missing.

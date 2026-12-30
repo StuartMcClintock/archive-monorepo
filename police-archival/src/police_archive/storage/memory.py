@@ -27,13 +27,15 @@ if TYPE_CHECKING:
 FILE_NAME = "memory.json"
 KNOWN, LATER = "decided_in_an_earlier_run", "second_look_at_the_end"
 PASSED_OVER, UNSUPPORTED = "passed_over", "unsupported"
+NOT_SAVED, NO_PAGE = "could_not_be_saved", "page_not_available"
+_GONE = frozenset({"unavailable", "access_denied", "quarantined", "failed"})
 # Facts about the link. No later run can see them differently.
 _FOR_GOOD = frozenset({"same_record_as_another_link", "of_another_place"})
 # Decided by what is collected, so only a change of that opens them again.
 _LEFT_OUT = "kind_left_out_for_now"
 _BY_RULE = frozenset({"excluded_kind_of_record", "category_not_wanted", _LEFT_OUT})
 _SECOND_DECISION = 2
-_SAVED = frozenset({"collected", "unchanged", "archived"})
+_SAVED = frozenset({"collected", "unchanged", "archived", "queued"})
 _FAILED = frozenset({"failed", "unavailable", "access_denied"})
 # Some websites write the time of the visit into every address of a file.
 _CHANGES_EVERY_TIME = frozenset({"tmstv"})
@@ -126,9 +128,10 @@ class Memory:
         due = link.on + timedelta(days=self.rules.link_days)
         return LATER if self._today >= due else KNOWN
 
-    def unsupported(self) -> list[str]:
-        """Files that no run can read. They stay gaps, although nobody tries them again."""
-        return sorted(url for url, link in self._before.links.items() if link.why == UNSUPPORTED)
+    def gaps(self) -> list[tuple[str, str]]:
+        """Files that no run could save. They stay gaps, although nobody tries them for now."""
+        return sorted((link.why, url) for url, link in self._before.links.items()
+                      if link.why in (UNSUPPORTED, NOT_SAVED))
 
     def pages_to_open(self) -> list[PageMemory]:
         """Pages with something left to do, then those with records, the longest unseen first."""
@@ -208,7 +211,7 @@ class Memory:
         """Whether the next run has something to do with this link."""
         if link.status == "new":
             return not state.shown[link.id] or (not finished and state.may_be_undecided(link))
-        return link.status == "failed"
+        return link.status == "failed" and link.why != NOT_SAVED and link.url not in state.queue
 
     @staticmethod
     def _decision(state: AgentState, link: LinkRecord, finished: bool) -> str | None:
@@ -216,6 +219,8 @@ class Memory:
             return link.why
         if link.status == _LEFT_OUT and state.shown[link.id]:
             return _LEFT_OUT  # Only the model could tell. The others are sorted out without it.
+        if link.status in _GONE and link.why in (NOT_SAVED, NO_PAGE):
+            return link.why
         if link.status == "unsupported":
             return UNSUPPORTED
         # The model saw it and did nothing. If the run was cut short, it may not have been done.

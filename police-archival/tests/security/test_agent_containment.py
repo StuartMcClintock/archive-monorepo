@@ -106,7 +106,6 @@ class ContainmentTests(OfflineCase):
             })]
 
         result = await self.play(download("Quarter 1"), download("week 1"))
-        self.assertEqual(self.last_results()[0]["result"], "collected:new_document")
         self.assertEqual(result["counts"]["collected"], 1)
         self.assertEqual((result["usage"]["pages"], result["usage"]["files"]), (2, 1))
         self.assertEqual(self.upstream.urls().count(folder), 1)
@@ -214,7 +213,7 @@ class ContainmentTests(OfflineCase):
                     ("list_links", {"page_id": "P1"})]
 
         self.assertEqual((await self.play(*[repeat] * 50, max_pages=500))["stop_reason"], "stalled")
-        await self.play(
+        result = await self.play(
             lambda seen: [
                 ("download_document", {
                     "link_id": link_id(seen, month), "classification": "calls_for_service_log",
@@ -223,7 +222,8 @@ class ContainmentTests(OfflineCase):
             ],
             max_files=1,
         )
-        self.assertEqual(self.last_results()[1]["result"], "file_budget_exhausted")
+        self.assertEqual(result["usage"]["files"], 1)
+        self.assertTrue(any("wait in the download queue" in gap for gap in result["known_gaps"]))
 
     async def test_no_limits_lifts_the_budgets(self) -> None:
         def busy(seen: dict[str, Any]) -> list[Any]:

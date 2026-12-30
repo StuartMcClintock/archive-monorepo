@@ -80,9 +80,12 @@ Each department runs as an independent job with its own state, budgets, timeout 
 2. **Seed**: open the configured starting pages, registered collection pages, and the pages on which earlier runs
    found records or did not get done. The model sees only links that no earlier run decided on.
 3. **Decide**: the model sees one bounded JSON observation and picks from nine fixed tools.
-4. **Act**: deterministic code validates and performs each choice, then returns to 3.
+4. **Act**: deterministic code validates and performs each choice, then returns to 3. Files go into a queue, so the
+   model gets to see the whole website before a long series is downloaded.
 5. **Second look**: once the model is done, open dull pages of earlier runs whose time has come, and return to 3 if
    they have new links. Links that were skipped as "not a record", or passed over, come back once.
+6. **Download**: work through the queue without the model, in the order of `storage/queue.py`: call logs and notices,
+   which vanish first, before minutes, and very large files last. If a link led to a page, return to 3.
 
 The model refers to links by id (`L12`), never by URL, so it cannot invent a destination. It cannot
 approve a domain, name a file, or set a date that is not written on the page. The workflow is a small
@@ -96,6 +99,7 @@ would have added a dependency without removing any code. More detail:
 archive/
   US/<state>/<department-id>/
     department.json  sources.json  coverage.json  memory.json
+    queue.json  left-out.json
     <year | year-range | unknown-coverage>/
       originals/     2023-01-05_calls-for-service-log_<document>_v001.pdf
       extracted/     ..._v001.text.txt
@@ -114,6 +118,10 @@ and newsletters, a run reports only silences of more than three months.
 were decided against. Later runs need both, the manifests and `handoff/`, so back them up and never remove them. The
 files in `originals/` and `extracted/` can be moved elsewhere once a handoff lists them: the collector does not
 fetch them again. Without `memory.json`, the next run explores the website again, and nothing else is lost.
+
+`queue.json` holds files that were chosen but not downloaded yet, for example because the time ran out. The next run
+goes on with them, also if no model is available. A file that fails is tried in three runs. `left-out.json` lists
+packets, and agendas of meetings with minutes, with their addresses, so that they can be submitted to another archive.
 
 Manifests are authoritative. The SQLite index is a convenience that is rebuilt from them. Coverage is
 reported as `partial` or `unknown`, never as complete: the tool can show what it found, not what an

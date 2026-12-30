@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from police_archive.agent.state import AgentState
+from police_archive.agent.state import NEW, AgentState
 from police_archive.agent.workflow import DepartmentWorkflow, StopReason
 from police_archive.config import Configuration, Department, Mode, without_work_limits
 from police_archive.documents.scanner import Scanner
@@ -36,6 +36,7 @@ from police_archive.storage.handoff import (
 from police_archive.storage.index import ArchiveIndex
 from police_archive.storage.memory import Memory
 from police_archive.storage.quarantine import ByteBudget, Quarantine
+from police_archive.storage.queue import DownloadQueue, note_left_out
 from police_archive.util import atomic_write_json, atomic_write_text, iso
 
 _LIMITS = {
@@ -112,10 +113,14 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
         if kind.category in context.categories and kind not in run.leave_out
     )
     memory = Memory(archive.directory, run.second_looks, kinds, date.today())
+    queue = DownloadQueue(archive.directory, archive.sources.documents)
     if memory.damaged:
         log.write("memory_unreadable")
+    if queue.damaged:
+        log.write("queue_unreadable")
     state = AgentState(
-        department, limits, context.mode, context.categories, kinds=kinds, memory=memory,
+        department, limits, context.mode, context.categories,
+        kinds=kinds, memory=memory, queue=queue,
         agendas_after_days=run.agendas_without_minutes_after_days,
         seconds=run.department_minutes * 60 if run.department_minutes else None,
     )
@@ -132,6 +137,15 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
         reason, error = "llm_error", exc.label
     except Exception as exc:  # One department must never take down the others.
         reason, error = "internal_error", type(exc).__name__
+    left_out = note_left_out(
+        archive.directory,
+        (
+            (link, page.url if (page := state.pages.get(link.page_id or "")) else None)
+            for link in state.links.values() if link.status != NEW
+        ),
+        date.today(),
+    )
+    log.write("left_out", count=left_out)
     if error:
         log.write("job_error", reason=reason, code=error)
 
@@ -160,9 +174,11 @@ def _build_result(
     ]
     if missed:
         gaps.append(f"{len(missed)} link(s) that look like wanted records were seen, not collected")
-    unread = [url for url in state.memory.unsupported() if url not in acquirer.outcomes] \
+    unread = [item for item in state.memory.gaps() if item[1] not in acquirer.outcomes] \
         if state.memory else []
-    gaps += [f"unsupported (seen in an earlier run): <{url}>" for url in unread]
+    gaps += [f"{why} (seen in an earlier run): <{url}>" for why, url in unread]
+    if waiting := state.queue.waiting(state.kinds).total():
+        gaps.append(f"{waiting} file(s) wait in the download queue for the next run")
     pending_domains = sorted(
         (
             pending
@@ -188,7 +204,8 @@ def _build_result(
     if error:
         status = JobStatus.FAILED
     elif (
-        reason != StopReason.FINISHED.value or missed or unread or pending_domains
+        reason != StopReason.FINISHED.value or missed or unread or waiting
+        or pending_domains
         or counts.keys() - {item.value for item in _SUCCESS}
     ):
         status = JobStatus.COMPLETED_WITH_GAPS

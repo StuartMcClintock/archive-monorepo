@@ -66,6 +66,11 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
   an excluded kind only if more is collected than then, and any other once. What is new comes first: known files may
   use a quarter of the time of a department, known files and pages together half, and second looks a fifth. The memory
   is saved after each turn. After a run that was cut short, links that the model may not have come to stay open.
+- **A queue between the model and the downloads** (`storage/queue.py`). In the trial runs, 95% of the time went into
+  downloads and only 4% into the model, so running both at once would gain little. But a long series kept the model from
+  seeing the rest of the website. Now most files are only queued, and are downloaded once the model is done, or after
+  60% of the time of the department, whichever is first. A link that does not show its type is still tried at once,
+  until its page has offered one file, because it can lead to a folder.
 - **Whole series in one call.** `download_series` takes ranges such as `L12-L40`, because the minutes of a town can be
   hundreds of files. Every link still passes the same checks as a single download. The ids are one string, because
   the CLI backends accept only plain values. A page that is itself a record, such as one news release, is kept without a

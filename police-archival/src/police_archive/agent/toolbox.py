@@ -15,6 +15,7 @@ from police_archive.agent.state import (
     LEFT_OUT,
     MINUTES_MAY_FOLLOW,
     NEW,
+    QUEUED,
     SKIPPED,
     UNAPPROVED,
     AgentState,
@@ -22,7 +23,7 @@ from police_archive.agent.state import (
 )
 from police_archive.documents.dates import verify_span
 from police_archive.fetch.client import Fetched, FetchError
-from police_archive.fetch.html import ParsedPage, parse_page
+from police_archive.fetch.html import ParsedLink, ParsedPage, parse_page
 from police_archive.fetch.retry import with_retries
 from police_archive.models import Classification, DateSpan, OutcomeStatus, ResourceOutcome
 from police_archive.network.url_policy import host_of
@@ -32,10 +33,14 @@ from police_archive.orchestration.acquire import (
     Acquirer,
     UnopenedPage,
 )
-from police_archive.storage.memory import stable_url
+from police_archive.storage.memory import NO_PAGE, NOT_SAVED, stable_url
+from police_archive.storage.queue import QueuedFile
 from police_archive.util import clean_metadata
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_NO_STORAGE = "storage_limit"
+# Perhaps not a fault of the file, or a later version of the processor can read it.
+_MAY_PASS = frozenset({"scanner_error", "processor_error", "processor_rejected"})
 _PAGE_OPENED = "not_a_file_opened_as_page"
 
 
@@ -45,6 +50,7 @@ class Toolbox:
         self._acquirer = acquirer
         self._archive = acquirer.archive
         self.finished = False
+        self._pages_with_files: set[str | None] = set()
 
     async def execute(self, name: str, arguments: Any) -> dict[str, Any]:
         """Run one call and return a short, machine-generated result."""
@@ -114,7 +120,7 @@ class Toolbox:
             outcome = self._acquirer.record_fetch_failure(
                 link.url, exc, link.link.text, discovered_on=found_on
             )
-            link.status = outcome.status.value
+            link.status, link.why = outcome.status.value, NO_PAGE
             return False, f"{outcome.status.value}:{outcome.code}"
         declared = (fetched.content_type or "").split(";", 1)[0].strip().lower()
         if declared not in _HTML_TYPES:
@@ -142,7 +148,7 @@ class Toolbox:
         sources = self._archive.sources
         return (
             len(self._state.pages), self._state.looked, len(self._acquirer.outcomes),
-            len(sources.collection_pages), len(sources.pending_domains),
+            self._state.queue.added, len(sources.collection_pages), len(sources.pending_domains),
         )
 
     async def _read_page(self, url: str) -> tuple[Fetched, bytes]:
@@ -237,45 +243,92 @@ class Toolbox:
         if link.link.kind == "unsupported_file":
             return self._report_unsupported(link, f"file_type:{link.link.extension}")
 
-        request = AcquireRequest(
+        item = QueuedFile(
             url=link.url,
             classification=classification,
             label=link.link.text,
+            day=next(iter(state.days_of(link)), None),
             discovered_on=self._found_on(link),
             unopened=link.link.kind == "page_or_unknown"
             and link.id not in state.source_ids
             and all(page.link_id != link.id for page in state.pages.values()),
-            is_one_record=self._is_one_record if call.pages_are_records else None,
+            pages_are_records=call.pages_are_records,
+            second_look=link.second_look,
             link_context=[text for text in (link.link.row, link.link.heading) if text],
             found_through=state.path_to(link),
         )
-        notes = self._apply_dates(request, link, call)
+        notes = self._apply_dates(item, link, call)
         department = state.department
-        if request.coverage and (
-            (department.collect_from and request.coverage.end < department.collect_from)
-            or (department.collect_to and request.coverage.start > department.collect_to)
+        if item.coverage and (
+            (department.collect_from and item.coverage.end < department.collect_from)
+            or (department.collect_to and item.coverage.start > department.collect_to)
         ):
             link.status = "outside_wanted_dates"
             return False, "outside_wanted_dates"
+        state.queue.add(item)
+        link.status = QUEUED
+        # A link that says nothing about its type can lead to a folder, and that is still a part of
+        # the exploration. Once a page has offered one file this way, its other links can wait.
+        if item.unopened and link.page_id not in self._pages_with_files:
+            ok, result = await self.save(item)
+            if ok and not result.startswith(_PAGE_OPENED):
+                self._pages_with_files.add(link.page_id)
+        else:
+            ok, result = True, QUEUED
+        return ok, ";".join([result, *notes])
+
+    async def save(self, item: QueuedFile) -> tuple[bool, str]:
+        """Download one file of the queue. What failed for now stays in it for the next run."""
+        state, queue = self._state, self._state.queue
+        link = state.links.get(state.link_id_of(item.url) or "") or state.add_link(
+            ParsedLink(url=item.url, text=item.label or ""), None, False)
+        if link.status == UNAPPROVED:  # The approval was withdrawn since.
+            queue.remove(item)
+            return False, "host_not_approved"
+        if refused := self._left_out(link, item.classification):
+            queue.remove(item)  # Now its minutes are known.
+            return False, refused
         if state.files_used >= state.limits.max_files:
+            queue.not_now(item)
             return False, "file_budget_exhausted"
         state.files_used += 1
+        request = AcquireRequest(
+            url=item.url, classification=item.classification, label=item.label,
+            discovered_on=item.discovered_on, coverage=item.coverage, suggestion=item.suggestion,
+            basis=item.basis, link_context=item.link_context, found_through=item.found_through,
+            publication_date=item.publication_date, date_evidence=item.date_evidence,
+            large=item.large,
+            unopened=item.unopened and all(
+                page.link_id != link.id for page in state.pages.values()),
+            is_one_record=self._is_one_record if item.pages_are_records else None,
+        )
         try:
             outcome = await self._acquirer.acquire(request)
         except UnopenedPage as page:
             # It counts as a page. Its links are now visible, without a second request for it.
             state.files_used -= 1
             state.pages_used += 1
+            queue.remove(item)
+            link.status = NEW
             page_id, _ = self._add_page(link, page.fetched, page.data)
             return True, f"{_PAGE_OPENED}:{page_id}"
         link.status = outcome.status.value
-        if outcome.code == TOO_LARGE and state.limits.has_large_files:
-            state.large.append(request)
-            return False, "too_large_for_now:tried_again_at_the_end"
         ok = outcome.status in (OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED)
-        if ok and link.second_look:  # Shows whether the rules for second looks fit.
-            self._acquirer.log.write("second_look_was_right", url=link.url)
-        return ok, ";".join([f"{outcome.status.value}:{outcome.code}", *notes])
+        if outcome.code == TOO_LARGE and state.limits.has_large_files and not item.large:
+            item.large, link.status = True, QUEUED
+            return False, "too_large_for_now:tried_again_at_the_end"
+        if ok:
+            queue.remove(item)
+            if item.second_look:  # Shows whether the rules for second looks fit.
+                self._acquirer.log.write("second_look_was_right", url=link.url)
+        elif outcome.code == _NO_STORAGE:
+            queue.not_now(item)
+        elif outcome.code == TOO_LARGE or not (
+            outcome.status is OutcomeStatus.FAILED or outcome.code in _MAY_PASS
+        ) or not queue.try_later(item):
+            queue.remove(item)
+            link.why = NOT_SAVED
+        return ok, f"{outcome.status.value}:{outcome.code}"
 
     def _left_out(self, link: LinkRecord, classification: Classification) -> str | None:
         """Kinds that are not collected for now, and agendas of meetings that have minutes."""
@@ -295,7 +348,7 @@ class Toolbox:
         return None
 
     def _apply_dates(
-        self, request: AcquireRequest, link: LinkRecord, call: tools.DownloadDocument
+        self, request: QueuedFile, link: LinkRecord, call: tools.DownloadDocument
     ) -> list[str]:
         """Dates in the link's own words are evidence. Others are only the agent's suggestion."""
         text, heading = link.link.text, link.link.heading or ""

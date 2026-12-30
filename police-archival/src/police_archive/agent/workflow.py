@@ -1,8 +1,10 @@
 """The agent workflow as an explicit state machine.
 
-    REVISIT -> SEED -> DECIDE -> ACT -> DECIDE ... -> SECOND_LOOK -> DECIDE ... -> LARGE -> DONE
+    REVISIT -> SEED -> DECIDE -> ACT -> DECIDE ... -> SECOND_LOOK -> DECIDE ... -> DOWNLOAD -> DONE
 
-Only DECIDE calls the model. REVISIT, SEED, SECOND_LOOK and LARGE are deterministic.
+Only DECIDE calls the model. In ACT, most files are only put in a queue, so that the model gets to
+see the whole website early. DOWNLOAD goes back to DECIDE if a link led to a page and not to a file,
+or if the exploration took so long that it was interrupted.
 """
 
 from __future__ import annotations
@@ -11,7 +13,6 @@ import asyncio
 import json
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
 from enum import StrEnum
 
 from police_archive.agent.prompts import SYSTEM_PROMPT
@@ -32,8 +33,10 @@ from police_archive.storage.memory import KNOWN, LATER, PageMemory
 
 MAX_IDLE_TURNS = 3
 # The most time for what earlier runs found, so that discovery has the rest. First files that may
-# have changed, then, up to the second share, pages that may list new records.
-REVISIT_SHARE, KNOWN_SHARE = 0.25, 0.5
+# have changed, then, up to the second share, pages that may list new records. After the third,
+# files that wait in the queue come before more exploration.
+REVISIT_SHARE, KNOWN_SHARE, EXPLORE_SHARE = 0.2, 0.35, 0.6
+SAVE_EVERY = 20  # Downloads. After a crash, files that were saved since are recognized.
 _OVERHEAD_CHARS = len(SYSTEM_PROMPT) + len(json.dumps(tool_definitions()))
 
 
@@ -43,7 +46,7 @@ class Phase(StrEnum):
     DECIDE = "decide"
     ACT = "act"
     SECOND_LOOK = "second_look"
-    LARGE = "large"
+    DOWNLOAD = "download"
     DONE = "done"
 
 
@@ -68,7 +71,7 @@ class DepartmentWorkflow:
         self._idle_turns = 0
         self._progress = self._toolbox.progress()  # When the last turn ended.
         self._looked_again = False
-        self._ending = StopReason.FINISHED
+        self._ending: StopReason | None = None  # Once the model is done, or may not go on.
         self.stop_reason: StopReason | None = None
 
     async def run(self) -> StopReason:
@@ -79,12 +82,19 @@ class DepartmentWorkflow:
             Phase.DECIDE: self._decide,
             Phase.ACT: self._act,
             Phase.SECOND_LOOK: self._second_look,
-            Phase.LARGE: self._large,
+            Phase.DOWNLOAD: self._download,
         }
         phase = Phase.REVISIT if self.state.mode is Mode.INCREMENTAL else Phase.SEED
         while phase is not Phase.DONE:
             self._acquirer.log.write("phase", phase=phase.value)
-            phase = await handlers[phase]()
+            try:
+                phase = await handlers[phase]()
+            except LlmError:
+                # What the model chose before does not need it any more.
+                self._ending = StopReason.STALLED
+                await self._download()
+                self._remember()
+                raise
         assert self.stop_reason is not None
         self._remember(finished=self.stop_reason is StopReason.FINISHED)
         return self.stop_reason
@@ -92,19 +102,47 @@ class DepartmentWorkflow:
     def _remember(self, finished: bool = False) -> None:
         if self.state.memory:
             self.state.memory.save(self.state, finished)
+        self.state.queue.save()
 
     def _stop(self, reason: StopReason) -> Phase:
         self.stop_reason = reason
         self._acquirer.log.write("stop", reason=reason.value)
-        return Phase.LARGE if self.state.large and not self._limit() else Phase.DONE
+        return Phase.DONE
 
-    async def _large(self) -> Phase:
-        """A few huge files could use up the storage of a department, so they come last."""
-        for request in self.state.large:
-            await self._acquirer.acquire(replace(request, large=True))
+    async def _download(self) -> Phase:
+        """Download what the model chose, in this run or an earlier one, the most urgent first."""
+        state, pages, count = self.state, len(self.state.pages), 0
+        self._acquirer.log.write("queue", count=len(state.queue))
+        while item := state.queue.next(state.kinds):
             if full := self._limit():
                 return self._stop(full)
-        return Phase.DONE
+            new_pages = len(state.pages) - pages
+            if new_pages and item.large and self._may_ask():
+                break  # A few huge files could use up the storage, so they come last.
+            large = item.large
+            _, result = await self._toolbox.save(item)
+            if item.large == large:  # Else it was too large, and has one more chance at the end.
+                state.queue.not_now(item)  # Whatever happened, no file is tried forever.
+            self._acquirer.log.write("download", code=result)
+            count += 1
+            if count % SAVE_EVERY == 0:
+                state.queue.save()
+        self._remember()
+        new_pages = len(state.pages) - pages
+        if self._ending is None or (new_pages and self._may_ask()):
+            if full := self._limit():
+                return self._stop(full)
+            self._ending, self._toolbox.finished, self._idle_turns = None, False, 0
+            state.recent.append(
+                {"ok": True, "result": f"downloads_done:{count};were_pages_and_opened:{new_pages}"}
+            )
+            self._progress = self._toolbox.progress()
+            return Phase.DECIDE
+        return self._stop(self._ending or StopReason.FINISHED)
+
+    def _may_ask(self) -> bool:
+        """Whether the model could still look at pages that the downloads opened."""
+        return self._ending in (None, StopReason.FINISHED, StopReason.STALLED)
 
     def _limit(self) -> StopReason | None:
         if full := self._storage_limit():
@@ -218,7 +256,7 @@ class DepartmentWorkflow:
         found = self._show_again()
         started, share = state.spent(), memory.rules.share if memory else 0
         for page in memory.pages_due() if memory else []:
-            if self._limit() or state.pages_used >= state.limits.max_pages or (
+            if state.out_of_time(EXPLORE_SHARE) or state.pages_used >= state.limits.max_pages or (
                 state.seconds is not None and state.spent() - started >= share * state.seconds
             ):
                 break
@@ -230,8 +268,8 @@ class DepartmentWorkflow:
                 found += self._show_again(next(reversed(state.pages)))
         self._acquirer.log.write("second_look", count=found)
         if not found:
-            return self._stop(self._ending)
-        self._idle_turns, self._toolbox.finished = 0, False
+            return Phase.DOWNLOAD
+        self._ending, self._idle_turns, self._toolbox.finished = None, 0, False
         self._progress = self._toolbox.progress()
         state.recent.append({"ok": False, "result": "not_yet:new_links_on_pages_of_earlier_runs"})
         return Phase.DECIDE
@@ -251,14 +289,17 @@ class DepartmentWorkflow:
         self._ending = reason
         if self.state.memory and not self._looked_again:
             return Phase.SECOND_LOOK
-        return self._stop(reason)
+        return Phase.DOWNLOAD
 
     async def _decide(self) -> Phase:
         state = self.state
         if full := self._limit():  # Another department may have used up the archive.
             return self._stop(full)
+        if state.out_of_time(EXPLORE_SHARE) and state.queue.next(state.kinds):
+            return Phase.DOWNLOAD
         if state.steps_used >= state.limits.max_agent_steps:
-            return self._stop(StopReason.STEP_BUDGET)
+            self._ending = StopReason.STEP_BUDGET
+            return Phase.DOWNLOAD
         counts = Counter(item.status.value for item in self._acquirer.outcomes.values())
         files = Counter(
             entry.classification.category.value for entry in self._acquirer.archive.entries
@@ -267,7 +308,8 @@ class DepartmentWorkflow:
         # Four characters per token is rough, but this only decides whether to start a turn.
         estimate = (len(observation) + _OVERHEAD_CHARS) // 4
         if state.tokens_used + estimate > state.limits.token_budget:
-            return self._stop(StopReason.TOKEN_BUDGET)
+            self._ending = StopReason.TOKEN_BUDGET
+            return Phase.DOWNLOAD
         state.steps_used += 1
         decision = await self._ask(observation, estimate)
         self._acquirer.log.write(
