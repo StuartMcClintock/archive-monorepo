@@ -178,6 +178,48 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("Nothing was submitted yet", self.page("/wayback"))
         self.assertNotIn("because of this project", self.page("/"))
 
+    def test_the_progress_of_the_wayback_machine_list(self):
+        folder = self.base / "wayback"
+        record, note = folder / "submissions.jsonl", folder / "progress.json"
+        self.addCleanup(record.write_text, record.read_text())
+        self.addCleanup(note.unlink, missing_ok=True)
+
+        def iso(ago):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+
+        def shown(**more):
+            note.write_text(json.dumps({"at": iso(20), "started_at": iso(7200), "state": "submitting", "until": None, "message": None, "total": 1000, "left": 700, "collecting": False} | more, indent=2))
+            text = self.page("/wayback")
+            return text[text.index("<h2>The whole list"):].split("</section>")[0] if "The whole list" in text else ""
+        self.assertNotIn("The whole list", self.page("/wayback"))   # an older job left no note
+        states = [("saved", "none", None)] * 120 + [("already_there", "2020", None)] * 170 + [("failed", "none", 1)] * 6 + [("try_again", "none", 3)] * 4 + [("try_again", "none", 1), ("sent", "none", None)]
+        record.write_text("".join(json.dumps({"at": iso(600), "status": state, "url": f"https://pd.example/{n}", "first_copy_before": before, "tries": tries, "timestamp": "20261230120000"}) + "\n" for n, (state, before, tries) in enumerate(states)))
+        text = shown()
+        for part in ("<b>30.0%</b> done: 300 of 1,000", "120 new to", "170 already there", "10 could not be saved", "700 left", 'x="0.000%" y="0" width="12.000%"', 'x="12.000%" y="0" width="17.000%"', 'x="29.000%" y="0" width="1.000%"',
+                     ">Submitting<", "About 5 hours of running at the pace of the last 2 hours (2.5 a minute)"):
+            self.assertIn(part, text)
+        self.assertNotIn("style=", text)
+        self.assertNotIn("can go down", text)
+        self.assertIn("can go down", shown(collecting=True))
+        self.assertIn("About 8 days of running", shown(left=28_800, total=29_100))
+        self.assertIn("shows after an hour", shown(started_at=iso(1800)))
+        self.assertIn("<b>99.9%</b>", shown(total=100_000, left=1))   # 100% only when nothing is left
+        self.assertIn("30.0% of the list is done", (shown(), self.page("/"))[1])
+        waiting = shown(state="waiting", until="2026-12-31T00:05:00Z", message=EVIL)
+        self.assertIn("Waiting until 2026-12-31 00:05 UTC", waiting)
+        os.utime(record, (1, 1))   # no answer for a long time, but it is running
+        self.assertIn('http-equiv="refresh"', self.page("/wayback"))
+        self.assertNotIn(EVIL, waiting)
+        self.assertNotIn("a minute)", waiting)
+        for more, part in (({"at": iso(900)}, "stopped 15 min ago without finishing"), ({"state": "waiting", "at": iso(900)}, "stopped 15 min"), ({"state": "interrupted"}, "without finishing"),
+                           ({"state": "watching", "left": 0}, "Nothing is left"), ({"state": "complete"}, "needs another run"), ({"state": "ended", "message": "no key"}, "ended early 20 s ago: no key")):
+            self.assertIn(part, shown(**more))
+        self.assertNotIn("another run", shown(state="complete", left=0))
+        for more in ({"total": 0}, {"total": "x"}, {"left": 2000}, {"left": 5, "total": None}):
+            self.assertEqual(shown(**more), "", more)
+        note.write_text("[1")
+        self.assertNotIn("The whole list", self.page("/wayback"))
+
     def test_what_a_person_should_look_at(self):
         text = self.page(f"/pull?id={PULL}")
         for expected in ("1 file is a web page, not a document", "1 file has no readable text", "2 link(s) that look like wanted records", "map.example", "9,400", "Agent downloaded a file: http 403", "finished"):
