@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import tempfile
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from police_archive.llm.structured import decision_schema, decode_calls, structu
 
 SEARCH_PATH = "/usr/local/bin:/usr/bin:/bin"  # Fixed, so nothing can redirect the lookup.
 CHECK_TIMEOUT = 30.0
+TRY_AGAIN_SECONDS = 1800.0  # If a plan limit was reached and the CLI does not say until when.
 
 
 def _object(line: str) -> dict[str, Any]:
@@ -319,6 +321,8 @@ class _ClaudeStream:
         self.model: str | None = None
         self.error: str | None = None
         self.credits_required = False
+        self.limit_reached = False
+        self.resets_at: float | None = None
         self.credits_enabled: bool | None = None
         self.result: dict[str, Any] | None = None
 
@@ -331,8 +335,11 @@ class _ClaudeStream:
                 self._assistant(event)
             case "rate_limit_event":
                 info = event.get("rate_limit_info") or {}
-                if info.get("errorCode") == "credits_required" or info.get("status") == "rejected":
+                if info.get("errorCode") == "credits_required":
                     self.credits_required = True
+                if info.get("status") == "rejected":
+                    self.limit_reached = True
+                    self.resets_at = _timestamp(info.get("resetsAt"))
                 if isinstance(info.get("overageEnabled"), bool):
                     self.credits_enabled = info["overageEnabled"]
             case "result":
@@ -391,9 +398,16 @@ class _ClaudeStream:
             or process.stderr
         )
         limited = re.search(r"hit your .{0,40}limit|usage credits|usage limit reached", text)
-        if self.credits_required or (limited and "not your usage limit" not in text):
+        limited = limited and "not your usage limit" not in text
+        if self.credits_required or self.limit_reached or limited:
+            # Without a time, only waiting for credits that somebody has to buy would be pointless.
+            wait = None if self.credits_required else TRY_AGAIN_SECONDS
+            if self.resets_at is not None:
+                wait = max(0.0, self.resets_at - time.time())
             return LlmError(
-                ErrorCategory.SUBSCRIPTION_EXHAUSTED, detail="wait for the plan limit to reset"
+                ErrorCategory.SUBSCRIPTION_EXHAUSTED,
+                detail="wait for the plan limit to reset",
+                retry_after=wait,
             )
         if "not logged in" in text:
             return LlmError(ErrorCategory.MISSING_AUTHENTICATION)
@@ -423,6 +437,13 @@ class _ClaudeStream:
         if type(status) is int and status >= 500:
             return LlmError(ErrorCategory.TRANSIENT_FAILURE)
         return LlmError(ErrorCategory.CLI_FAILURE)
+
+
+def _timestamp(value: Any) -> float | None:
+    """The documentation does not name the unit, so a value too late for seconds is milliseconds."""
+    if type(value) not in (int, float) or not 0 < value < 1e14:
+        return None
+    return value / 1000 if value > 1e11 else float(value)
 
 
 def _claude_usage(models: Any) -> dict[str, int | None]:

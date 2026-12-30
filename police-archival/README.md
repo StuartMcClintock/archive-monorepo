@@ -148,6 +148,10 @@ agency never published.
   department or agency, but `finder.search_ceiling`, for all searches together, is off too.
 - **Time.** `run.department_minutes` (120) always applies, so that one slow website does not hold up a run. The
   department stops as `time_limit`, and the next run continues with what was left.
+- **Plan limits.** When a Claude subscription reaches its limit, the collector downloads what is queued, waits for the
+  reset and goes on, for up to `run.max_pause_minutes` (360) in a row. The wait does not count as time of a department.
+  A weekly limit lasts longer, so it ends the run. The time limit of the server still applies while the run waits. The
+  scout and the finder do not wait.
 - **Second looks.** `run.second_looks` sets how often later runs open pages without records again, and when a link that
   was decided against comes back. The log says `second_look_was_right` for each file found that way.
 - **Meetings.** All minutes are collected, packets are not (`run.leave_out`), and an agenda only if no minutes of
@@ -200,7 +204,7 @@ docker compose run --rm collector list-pending-sources
 
 Add `--department <id>` to limit a run, or `--category <name>`, which can be repeated. `collect` exits 1 if a department failed, 2 for a usage or
 configuration error, 3 if a safety check refused to start, and 4 if model access stopped the run, for
-example because a plan limit or quota ran out. Archived files are kept, and the next run continues.
+example because a plan limit lasts too long or a quota ran out. Archived files are kept, and the next run continues.
 
 Backfill skips files that are already archived. Only incremental mode detects that an agency replaced
 a file at the same URL. Each changed version is kept in full, so a large dataset that is regenerated

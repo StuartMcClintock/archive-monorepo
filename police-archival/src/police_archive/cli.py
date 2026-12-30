@@ -268,6 +268,8 @@ async def _collect(args: argparse.Namespace) -> int:
         llm,
         authentication=services.authentication,
         max_retry_after=configuration.settings.limits.max_retry_after_seconds,
+        max_pause=60 * configuration.settings.run.max_pause_minutes,
+        say=lambda text: print(text, flush=True),
     )
     try:
         summary = await run_collection(

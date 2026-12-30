@@ -35,6 +35,10 @@ run:
   # The most time for one department in one run, also with no_limits. Then the next department has
   # its turn, and the next run continues where this one stopped. null: no limit.
   department_minutes: 120
+  # When the Claude plan reaches its 5-hour limit, the collector downloads what is queued, waits for
+  # the reset and goes on. If the wait would be longer than this, as with a weekly limit, the run
+  # ends, and the next one continues. 0: never wait.
+  max_pause_minutes: 360
   # Each run remembers the pages it opened and the links it decided against. Pages with records are
   # opened in every run. The others get a second look by these rules, after everything that is new.
   second_looks:

@@ -99,6 +99,8 @@ class AgentState:
     memory: Memory | None = None  # Of earlier runs. The scout has none.
     seconds: float | None = None  # For the whole department.
     clock: Callable[[], float] = time.monotonic
+    on_pause: Callable[[float], None] = lambda _: None
+    paused_seconds: float = 0  # Waiting for the plan limit, which is not the fault of a website.
     links: dict[str, LinkRecord] = field(default_factory=dict)
     pages: dict[str, PageRecord] = field(default_factory=dict)
     source_ids: list[str] = field(default_factory=list)
@@ -130,7 +132,11 @@ class AgentState:
         self._started = self.clock()
 
     def spent(self) -> float:
-        return self.clock() - self._started
+        return self.clock() - self._started - self.paused_seconds
+
+    def pause(self, seconds: float) -> None:
+        self.paused_seconds += seconds
+        self.on_pause(seconds)
 
     def out_of_time(self, share: float = 1) -> bool:
         return self.seconds is not None and self.spent() >= share * self.seconds

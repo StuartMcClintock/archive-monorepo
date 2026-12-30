@@ -201,6 +201,8 @@ class RunSettings(Strict):
     agendas_without_minutes_after_days: int | None = Field(None, ge=0)
     # For each department in one run, also with no_limits. The next run continues. None: no limit.
     department_minutes: int | None = Field(None, ge=1)
+    # When a subscription reaches its limit, wait up to this long for the reset. 0: end the run.
+    max_pause_minutes: int = Field(0, ge=0)
     second_looks: SecondLooks = Field(default_factory=SecondLooks)
     # For each department in one run, when no_limits lifts its token_budget. None: no ceiling.
     token_ceiling: int | None = Field(3_000_000, ge=1_000)

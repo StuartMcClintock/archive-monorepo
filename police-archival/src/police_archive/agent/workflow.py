@@ -27,7 +27,7 @@ from police_archive.llm.base import (
     LlmError,
     ToolCall,
 )
-from police_archive.llm.session import RunModel
+from police_archive.llm.session import ModelPaused, RunModel
 from police_archive.orchestration.acquire import AcquireRequest, Acquirer
 from police_archive.storage.memory import KNOWN, LATER, PageMemory
 
@@ -311,7 +311,11 @@ class DepartmentWorkflow:
             self._ending = StopReason.TOKEN_BUDGET
             return Phase.DOWNLOAD
         state.steps_used += 1
-        decision = await self._ask(observation, estimate)
+        try:
+            decision = await self._ask(observation, estimate)
+        except ModelPaused:
+            state.steps_used -= 1
+            return Phase.DOWNLOAD  # That needs no model. After it, the question is asked again.
         self._acquirer.log.write(
             "decision",
             count=len(decision.calls),
@@ -331,7 +335,15 @@ class DepartmentWorkflow:
                 "llm_error", category=error.category.value, code=error.code, attempt=attempt
             )
 
-        decision = await self._model.decide(observation, failed)
+        def wait(seconds: float) -> None:
+            self._remember()
+            state.pause(seconds)
+            self._acquirer.log.write("paused", count=round(seconds))
+
+        decision = await self._model.decide(
+            observation, failed,
+            busy=lambda: state.queue.next(state.kinds) is not None, on_wait=wait,
+        )
         state.tokens_in += decision.input_tokens or 0
         state.tokens_out += decision.output_tokens or 0
         if decision.input_tokens is None or decision.output_tokens is None:

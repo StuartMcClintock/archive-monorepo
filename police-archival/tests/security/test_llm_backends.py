@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -478,6 +479,23 @@ class ClaudeTests(CliCase):
             fake.set(run=step)
             with self.subTest(category):
                 await self.fails(category, client.decide("{}"))
+        soon, text = time.time() + 7200, "You've hit your limit"
+        for info, wait in (
+            ({"status": "rejected", "resetsAt": int(soon)}, 7200),
+            ({"status": "rejected", "resetsAt": int(soon * 1000)}, 7200),  # Milliseconds.
+            ({"status": "rejected", "resetsAt": 5}, 0),
+            ({"status": "rejected", "resetsAt": "soon"}, 1800),
+            ({"status": "allowed_warning", "resetsAt": int(soon)}, 1800),
+            ({"status": "rejected", "errorCode": "credits_required"}, None),
+        ):
+            event = {"type": "rate_limit_event", "rate_limit_info": info}
+            fake.set(run=claude_run(event, is_error=True, result=text))
+            with self.subTest(info):
+                error = await self.fails(C.SUBSCRIPTION_EXHAUSTED, client.decide("{}"))
+                if wait is None:
+                    self.assertIsNone(error.retry_after)
+                else:
+                    self.assertAlmostEqual(error.retry_after or 0, wait, delta=60)
         fake.set(run=claude_run(structured_output=None))
         await self.fails(C.INVALID_RESPONSE, client.decide("{}"))
         fake.set(run=claude_run(stop_reason="refusal"))
