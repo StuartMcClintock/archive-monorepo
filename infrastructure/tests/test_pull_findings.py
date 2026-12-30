@@ -1,5 +1,8 @@
 """Run the two ends of the finder transfer on temporary files, without AWS."""
+import base64
 import contextlib
+import gzip
+import hashlib
 import io
 import json
 import shlex
@@ -123,6 +126,8 @@ class FinderTransfer(unittest.TestCase):
         lines = [json.dumps({"url": f"https://example.org/{n}", "status": status, "first_copy_before": before}) + "\n"
                  for n, status, before in ((1, "sent", "none"), (1, "saved", "none"), (2, "saved", "20200101000000"), (3, "already_there", "20200101000000"), (1, "saved", "20261230000000"))]
 
+        (self.source / "progress.json").write_text("{}")   # for the dashboard only
+
         def pull(text):
             file.write_text(text)
             args = shlex.split(json.loads(pull_findings.parameters("submissions"))["command"][0])
@@ -141,3 +146,39 @@ class FinderTransfer(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "local copy differs"):
                 pull(wrong)
         self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(list(self.destination.iterdir()), [target])
+
+    def test_a_fingerprint_of_the_record(self):
+        folder = self.destination / "police-archival/data/wayback"
+        folder.mkdir(parents=True)
+        record, path = folder / "submissions.jsonl", self.destination / "police-archival" / pull_findings.FINGERPRINTS
+        lines = [json.dumps({"url": f"https://example.org/{n}", "status": "saved", "first_copy_before": before}) + "\n" for n, before in enumerate(("none", "20200101000000", "none"))]
+        record.write_text(lines[0])
+        self.assertTrue(pull_findings.add_fingerprint(record, path))
+        self.assertFalse(pull_findings.add_fingerprint(record, path))   # nothing new
+        record.write_text("".join(lines))
+        self.assertTrue(pull_findings.add_fingerprint(record, path))
+        first, second = map(json.loads, path.read_text().splitlines())
+        self.assertEqual([(line["addresses"], line["new_to_wayback"]) for line in (first, second)], [(1, 1), (3, 2)])
+        for line in (first, second):   # as docs/wayback.md says how to check it
+            self.assertEqual(hashlib.sha256(record.read_bytes()[:line["bytes"]]).hexdigest(), line["sha256"])
+        self.assertNotIn("example.org", path.read_text())   # it does not say which addresses
+        before = path.read_text()
+        for wrong in ("".join(lines).replace("example", "exempla"), lines[0]):
+            record.write_text(wrong)
+            with self.assertRaisesRegex(ValueError, "does not continue"):
+                pull_findings.add_fingerprint(record, path)
+        self.assertEqual(path.read_text(), before)
+
+        # The whole command, as pull-findings.sh runs it.
+        def run():
+            data = "".join(lines).encode()
+            transfer = b"FINDER 1\nsubmissions.jsonl %s %s\nEND-FINDER\n" % (hashlib.sha256(data).hexdigest().encode(), base64.b64encode(gzip.compress(data)))
+            return subprocess.run([sys.executable, "-I", pull_findings.__file__, "verify", str(folder), "--submissions"], input=transfer, capture_output=True, check=True).stdout.decode()
+        path.unlink()
+        record.unlink()
+        text = run()
+        self.assertIn(f"git add police-archival/{pull_findings.FINGERPRINTS}", text)
+        self.assertIn("git switch -c wayback-fingerprint-", text)
+        self.assertIn("noted already", run())
+        self.assertEqual(len(path.read_text().splitlines()), 1)
