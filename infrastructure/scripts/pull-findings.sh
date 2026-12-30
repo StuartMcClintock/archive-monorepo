@@ -1,14 +1,16 @@
 # Use a single Session Manager stream. Run Command's output is too short for even one large result.
 . "$(dirname "$0")/lib.sh"
-[[ ${1:-} == police ]] || usage_error "pull-findings police [--checks|--maps]"
+[[ ${1:-} == police ]] || usage_error "pull-findings police [--checks|--maps|--submissions]"
 shift
 folder=finder/results
 if [[ $# -eq 1 && $1 == --checks ]]; then
     folder=verifications
 elif [[ $# -eq 1 && $1 == --maps ]]; then
     folder=maps
+elif [[ $# -eq 1 && $1 == --submissions ]]; then
+    folder=wayback
 elif [[ $# -ne 0 ]]; then
-    usage_error "pull-findings police [--checks|--maps]"
+    usage_error "pull-findings police [--checks|--maps|--submissions]"
 fi
 command -v session-manager-plugin >/dev/null || die "the Session Manager plugin is not installed"
 load_settings

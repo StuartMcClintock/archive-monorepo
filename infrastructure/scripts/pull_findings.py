@@ -1,4 +1,4 @@
-"""Transfer police finder results, verification reports or scout maps over a Session Manager terminal, without printing website text."""
+"""Transfer police finder results, verification reports, scout maps or the record of submissions to the Wayback Machine over a Session Manager terminal, without printing website text."""
 import base64
 import gzip
 import hashlib
@@ -16,7 +16,7 @@ NAME = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json"
 LIMIT = 64 * 1024 * 1024
 MAP_NAME = r"[a-z0-9][a-z0-9-]{1,62}\.json"   # the department ID
 REMOTE = {"results": "/srv/archival/police/finder/results", "checks": "/srv/archival/police/verifications",
-          "maps": "/srv/archival/police/archive/maps"}
+          "maps": "/srv/archival/police/archive/maps", "submissions": "/srv/archival/police/wayback"}
 
 # No installation on the instance. Only regular result files, never logs, links or arbitrary paths.
 # Each line is ASCII so the terminal can translate newlines without changing the original bytes.
@@ -24,7 +24,7 @@ EXPORT = r"""
 import base64, gzip, hashlib, os, re, stat, sys
 folder, pattern, limit = sys.argv[1:]
 os.chdir(folder)
-names = sorted(name for name in os.listdir() if name.endswith(".json"))
+names = sorted(name for name in os.listdir() if name.endswith((".json", ".jsonl")))
 print("FINDER", len(names))
 for name in names:
     if not re.fullmatch(pattern, name):
@@ -47,7 +47,7 @@ def parameters(what="results"):
 
 
 def _pattern(what):
-    return MAP_NAME if what == "maps" else NAME
+    return {"maps": MAP_NAME, "submissions": r"submissions\.jsonl"}.get(what, NAME)
 
 
 def _verify_map(name, doc):
@@ -66,11 +66,32 @@ def _newer_map(data, target):
         return False
 
 
+def _count_submissions(data):
+    """(addresses, those that were not in the Wayback Machine before). The last line about an address counts."""
+    last = {}
+    for line in data.decode("utf-8").splitlines():
+        try:
+            doc = json.loads(line)
+            last[doc["url"]] = doc.get("status") == "saved" and doc.get("first_copy_before") == "none"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue   # a line that a crash cut off
+    if data and not last:
+        raise ValueError("submissions.jsonl has no submissions")
+    return len(last), sum(last.values())
+
+
+def _is_newer(what, data, target):
+    """The record of submissions only ever grows, so a newer one starts with everything that is here already."""
+    return data.startswith(target.read_bytes()) if what == "submissions" else what == "maps" and _newer_map(data, target)
+
+
 def verify_file(name, digest, payload, what="results"):
     with gzip.GzipFile(fileobj=io.BytesIO(base64.b64decode(payload, validate=True))) as stream:
         data = stream.read(LIMIT + 1)
     if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{name} failed checksum or size verification")
+    if what == "submissions":
+        return data, *_count_submissions(data)
     doc = json.loads(data.decode("utf-8"))
     if what == "maps":
         return data, *_verify_map(name, doc)
@@ -124,7 +145,7 @@ def receive(stream, destination, what="results"):
             if target.exists():
                 if target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
                     continue
-                if what != "maps" or not target.is_file() or not _newer_map(data, target):
+                if not target.is_file() or not _is_newer(what, data, target):
                     raise ValueError(f"local copy differs: {name}. Move it aside and retry")
                 (Path(staging) / name).write_bytes(data)
                 replaced.append(name)
@@ -138,8 +159,11 @@ def receive(stream, destination, what="results"):
             os.link(Path(staging) / name, destination / name)
         for name in replaced:
             os.replace(Path(staging) / name, destination / name)
-    newer = f"{len(replaced)} replaced by a newer map, " if replaced else ""
+    newer = f"{len(replaced)} replaced by a newer {'record' if what == 'submissions' else 'map'}, " if replaced else ""
     print(f"Verified {count} files ({len(saved)} new, {newer}{count - len(saved) - len(replaced)} unchanged) in {destination}")
+    if what == "submissions":
+        print(f"{proposals} addresses, {missing} of them not in the Wayback Machine before.")
+        return
     if what == "maps":
         print(f"{proposals} series of records, {missing} notes on outside websites. The registry is unchanged.")
         return
@@ -150,7 +174,7 @@ def receive(stream, destination, what="results"):
 
 
 if __name__ == "__main__":
-    what = sys.argv.pop()[2:] if sys.argv[-1] in ("--checks", "--maps") else "results"
+    what = sys.argv.pop()[2:] if sys.argv[-1] in ("--checks", "--maps", "--submissions") else "results"
     if sys.argv[1:] == ["parameters"]:
         print(parameters(what))
     elif len(sys.argv) == 3 and sys.argv[1] == "verify":
@@ -159,4 +183,4 @@ if __name__ == "__main__":
         except (OSError, EOFError, ValueError, RecursionError, zlib.error) as exc:
             sys.exit(f"error: {exc}")
     else:
-        sys.exit("usage: ./infra pull-findings police [--checks|--maps]")
+        sys.exit("usage: ./infra pull-findings police [--checks|--maps|--submissions]")

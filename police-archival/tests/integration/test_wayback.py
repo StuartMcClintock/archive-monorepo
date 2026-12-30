@@ -13,13 +13,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from police_archive.config import ConfigError, WaybackSettings
 from police_archive.models import Category
 from police_archive.network.connector import UpstreamError, UpstreamResponse
 from police_archive.wayback import submit
-from police_archive.wayback.submit import SAVE, STATUS, Log, Service, Stop, Submitter, candidates
+from police_archive.wayback.submit import (
+    INDEX, SAVE, STATUS, Log, Service, Stop, Submitter, candidates,
+)
 
 KEY = "Synthetic1234567:Secret1234567890"
 MEETINGS = [Category.MEETINGS]
@@ -36,6 +38,9 @@ class FakeArchive:
         self.jobs: dict[str, str] = {}
         self.since: dict[str, float] = {}
         self.refuse: list[tuple[int, dict[str, str], bytes]] = []
+        self.known: dict[str, str] = {}  # The first copy of an address.
+        self.looked: list[str] = []
+        self.refuse_index: list[tuple[int, bytes]] = []
         self.refuse_status = 0  # How often.
         self.takes = 0.0  # Seconds until there is a result.
         self.most_active = 0
@@ -43,8 +48,24 @@ class FakeArchive:
     @asynccontextmanager
     async def open(self, method: str, url: str, headers: dict[str, str], timeout: float,
                    body: bytes | None = None) -> AsyncIterator[UpstreamResponse]:
-        self.case.assertEqual((method, headers["Authorization"]), ("POST", f"LOW {KEY}"))
         self.case.assertNotIn("@", headers["User-Agent"])
+        if method == "GET":
+            self.case.assertTrue(url.startswith(INDEX + "?"))
+            self.case.assertNotIn("Authorization", headers)  # The key goes only where it has to.
+            status, data = self.refuse_index.pop(0) if self.refuse_index else (200, b"")
+            if not data and status == 200:
+                query = parse_qs(urlsplit(url).query)
+                self.case.assertEqual((query["filter"], query["limit"]),
+                                      (["statuscode:200"], ["1"]))
+                asked = query["url"][0]
+                self.looked.append(asked)
+                first = self.known.get(asked)
+                data = json.dumps([["timestamp"], [first]] if first else []).encode()
+            async def found() -> AsyncIterator[bytes]:
+                yield data
+            yield UpstreamResponse(status, {}, found())
+            return
+        self.case.assertEqual((method, headers["Authorization"]), ("POST", f"LOW {KEY}"))
         form = {name: value[0] for name, value in parse_qs((body or b"").decode()).items()}
         status, extra, data = 200, {}, b""
         if url == SAVE:
@@ -81,7 +102,8 @@ class FakeArchive:
         return {"url": url, "job_id": job}
 
     def done(self) -> int:
-        return sum(self.case.log.last.get(url) is not None for url in self.jobs.values())
+        return sum(self.case.log.last.get(url, {}).get("status", "sent") != "sent"
+                   for url in self.jobs.values())
 
     def result(self, job: str) -> dict[str, Any]:
         answer = self.answers.get(self.jobs[job], "")
@@ -149,7 +171,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             "3": {"url": "http://10.0.0.1/", "why": "its_meeting_has_minutes"}, "4": 5}}))
         done = await self.submit()
         self.assertEqual(self.sent(), ["packet", "agenda", "a0", "b0", "a1", "b1"])
-        self.assertEqual(done.counts, {"saved": 6})
+        self.assertEqual(done.counts, {"first": 6})
         self.assertEqual(self.fake.forms[0]["if_not_archived_within"], "3650d")
         self.assertEqual(self.log.last["https://b.example/packet"]["classification"],
                          "meeting_packet")
@@ -165,7 +187,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         gaps = [after - before for before, after in zip(self.fake.at, self.fake.at[1:],
                                                         strict=False)]
         self.assertGreaterEqual(min(gaps), 10)
-        self.assertIn("25 new in the Wayback Machine", self.said.getvalue())
+        self.assertIn("25 are there for the first time", self.said.getvalue())
 
     async def test_only_a_few_are_open_at_the_same_time(self) -> None:
         self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(12)))
@@ -196,10 +218,11 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.fake.answers["https://a.example/not-found"] = "submit:not-found"
         done = await self.submit()
         self.assertEqual(self.statuses(), {
-            "new": "saved", "had": "already_there", "same": "already_there",
+            "new": "saved", "had": "already_there", "same": "saved",
             "not-found": "failed", "read-timeout": "try_again", "strange-code": "try_again",
             "pending": "try_again"})
         self.assertIn("1 not-found", done.summary())
+        self.fake.known["https://a.example/same"] = "20200101000000"
         for expected in (3, 3, 0):  # Three runs for what may pass, then no more.
             self.fake.forms.clear()
             await self.submit()
@@ -222,7 +245,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.fake.answers = {f"https://a.example/{n}": "no-access" for n in range(9)}
         done = await self.submit()
         self.assertEqual((done.counts["try_again"], done.counts["skipped"]), (5, 4))
-        self.assertEqual(done.counts["saved"], 9)
+        self.assertEqual(done.counts["first"], 9)
 
     async def test_the_service_is_not_pressed(self) -> None:
         self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(2)))
@@ -252,15 +275,83 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.fake.refuse, self.fake.refuse_status = [], 99
         with self.assertRaisesRegex(Stop, "in a row"):
             await self.submit()
-        self.assertEqual(self.statuses(), {})  # No try is lost, so the next run asks again.
+        self.assertEqual(self.statuses(), {"f": "sent"})  # No try is lost.
 
     async def test_what_was_accepted_is_noted_when_the_day_is_used_up(self) -> None:
         self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(9)))
         self.fake.answers = {"https://a.example/2": "max-daily-bandwidth"}
         with self.assertRaisesRegex(Stop, "no more from this account today"):
             await self.submit()
-        self.assertEqual(set(self.statuses().values()), {"saved"})
-        self.assertEqual(len(self.fake.forms) - 1, len(self.statuses()))
+        self.assertEqual(self.statuses().pop("2"), "sent")  # The next run asks again.
+        self.assertEqual({v for k, v in self.statuses().items() if k != "2"}, {"saved"})
+        self.assertEqual(len(self.fake.forms), len(self.statuses()))
+
+    async def test_the_record_shows_what_was_not_there_before(self) -> None:
+        names = ("none", "recent", "ancient")
+        self.saved("a-pd", *((f"https://a.example/{n}?a=1&b=2", "meeting_minutes")
+                             for n in names))
+        self.fake.known = {"https://a.example/recent?a=1&b=2": "20240506070809",
+                           "https://a.example/ancient?a=1&b=2": "20010203040506"}
+        done = await self.submit()
+        self.assertEqual(len(self.fake.looked), 3)
+        self.assertEqual(self.sent(), ["none?a=1&b=2", "ancient?a=1&b=2"])
+        self.assertEqual(done.counts, {"first": 1, "saved": 1, "already_there": 1})
+        lines = {n: self.log.last[f"https://a.example/{n}?a=1&b=2"] for n in names}
+        self.assertEqual([lines[n]["first_copy_before"] for n in names],
+                         ["none", "20240506070809", "20010203040506"])
+        self.assertEqual(lines["none"]["looked_up_at"], "2026-12-30T12:00:00Z")
+        self.assertRegex(lines["none"]["timestamp"], "^20261230")
+        text = self.log.path.read_text()
+        history = [json.loads(line)["status"] for line in text.splitlines()]
+        self.assertEqual(sorted(history), ["already_there", "saved", "saved", "sent", "sent"])
+        self.assertIn("  1 were not in the Wayback Machine before, and now are: 1 meeting_minutes",
+                      Log(self.log.path).totals())
+
+    async def test_nothing_is_sent_without_knowing_what_was_there(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.refuse_index = [(429, b""), (200, b"<html>"), (200, b'[["timestamp"], ["x"]]')]
+        await self.submit()
+        self.assertEqual((self.fake.at, self.statuses()), ([60 + 120 + 240], {"f": "saved"}))
+        self.saved("a-pd", ("https://a.example/g", "meeting_minutes"))
+        self.fake.refuse_index = [(503, b"")] * 9
+        with self.assertRaisesRegex(Stop, "index_http_503"):
+            await self.submit()
+        self.assertEqual(self.sent(), ["f"])
+
+    async def test_a_copy_from_before_a_crash_counts_as_ours(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.refuse_status = 99
+        with self.assertRaises(Stop):
+            await self.submit()
+        self.assertEqual(self.statuses(), {"f": "sent"})
+        with self.log.path.open("a") as handle:
+            handle.write('{"url": "https://a.exam')  # The crash.
+        self.fake.refuse_status, self.time = 0, self.time + 3600
+        self.fake.known["https://a.example/f"] = "20261230120100"
+        with mock.patch.object(self.fake, "result", lambda job: {
+                "status": "success", "job_id": job, "timestamp": "20261230120100",
+                "first_archive": True}):
+            await self.submit()
+        self.assertEqual(self.statuses(), {"f": "saved"})
+        line = self.log.last["https://a.example/f"]
+        self.assertEqual((line["first_copy_before"], line["first_archive"]), ("none", True))
+        self.assertEqual(Log(self.log.path).last, self.log.last)
+        self.assertEqual([item["status"] for item in submit._lines(self.log.path)],
+                         ["sent", "sent", "saved"])  # The cut line spoils no other.
+
+    async def test_a_changed_file_is_not_forgotten_when_it_fails(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        await self.submit()
+        self.fake.known["https://a.example/f"] = "20261230120000"
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"), sha256="b" * 64, version=2)
+        self.fake.answers["https://a.example/f"] = "read-timeout"
+        await self.submit()
+        self.fake.answers.clear()
+        await self.submit()
+        self.assertEqual([form["if_not_archived_within"] for form in self.fake.forms],
+                         ["3650d", "1d", "1d"])
+        self.assertEqual(self.statuses(), {"f": "saved"})
+        self.assertIn("had an older copy", " ".join(self.log.totals()))
 
     def test_only_a_complete_key_is_accepted(self) -> None:
         path = self.root / "key"

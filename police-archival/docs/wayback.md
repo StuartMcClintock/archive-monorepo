@@ -19,7 +19,7 @@ their homes. News releases and minutes can name people too, so decide whether th
 ## Run
 
 ```bash
-sudo archival wayback police                           # only counts
+sudo archival wayback police                           # what is left, and the totals of all runs
 sudo archival wayback police -- --live --limit 5       # try it with five
 sudo archival wayback police -- --live                 # all, until a limit or the end
 sudo archival logs police --wayback
@@ -40,10 +40,27 @@ stops and says so. These limits are from a
 [draft of its documentation](https://docs.google.com/document/d/1Nsv52MvSjbLb2PCpHlat0gkzw0EvtSgpKHu4mk0MnrA)
 and can change.
 
-## Results
+## The record
 
-`/srv/archival/police/wayback/submissions.jsonl` has one line per answer. The last line about an address counts:
+`/srv/archival/police/wayback/submissions.jsonl` shows what this project added to the Wayback Machine. Before each
+submission the job asks the [public index](https://github.com/internetarchive/wayback/tree/master/wayback-cdx-server)
+for the oldest copy, and notes the answer and the time (`first_copy_before`, `looked_up_at`). Without an answer
+it sends nothing. Lines are only added:
 
+| `status` | `first_copy_before` | Meaning |
+|---|---|---|
+| `saved` | `none` | **It was not there before, and now is.** This is the number to quote |
+| `saved` | a time | It had an older copy, and now has a new one |
+| `already_there` | a time | It had one, so nothing was sent |
+
+`sudo archival wayback police` counts these over all runs, by kind. Copy the record to your Mac after each run with
+`./infra pull-findings police --submissions`, because the instance has the only other one. It refuses a record that
+does not continue your copy.
+
+"Not there" means: no successful copy of this address in the index, which can be some hours behind. The same file
+may be there under another address. Every line has the address and the `timestamp`, so anyone can check it.
+
+- `sent`: accepted, without a result yet. The next run asks again.
 - `saved`: a new copy. `https://web.archive.org/web/<timestamp>/<url>` shows it after about 12 hours.
 - `already_there`: the Wayback Machine had a copy from the last ten years (`wayback.keep_days`).
 - `failed`: such as `not-found`. It is not tried again.
