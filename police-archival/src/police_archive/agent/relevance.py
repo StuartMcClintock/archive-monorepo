@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection
+from urllib.parse import unquote, urlsplit
 
 from police_archive.models import Category
 
@@ -133,3 +134,41 @@ def leads_to_records(text: str | None, filename: str | None = None) -> int:
     """How promising a link is for finding a department's records, from 0 to 3."""
     words = _words(text, filename)
     return 2 * bool(_POLICE.search(words)) + bool(_RECORDS.search(words))
+
+
+_PARTS = {
+    part: re.compile(rf"\b{part}s?\b", re.IGNORECASE) for part in ("minute", "agenda", "packet")
+}
+_MEETING_WORDS = re.compile(
+    r"\b(?:minutes?|agendas?|packets?|meetings?|regular|special|final|approved|draft|signed|"
+    r"unapproved|amended|revised|updated|pdf|docx?|html|web|view|download|file|document|the|of|and|"
+    r"for|jan\w*|feb\w*|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug\w*|sep\w*|oct\w*|nov\w*|dec\w*)\b"
+    r"|[\W\d_]+",
+    re.IGNORECASE,
+)
+
+
+def meeting_part(text: str | None, url: str) -> str | None:
+    """"minutes", "agenda" or "packet", if the link itself says which one it is.
+
+    Its own words count first, then the name of the file and of its folder. "Agendas and Minutes"
+    says nothing.
+    """
+    parts = urlsplit(url)
+    if re.search(r"(?:^|&)packet=true(?:&|$)", parts.query, re.IGNORECASE):
+        return "packet"
+    for source in (text, *reversed(unquote(parts.path).split("/")[-2:])):
+        found = {name for name, words in _PARTS.items() if words.search(_words(source))}
+        if "packet" in found and "minute" not in found:
+            return "packet"
+        if len(found) == 1:
+            return "minutes" if found == {"minute"} else "agenda"
+    return None
+
+
+def public_body(*texts: str | None) -> frozenset[str]:
+    """The words that name a council or board, from the first text that has any."""
+    for text in texts:
+        if words := _MEETING_WORDS.sub(" ", text or "").lower().split():
+            return frozenset(words)
+    return frozenset()

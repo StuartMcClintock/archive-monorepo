@@ -285,11 +285,12 @@ async def _collect(args: argparse.Namespace) -> int:
     print(json.dumps(summary["totals"], indent=2))
     for reason, advice in (
         ("department_storage_limit", "run again to continue, or raise limits.max_department_bytes"),
+        ("time_limit", "run again to continue, or raise run.department_minutes"),
         ("archive_storage_limit", "raise storage.max_total_bytes, and the disk if it is full"),
     ):
         ids = [k for k, d in summary["departments"].items() if d["stop_reason"] == reason]
         if ids:
-            print(f"stopped by a storage limit: {', '.join(ids)}; {advice}", file=sys.stderr)
+            print(f"stopped by a limit: {', '.join(ids)}; {advice}", file=sys.stderr)
     if halted := summary["llm"]["halted_by"]:
         print(f"model access stopped the run early: {halted}", file=sys.stderr)
         print("archived files are kept; fix the cause and run again to continue", file=sys.stderr)

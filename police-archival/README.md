@@ -77,9 +77,12 @@ python3 -m registry draft TX2270100              # an entry to review
 Each department runs as an independent job with its own state, budgets, timeout and logs:
 
 1. **Revisit** (incremental only): recheck known files with ETag, Last-Modified and SHA-256.
-2. **Seed**: open the configured starting pages and registered collection pages.
+2. **Seed**: open the configured starting pages, registered collection pages, and the pages on which earlier runs
+   found records or did not get done. The model sees only links that no earlier run decided on.
 3. **Decide**: the model sees one bounded JSON observation and picks from nine fixed tools.
 4. **Act**: deterministic code validates and performs each choice, then returns to 3.
+5. **Second look**: once the model is done, open dull pages of earlier runs whose time has come, and return to 3 if
+   they have new links. Links that were skipped as "not a record", or passed over, come back once.
 
 The model refers to links by id (`L12`), never by URL, so it cannot invent a destination. It cannot
 approve a domain, name a file, or set a date that is not written on the page. The workflow is a small
@@ -92,7 +95,7 @@ would have added a dependency without removing any code. More detail:
 ```
 archive/
   US/<state>/<department-id>/
-    department.json  sources.json  coverage.json
+    department.json  sources.json  coverage.json  memory.json
     <year | year-range | unknown-coverage>/
       originals/     2023-01-05_calls-for-service-log_<document>_v001.pdf
       extracted/     ..._v001.text.txt
@@ -106,6 +109,11 @@ archive/
 The name of a file says what it is, such as `2026-10-27_meeting-minutes_...`. `coverage.json` lists the periods and
 gaps of the call records, and how many files of each category there are, from when to when. For minutes
 and newsletters, a run reports only silences of more than three months.
+
+`sources.json` lists every saved file by its address, and `memory.json` the pages that were opened and the links that
+were decided against. Later runs need both, the manifests and `handoff/`, so back them up and never remove them. The
+files in `originals/` and `extracted/` can be moved elsewhere once a handoff lists them: the collector does not
+fetch them again. Without `memory.json`, the next run explores the website again, and nothing else is lost.
 
 Manifests are authoritative. The SQLite index is a convenience that is rebuilt from them. Coverage is
 reported as `partial` or `unknown`, never as complete: the tool can show what it found, not what an
@@ -123,13 +131,20 @@ agency never published.
 | `secrets/openai_api_key`, `secrets/anthropic_api_key` | For API backends; each goes only to its broker |
 | `secrets/<search>_api_key` | Only for the finder, which needs at least one; they go only to its lookup service. See [discovery](docs/discovery.md) |
 
-- **No limits.** `run.no_limits` is on, so pages, files, revisits, turns and time per
-  department are unlimited, whatever the settings below say. Add `--limits` to a `collect` command to
+- **No limits.** `run.no_limits` is on, so pages, files, revisits and turns per
+  department are unlimited, and so is `agent_timeout_seconds`, whatever the settings below say. Add `--limits` to a `collect` command to
   apply them, or set it to `false`. Download sizes, storage and request pacing always apply.
   `run.token_ceiling` ends the work on one department after 3 million tokens. What was archived stays.
   `llm.broker_token_ceiling`, for all departments together, is off (`null`), so many departments can
   still use up your plan. The scout and the finder keep their budgets for each
   department or agency, but `finder.search_ceiling`, for all searches together, is off too.
+- **Time.** `run.department_minutes` (120) always applies, so that one slow website does not hold up a run. The
+  department stops as `time_limit`, and the next run continues with what was left.
+- **Second looks.** `run.second_looks` sets how often later runs open pages without records again, and when a link that
+  was decided against comes back. The log says `second_look_was_right` for each file found that way.
+- **Meetings.** All minutes are collected, packets are not (`run.leave_out`), and an agenda only if no minutes of
+  that day and body were seen. A new agenda waits 90 days for its minutes
+  (`run.agendas_without_minutes_after_days`), so a town that removes its agendas sooner loses them.
 - **Limits.** `limits` holds the per-department defaults, and a department can override them up to
   `hard_limits`. Raise a hard limit deliberately; if you raise `max_download_bytes`, keep the clamd
   limits in `docker/clamd.conf` above it.
@@ -182,8 +197,8 @@ example because a plan limit or quota ran out. Archived files are kept, and the 
 Backfill skips files that are already archived. Only incremental mode detects that an agency replaced
 a file at the same URL. Each changed version is kept in full, so a large dataset that is regenerated
 daily will grow the archive by its full size every run. HTML pages with changing boilerplate behave
-the same way. Watch `max_total_bytes`, and collect such sources less often. Meeting packets take the most space: the
-agent leaves them for last. A department that reaches `max_department_bytes` stops with the reason
+the same way. Watch `max_total_bytes`, and collect such sources less often. Meeting packets take the most space, so
+they are left out for now. A department that reaches `max_department_bytes` stops with the reason
 `department_storage_limit`, and the next run continues with a new allowance. At `max_total_bytes`, every department
 stops with `archive_storage_limit`. What was archived stays. Files over `max_download_bytes` (50 MB) wait until the end
 of a department, and are then taken up to `max_large_file_bytes` (250 MB) if storage is left.

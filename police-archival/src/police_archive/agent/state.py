@@ -8,21 +8,27 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import Counter, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
 from police_archive.agent.relevance import (
     about_police,
     leads_to_records,
     looks_relevant,
+    meeting_part,
     out_of_scope,
+    public_body,
 )
 from police_archive.config import UNLIMITED, Department, Limits, Mode
+from police_archive.documents.dates import extract_spans
 from police_archive.fetch.html import ParsedLink, ParsedPage, url_filename
-from police_archive.models import Category
+from police_archive.models import Category, Classification
 from police_archive.network.url_policy import host_of
+from police_archive.storage.memory import KNOWN, LATER, Memory, stable_url
 
 if TYPE_CHECKING:
     from police_archive.orchestration.acquire import AcquireRequest
@@ -35,6 +41,8 @@ ELSEWHERE_PER_PAGE = 8  # So that one page with hundreds of agendas does not hid
 ELSEWHERE_TURNS = 4  # Then other promising links have their turn.
 SECTION_DEPTH = 2  # Levels below the police page. Names there, such as "Resources", say little.
 NEW, ARCHIVED, UNAPPROVED, SKIPPED = "new", "archived", "unapproved_host", "skipped"
+LEFT_OUT, HAS_MINUTES = "kind_left_out_for_now", "its_meeting_has_minutes"
+MINUTES_MAY_FOLLOW = "minutes_may_follow"  # A later run decides.
 _DATED = re.compile(
     r"(?<!\d)(?:19|20)\d\d(?!\d)|\b(?:january|february|march|april|june|july|august|september|"
     r"october|november|december|quarter|older|previous|next|archives?)\b",
@@ -49,6 +57,11 @@ class LinkRecord:
     page_id: str | None = None
     status: str = NEW
     registered: bool = False  # During this run, so the model sees that it is done.
+    fresh: bool = False  # No earlier run decided on it.
+    second_look: bool = False
+    why: str = ""  # It was skipped.
+    path: list[str] = field(default_factory=list)  # From an earlier run, if no page led here now.
+    depth: int | None = None  # The same.
 
     @property
     def url(self) -> str:
@@ -81,6 +94,12 @@ class AgentState:
     limits: Limits
     mode: Mode
     categories: tuple[Category, ...] = tuple(Category)
+    # Within the categories. What is not in here is left out for now.
+    kinds: frozenset[Classification] = frozenset(Classification)
+    agendas_after_days: int | None = None  # Only without minutes. None: every agenda.
+    memory: Memory | None = None  # Of earlier runs. The scout has none.
+    seconds: float | None = None  # For the whole department.
+    clock: Callable[[], float] = time.monotonic
     links: dict[str, LinkRecord] = field(default_factory=dict)
     pages: dict[str, PageRecord] = field(default_factory=dict)
     source_ids: list[str] = field(default_factory=list)
@@ -103,6 +122,19 @@ class AgentState:
     turns_without_usage: int = 0
     large: list[AcquireRequest] = field(default_factory=list)  # For the end, if storage is left.
     _by_url: dict[str, str] = field(default_factory=dict)
+    _minutes: dict[date, list[frozenset[str]]] = field(default_factory=dict)  # Bodies by day.
+    _minutes_urls: set[str] = field(default_factory=set)
+    _agendas: list[LinkRecord] = field(default_factory=list)
+    _meeting_days: dict[str, list[date]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._started = self.clock()
+
+    def spent(self) -> float:
+        return self.clock() - self._started
+
+    def out_of_time(self, share: float = 1) -> bool:
+        return self.seconds is not None and self.spent() >= share * self.seconds
 
     @property
     def tokens_used(self) -> int:
@@ -117,6 +149,10 @@ class AgentState:
             record.status = UNAPPROVED
         elif archived:
             record.status = ARCHIVED
+        elif self.memory and (decided := self.memory.status_of(link.url)):
+            record.status = decided
+        else:
+            record.fresh = True
         self.links[record.id] = record
         self._by_url[link.url] = record.id
         return record
@@ -132,12 +168,15 @@ class AgentState:
             record.depth = 0
         elif parent and parent.depth is not None and parent.depth < SECTION_DEPTH:
             record.depth = parent.depth + 1
+        elif parent is None:
+            record.depth = source.depth
         # A redirect target is the same page; do not offer it again as something new.
         self._by_url.setdefault(final_url, source.id)
         for link in page.links:
-            entry = self.add_link(link, record.id, link.url in known)
+            entry = self.add_link(link, record.id, stable_url(link.url) in known)
             if entry.id != source.id and entry.id not in record.link_ids:
                 record.link_ids.append(entry.id)
+        self._sort_out_meetings(record)
         self.focus = record.id
         return record
 
@@ -153,7 +192,77 @@ class AgentState:
             page = self.pages[link.page_id]
             link = self.links[page.link_id]
             names += [link.link.text, link.link.row or "", link.link.heading or "", page.page.title]
+        names += link.path
         return list(dict.fromkeys(name for name in names if name))[:20]
+
+    # ---- meetings
+
+    def _days(self, record: LinkRecord) -> list[date]:
+        """The day of a meeting. A row can also name the day when the file was posted, after it."""
+        if record.id not in self._meeting_days:
+            link, days = record.link, []
+            for words in (link.text, record.filename, link.row):
+                spans = extract_spans(words or "")
+                if days := [span.start for span in spans if span.start == span.end]:
+                    days = days[:1] if words is link.row else days
+                    break
+            self._meeting_days[record.id] = days
+        return self._meeting_days[record.id]
+
+    @staticmethod
+    def _pair(url: str, part: str) -> str:
+        """Some websites give the files of one meeting the same address, except for one folder."""
+        path = url.lower().partition("?")[0]
+        return path.replace(f"/{part}/", "/*/") if f"/{part}/" in path else ""
+
+    def _body(self, record: LinkRecord) -> frozenset[str]:
+        page = self.pages.get(record.page_id or "")
+        return public_body(record.link.text, record.link.heading, page and page.page.title)
+
+    def _sort_out_meetings(self, page: PageRecord) -> None:
+        """Take packets and agendas with minutes out of view, so that they cost no decision."""
+        files = [
+            (record, meeting_part(record.link.text, record.url))
+            for link_id in page.link_ids
+            if (record := self.links[link_id]).page_id == page.id
+        ]
+        # Not every file has an ending in its address, but a page has no day of a meeting.
+        files = [
+            (record, part) for record, part in files
+            if part and (record.link.kind == "document" or self._days(record))
+        ]
+        for record, part in files:
+            if part == "minutes":
+                self._minutes_urls.add(self._pair(record.url, "minutes"))
+                for day in self._days(record):
+                    self._minutes.setdefault(day, []).append(self._body(record))
+            elif part == "agenda":
+                self._agendas.append(record)
+            elif record.status == NEW and Classification.MEETING_PACKET not in self.kinds:
+                record.status = LEFT_OUT
+        if self.agendas_after_days is None:
+            return
+        for record in self._agendas:  # Of all pages: this one may hold the minutes for them.
+            if record.status != NEW:
+                continue
+            if self.minutes_exist(record):
+                record.status = HAS_MINUTES
+            elif self.minutes_may_follow(record):
+                record.status = MINUTES_MAY_FOLLOW
+
+    def minutes_exist(self, record: LinkRecord) -> bool:
+        """Whether minutes of the same day and body were seen in this run, saved or not."""
+        if (pair := self._pair(record.url, "agenda")) and pair in self._minutes_urls:
+            return True
+        body = self._body(record)
+        return any(body == other for day in self._days(record)
+                   for other in self._minutes.get(day, ()))
+
+    def minutes_may_follow(self, record: LinkRecord) -> bool:
+        days = self._days(record)
+        return bool(days) and self.agendas_after_days is not None and (
+            max(days) > date.today() - timedelta(days=self.agendas_after_days)
+        )
 
     # ---- what was shown
 
@@ -227,7 +336,7 @@ class AgentState:
             self._scores[record.id] = 0 if out_of_scope(
                 link.text, record.filename, link.heading
             ) else (
-                3 * self._looks_relevant(record)
+                3 * self.is_likely(record)
                 + leads_to_records(link.text, record.filename)
                 + (in_section and link.kind == "page_or_unknown")
             )
@@ -262,7 +371,7 @@ class AgentState:
             if record.status == NEW
             and record.page_id
             and record.id not in self.reviewed
-            and self._looks_relevant(record)
+            and self.is_likely(record)
         ]
 
     def review(self) -> bool:
@@ -277,10 +386,16 @@ class AgentState:
             for record in self.links.values()
             if record.status == NEW
             and record.link.kind != "page_or_unknown"
-            and self._looks_relevant(record)
+            and self.is_likely(record)
         ]
 
-    def _looks_relevant(self, record: LinkRecord) -> bool:
+    def may_be_undecided(self, record: LinkRecord) -> bool:
+        """For a run that was cut short: whether the model may still have come to this link."""
+        in_view = any(record.id in (page.view or ()) for page in self.pages.values())
+        return self.is_likely(record) or (in_view and self._may_be_wanted(record))
+
+    def is_likely(self, record: LinkRecord) -> bool:
+        """Whether its words are those of the wanted categories."""
         if record.id not in self._relevant:
             link = record.link
             self._relevant[record.id] = looks_relevant(
@@ -351,6 +466,11 @@ class AgentState:
             },
             "mode": self.mode.value,
             "wanted_categories": [category.value for category in self.categories],
+            "kinds_left_out_for_now": sorted(
+                kind.value for kind in Classification
+                if kind.category in self.categories and kind not in self.kinds
+            ),
+            "agendas": "all" if self.agendas_after_days is None else "only_without_minutes",
             "files_by_category": {
                 category.value: files[category.value] for category in self.categories
             },
@@ -386,7 +506,7 @@ class AgentState:
         return _describe(record) | ({"on_page": page.page.title[:60]} if page else {})
 
     def _promising(self, record: LinkRecord) -> bool:
-        return record.link.kind == "document" or self._looks_relevant(record)
+        return record.link.kind == "document" or self.is_likely(record)
 
     def _page_view(
         self, page: PageRecord, left: list[LinkRecord], window: int
@@ -394,7 +514,7 @@ class AgentState:
         records = [self.links[link_id] for link_id in page.link_ids]
         internal = [record for record in records if record.status != UNAPPROVED]
         external = [record for record in records if record.status == UNAPPROVED]
-        external.sort(key=lambda record: not self._looks_relevant(record))
+        external.sort(key=lambda record: not self.is_likely(record))
         return {
             "id": page.id,
             "own_link": page.link_id,
@@ -413,6 +533,9 @@ class AgentState:
                 "all": len(internal),
                 "unhandled": sum(record.status == NEW for record in internal),
                 "already_archived": sum(record.status == ARCHIVED for record in internal),
+                "decided_in_earlier_runs": sum(
+                    record.status in (KNOWN, LATER) for record in internal
+                ),
             },
         }
 

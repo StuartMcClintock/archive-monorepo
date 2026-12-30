@@ -26,7 +26,11 @@ administrator.
 lost, found and unclaimed property and stray livestock; code_enforcement_record.
 - meetings: meeting_minutes, meeting_transcript, meeting_agenda and meeting_packet of every public \
 body: council, county board, commissions, committees, and boards for police, planning, zoning, \
-schools, libraries and others. Take the whole history, not only what concerns the police.
+schools, libraries and others. Take the whole history, not only what concerns the police. If \
+agendas is only_without_minutes, take the minutes first, and an agenda only if its meeting has none.
+
+kinds_left_out_for_now are not collected in this run, even if their category is wanted. A document \
+that holds the agenda of a meeting together with reports and letters is a packet, not an agenda.
 
 Do not collect:
 - lists of people: arrest logs, jail rosters, bookings, warrants, wanted persons, sex offenders;
@@ -68,6 +72,8 @@ them. Download, open or skip each of them, then call finish_collection again.
 - Some records are web pages, such as one news release or the minutes of one meeting. For links \
 that each lead to one such record, set pages_are_records. A page that turns out to offer files of \
 its own is opened instead. Never set it for a page that lists records.
+- Links that earlier runs decided on are not shown. decided_in_earlier_runs counts them. So a page \
+with few links or none can be a known one. Look for what is new.
 - Issue several tool calls in one turn when several links are clearly relevant.
 - When a page lists records, use register_source on that page's own link.
 - Links with status "unapproved_host" cannot be opened. If one appears to hold wanted records, use \
