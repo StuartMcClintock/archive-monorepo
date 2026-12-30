@@ -44,6 +44,7 @@ header nav{display:flex;gap:18px;align-items:baseline;flex-wrap:wrap}header b{ma
 a{color:var(--link)}h1{font-size:22px;margin:14px 0 4px}h2{font-size:16px;margin:0 0 10px}p{margin:6px 0}.soft{color:var(--soft)}
 section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin:14px 0;overflow-x:auto}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}.tiles div{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px}
+.hero{text-align:center;padding:30px 16px}.hero strong{display:block;font-size:76px;line-height:1.1;font-weight:650;color:var(--full);font-variant-numeric:tabular-nums}.hero span{font-size:18px}
 .tiles span{display:block;color:var(--soft);font-size:13px}.tiles strong{font-size:22px;font-weight:600}
 table{border-collapse:collapse;width:100%;min-width:760px}th,td{text-align:left;padding:7px 12px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--soft);font-weight:500;font-size:13px}
 tr:last-child td{border-bottom:0}.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.d{white-space:nowrap}td{overflow-wrap:anywhere}
@@ -389,11 +390,82 @@ def tiles(items):
     return '<div class="tiles">' + "".join(f"<div><span>{esc(label)}</span><strong>{esc(value)}</strong></div>" for label, value in items) + "</div>"
 
 
+# ---------------------------------------------------------------- the Wayback Machine
+def submissions():
+    """(first, last, time of the latest line): for each address, the line that shows that it was not there before, and its latest one.
+
+    police-archival/src/police_archive/wayback/submit.py writes the record and counts it in the same way.
+    """
+    path, first, last = BASE / "wayback/submissions.jsonl", {}, {}
+    for line in _objects(_read(path, BASE)):
+        if isinstance(url := line.get("url"), str):
+            last[url] = line
+            if line.get("status") == "saved" and line.get("first_copy_before") == "none":
+                first[url] = line   # for good, also if a later version is submitted
+    try:
+        return first, last, path.stat().st_mtime
+    except OSError:
+        return first, last, 0
+
+
+def hero(first):
+    """The number that shows what this project added."""
+    return (f"<section class=\"hero\"><strong>{len(first):,}</strong><span>{'document is' if len(first) == 1 else 'documents are'} in the Wayback Machine because of this project</span>"
+            '<p class="soft">Its public index had no copy when we looked, right before we asked for one.</p></section>')
+
+
+def counted(first, last, key, name):
+    """One row for each category, kind or department: new, a newer copy, already there, not there yet."""
+    rows = {}
+    for url, line in last.items():
+        group = "first" if url in first else line.get("status")
+        group = group if group in ("first", "saved", "already_there") else "open"
+        value = line.get(key)
+        rows.setdefault(value if isinstance(value, str) else "unknown", Counter())[group] += 1
+    order = sorted(rows.items(), key=lambda item: (-item[1]["first"], -sum(item[1].values()), item[0]))
+    cells = [(name(value), *(f"{count[group]:,}" for group in ("first", "saved", "already_there", "open"))) for value, count in order]
+    if len(cells) > 1:
+        total = sum(rows.values(), Counter())
+        cells.append(("<b>All</b>", *(f"<b>{total[group]:,}</b>" for group in ("first", "saved", "already_there", "open"))))
+    return cells
+
+
+def wayback(archive, _query):
+    first, last, latest = submissions()
+    if not last:
+        return "Wayback Machine", hero(first) + '<section><p class="soft">Nothing was submitted yet: sudo archival wayback police -- --live</p></section>', False
+    states = Counter(line.get("status") for url, line in last.items() if url not in first)
+    body = hero(first) + tiles([("Had an older copy, now a new one", f"{states['saved']:,}"), ("Were already there", f"{states['already_there']:,}"),
+                                ("Sent or to try again", f"{states['sent'] + states['try_again']:,}"), ("Could not be saved", f"{states['failed']:,}")])
+
+    def words(value):
+        return esc(value.replace("_", " "))
+    heads = ("New to the Wayback Machine#", "Newer copy#", "Already there#", "Not there yet#")
+    body += f"<section><h2>By category</h2>{table(('Category', *heads), counted(first, last, 'category', words))}</section>"
+    body += f"<section><h2>By kind</h2>{table(('Kind', *heads), counted(first, last, 'classification', words))}</section>"
+    body += f"<section><h2>By department</h2>{table(('Department', *heads), counted(first, last, 'department_id', esc))}</section>"
+    newest = sorted(first.values(), key=lambda line: str(line.get("at")), reverse=True)[:25]
+    rows = []
+    for line in newest:
+        stamp = str(line.get("timestamp"))
+        copy = outside(f"https://web.archive.org/web/{stamp}/{line['url']}") if re.fullmatch(r"\d{14}", stamp) else esc(line["url"])
+        rows.append((when(line.get("at")), words(str(line.get("classification"))), esc(line.get("department_id")), copy))
+    body += f'<section><h2>The newest of them</h2><p class="soft">A copy can take 12 hours to appear.</p>{table(("Submitted|", "Kind", "Department", "Copy"), rows)}</section>'
+    body += f'<p class="soft">From all runs. The latest answer came {pace_of(time.time() - latest)} ago. A document counts once, by its address.</p>'
+    return "Wayback Machine", body, time.time() - latest < QUIET_MINUTES * 60
+
+
+def pace_of(seconds):
+    return f"{int(seconds)} s" if seconds < 120 else lasting(seconds)
+
+
 # ---------------------------------------------------------------- pages. Each returns (title, HTML, refresh or not)
 def overview(archive, _query):
     found = pulls(archive.root)
     total = sum(entry["size"] for entry in archive.entries if isinstance(entry.get("size"), int))
     body = tiles([("Files saved", len(archive.entries)), ("Their size", size(total)), ("Pulls", len(found)), *host_tiles()])
+    if added := submissions()[0]:
+        body = hero(added).replace("</section>", f'<p><a href="{archive.link("/wayback")}">By category</a></p></section>') + body
     body += f"<section><h2>Latest pulls</h2>{pull_rows(archive, found[-5:])}</section>"
     departments = {}
     for entry in archive.entries:
@@ -597,9 +669,12 @@ def summed(events):
             reasons[str(event.get("reason")).replace("_", " ")] += 1
         elif trouble(event):
             count["trouble"] += 1
+        elif name == "noted":
+            count["noted"] += whole(event.get("count"))
         else:
             count[name] += 1
-    parts = [text for key, text in (("page", f"read {plural(count['page'], 'page')}"), ("queued", f"chose {plural(count['queued'], 'file')}"), ("archived", f"saved {plural(count['archived'], 'file')}")) if count[key]]
+    parts = [text for key, text in (("page", f"read {plural(count['page'], 'page')}"), ("queued", f"chose {plural(count['queued'], 'file')}"), ("archived", f"saved {plural(count['archived'], 'file')}"),
+                                    ("noted", f"noted the address of {plural(count['noted'], 'file')}")) if count[key]]
     if reasons:
         parts.append(f"skipped {plural(sum(reasons.values()), 'link')} ({', '.join(f'{number} {reason}' for reason, number in reasons.most_common(4))})")
     if count["trouble"]:
@@ -634,11 +709,14 @@ def skipped_view(archive, department, events, _query):
     reasons = Counter(str(event.get("reason")).replace("_", " ") for event in skipped)
     left = archive.beside(department, "left-out.json", "files")
     left = [item for item in (left.values() if isinstance(left, dict) else left) if isinstance(item, dict)]
+    noted = [item for item in left if item.get("why") == "address_only"]
+    left = [item for item in left if item.get("why") != "address_only"]
     body = "<section><h2>Links that the agent decided against</h2>" + table(("Reason", "Links#"), [(esc(reason), number) for reason, number in reasons.most_common()], "None in this pull.") + "</section>"
     if skipped:
         body += f"<section><h2>The newest of them</h2>{table(('Time|', 'Reason', 'Address'), [(esc(str(event.get('at'))[11:19]), esc(str(event.get('reason')).replace('_', ' ')), outside(event.get('url'))) for event in skipped[:-ROWS - 1:-1]])}</section>"
     rows = [(esc(" · ".join(str(item[key]) for key in ("label", "heading") if item.get(key))), esc(str(item.get("why")).replace("_", " ")), outside(item.get("url"))) for item in left[:ROWS]]
-    return body + f"<section><h2>Left out by your rules{f': {len(left)}' if left else ''}</h2><p class=\"soft\">From all pulls. Written when a department ends.</p>{table(('File', 'Rule', 'Address'), rows)}</section>"
+    return body + f"<section><h2>Left out by your rules{f': {len(left)}' if left else ''}</h2><p class=\"soft\">From all pulls. Written when a department ends.</p>{table(('File', 'Rule', 'Address'), rows)}</section>" + (
+        f"<section><h2>Only the address is noted, for the Wayback Machine: {len(noted):,}</h2>{table(('File', 'Kind', 'Address'), [(esc(item.get('label')), esc(str(item.get('classification')).replace('_', ' ')), outside(item.get('url'))) for item in noted[:ROWS]])}</section>" if noted else "")
 
 
 def saved_view(archive, department, events, _query):
@@ -665,7 +743,8 @@ def department_page(archive, query):
     else:
         now, left = result(end), archive.queued(department)
     body = f'<p>{now}</p><p class="soft"><a href="{archive.link("/live", pull=pull)}">All departments</a> of the pull of {pull_time(pull)}</p>'
-    body += tiles([("Files saved", f"{count['archived']:,}"), ("In the queue", f"{left:,}"), ("Pages read", f"{count['page']:,}"), ("Links skipped", f"{count['skipped']:,}"), ("Model turns", count["decision"]),
+    noted = sum(whole(event.get("count")) for event in events if event.get("event") == "noted")
+    body += tiles([("Files saved", f"{count['archived']:,}"), ("Addresses noted", f"{noted:,}"), ("In the queue", f"{left:,}"), ("Pages read", f"{count['page']:,}"), ("Links skipped", f"{count['skipped']:,}"), ("Model turns", count["decision"]),
                    ("Model tokens used", f"{sum(map(spent, events)):,}"), ("Time", lasting(last - first))])
     view, links = tabs(archive, "/department", query, (("steps", "Step by step"), ("queue", "Queue"), ("skipped", "Skipped"), ("problems", "Problems"), ("saved", "Saved files")))
     if view == "steps":
@@ -740,6 +819,8 @@ def happened(event):
         text = f"{OUTCOMES.get(event.get('status'), event.get('status'))}" + (f" ({code.replace('_', ' ')})" if code else "")
     elif name == "archived":
         text = f"Saved a file, {size(event.get('bytes'))}"
+    elif name == "noted":
+        text = f"Noted the address of {plural(whole(count), 'file')} for the Wayback Machine"
     elif name == "page":
         text = f"Read a page with {plural(count, 'link')}"
     elif name == "decision":
@@ -881,7 +962,7 @@ def highlight(text, words):
     return "".join(f"<mark>{esc(part)}</mark>" if number % 2 else esc(part) for number, part in enumerate(parts))
 
 
-PAGES = {"/": overview, "/live": live, "/department": department_page, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page}
+PAGES = {"/": overview, "/live": live, "/department": department_page, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page, "/wayback": wayback}
 
 
 def render(path, query):
@@ -896,7 +977,7 @@ def render(path, query):
         archive, title, body, refresh, code = None, "Not found", f"<section><p>{esc(problem)}</p></section>", False, 404
     tag = archive.tag if archive else ""
     link = archive.link if archive else (lambda target: target)
-    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files")))
+    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files"), ("/wayback", "Wayback Machine")))
     aside = f"<p>{status('warning', f'You are looking at the archive set aside as {tag}.')} <a href='/'>Go to the current one</a></p>" if tag else ""
     # A page that updates itself closes what was opened in it, so it can be held.
     held_still = bool(query.get("still"))
