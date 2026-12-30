@@ -26,10 +26,14 @@ whether this is right for you, and read the Internet Archive's [terms](https://a
 
 ## Run
 
+**A collection starts this job by itself**, once the key is set. `sudo archival collect police --no-wayback -- ...` leaves
+it out. If the job is running already, it goes on and submits what the collection finds. If it cannot start, the
+collection runs all the same and the command says why. To submit without a collection:
+
 ```bash
 sudo archival wayback police                           # what is left, and the totals of all runs
 sudo archival wayback police -- --live --limit 5       # try it with five
-sudo archival wayback police -- --live                 # all, until a limit or the end
+sudo archival wayback police -- --live                 # all
 sudo archival logs police --wayback
 ```
 
@@ -37,14 +41,20 @@ It needs the same authorization as a collection and may run beside one. `--categ
 `--then-stop` before the dashes stops the instance when no job is running any more. Run the same command again
 to go on: what has an answer is not sent twice, unless the file has changed since.
 
+The job reads the list again every 10 minutes, so it also submits what a collection finds meanwhile. It ends when nothing
+is left and no collection has been running for 15 minutes. A collection that waits for a plan limit counts as running.
+With `--limit` it submits only what is on the list at the start.
+
 | Limit | Here | Allowed for one account |
 |---|---|---|
 | New copies a minute | 5 | 7 |
 | New copies a day | 7,200 at most | 30,000 |
 | Bytes a day (UTC) | 4.5 GB, of files whose size is known | 5 GB |
 
-Files that nobody kept have no known size, so the Internet Archive itself can end a day early. The run then
-stops and says so. These limits are from a
+Files that nobody kept have no known size, so the Internet Archive itself can end a day early. After either limit
+the job waits until shortly after midnight UTC and says so in its log. The instance stays on meanwhile, but
+its own time limit still applies: after a stop, start the job again. If the service refuses six requests in a row, the job waits an hour
+while a collection is running, and otherwise ends. These limits are from a
 [draft of its documentation](https://docs.google.com/document/d/1Nsv52MvSjbLb2PCpHlat0gkzw0EvtSgpKHu4mk0MnrA)
 and can change.
 
@@ -92,5 +102,6 @@ After five refusals in a row by one website, the run leaves out the rest of its 
 
 ## Isolation
 
+It sees that a collection is running by a lock on `.collecting` in the archive, and never contacts it.
 The container has a network of its own, reads the archive without being able to change it, and is the only one
 with this key. It sends requests to `web.archive.org` only, and uses no model.
