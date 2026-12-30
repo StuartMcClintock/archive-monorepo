@@ -122,7 +122,8 @@ fetch them again. Without `memory.json`, the next run explores the website again
 
 `queue.json` holds files that were chosen but not downloaded yet, for example because the server stopped. The next run
 begins with them, also if no model is available. Agendas wait until the pages were read, because of their minutes. A file that fails is tried in three runs. `left-out.json` lists
-packets, and agendas of meetings with minutes, with their addresses, so that they can be submitted to another archive.
+the files that are not saved here, with address, kind, title and date, so that the
+[Wayback Machine](docs/wayback.md) can keep them. If it is lost, the pages have to be read again, so back it up too.
 
 Manifests are authoritative. The SQLite index is a convenience that is rebuilt from them. Coverage is
 reported as `partial` or `unknown`, never as complete: the tool can show what it found, not what an
@@ -157,9 +158,12 @@ agency never published.
   scout and the finder do not wait.
 - **Second looks.** `run.second_looks` sets how often later runs open pages without records again, and when a link that
   was decided against comes back. The log says `second_look_was_right` for each file found that way.
-- **Meetings.** All minutes are collected, packets are not (`run.leave_out`), and an agenda only if no minutes of
-  that day and body were seen. A new agenda waits 90 days for its minutes
-  (`run.agendas_without_minutes_after_days`), so a town that removes its agendas sooner loses them.
+- **What is saved here.** Of the kinds in `run.address_only`, such as minutes, news and newsletters, only the address
+  is noted, and `sudo archival wayback police` [submits it](docs/wayback.md). Their text cannot be searched here.
+  Meeting files that say their kind and day are noted without asking the model. To save a kind here again, take it
+  off the list: the next run offers those files again.
+- **Agendas**, if they are saved here, are taken only when no minutes of that day and body were seen. A new one waits 90
+  days for its minutes (`run.agendas_without_minutes_after_days`), so a town that removes them sooner loses them.
 - **Limits.** `limits` holds the per-department defaults, and a department can override them up to
   `hard_limits`. Raise a hard limit deliberately; if you raise `max_download_bytes`, keep the clamd
   limits in `docker/clamd.conf` above it.

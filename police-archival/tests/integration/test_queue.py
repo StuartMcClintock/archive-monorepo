@@ -29,7 +29,7 @@ def choose(seen: dict[str, Any]) -> list[Any]:
     return calls or [FINISH]
 
 
-class QueueTests(MemoryCase):
+class QueueCase(MemoryCase):
     def offer(self, *names: str, path: str = "", more: str = "") -> None:
         links = "".join(f"<a href='/f/{name.replace(' ', '-')}.pdf'>{name}</a>" for name in names)
         self.upstream.replies |= {f"{SITE}{path}" if path else SEED: html(f"<html>{links}{more}")}
@@ -54,6 +54,8 @@ class QueueTests(MemoryCase):
         return mock.patch.object(
             AgentState, "spent", lambda _: seconds * len(self.upstream.urls()))
 
+
+class QueueTests(QueueCase):
     async def test_exploring_comes_first_then_the_most_urgent_files(self) -> None:
         self.offer("Minutes 5 1 2020", "Minutes 5 1 2024", "Call log 5 2 2024",
                    more="<a href='/a'>Page A</a>")
@@ -258,3 +260,102 @@ class QueueTests(MemoryCase):
             await self.play(choose)
         self.assertEqual(json.loads(path.read_text())["files"], {})
         self.assertEqual(set(self.asked()), {"Agenda 5 1 2014", "Packet 5 1 2014"})
+
+
+MEETING_KINDS = ["meeting_minutes", "meeting_transcript", "meeting_agenda", "meeting_packet"]
+
+
+class AddressTests(QueueCase):
+    """Kinds of which only the address is noted."""
+
+    rules = {"address_only": [*MEETING_KINDS, "news_release"],
+             "agendas_without_minutes_after_days": 90}
+
+    def noted(self) -> dict[str, dict[str, Any]]:
+        path = next(self.archive.glob("US/**/left-out.json"))
+        files = json.loads(path.read_text())["files"].values()
+        return {item["url"].rsplit("/", 1)[1].removesuffix(".pdf"): item for item in files}
+
+    async def test_the_address_is_noted_without_a_download(self) -> None:
+        self.offer("Minutes 5 1 2014", "Agenda 5 1 2014", "Packet 5 1 2014", "Minutes one",
+                   "News two", "Call log 5 1 2014")
+        result = await self.play(choose)
+        self.assertEqual(self.asked(), ["Call log 5 1 2014"])
+        self.assertEqual({name: item["classification"] for name, item in self.noted().items()}, {
+            "Minutes-5-1-2014": "meeting_minutes", "Agenda-5-1-2014": "meeting_agenda",
+            "Packet-5-1-2014": "meeting_packet", "Minutes-one": "meeting_minutes",
+            "News-two": "news_release"})
+        self.assertEqual({item["why"] for item in self.noted().values()}, {"address_only"})
+        self.assertEqual((self.noted()["Minutes-5-1-2014"]["day"],
+                          self.noted()["News-two"]["found_on"]), ("2014-05-01", SEED))
+        self.assertEqual((result["counts"]["collected"], result["counts"]["addresses_noted"]),
+                         (1, 5))
+        # What says its day and its kind costs no decision of the model.
+        self.assertEqual(self.seen(), {"Minutes one", "News two", "Call log 5 1 2014"})
+        self.assertEqual(self.model.observations[1]["files_by_category"]["meetings"], 4)
+        self.assertEqual(sum(item["count"] for item in self.logged("noted")), 5)
+
+    async def test_the_next_run_does_not_ask_again_and_loses_nothing(self) -> None:
+        self.offer("Minutes 5 1 2014", "Minutes one", "Minutes two")
+        await self.play(choose)
+        before = self.noted()
+        self.offer("Minutes 5 1 2014", "Minutes one", "Minutes three")
+        result = await self.play(choose)
+        self.assertEqual(self.seen(), {"Minutes three"})
+        self.assertEqual(result["counts"]["addresses_noted"], 1)
+        self.assertEqual({name: item for name, item in self.noted().items() if name in before},
+                         before)
+        self.assertEqual(len(self.noted()), 4)
+
+    async def test_files_of_an_earlier_queue_are_noted_at_once(self) -> None:
+        self.rules, rules = {}, self.rules
+        names = [f"Minutes {n}" for n in range(4)] + ["Agenda 5 1 2014"]
+        self.offer(*names, "Call log 1")
+        with self.stopped_after(1):
+            await self.play(choose)
+        self.assertEqual(len(self.waiting()), 5)
+        self.rules = rules
+        await self.play(choose)
+        self.assertEqual((self.asked(), self.waiting(), len(self.noted())), ([], [], 5))
+        self.assertEqual(self.noted()["Minutes-1"]["found_on"], SEED)
+
+    async def test_a_link_that_says_nothing_is_looked_at_first(self) -> None:
+        self.offer(more="".join(f"<a href='/n/{n}'>News {n}</a>" for n in range(1, 6)))
+        self.upstream.replies |= {
+            f"{SITE}/n/5": Reply(b"PK" + b"x" * 5000, headers={"content-type": "application/zip"}),
+            f"{SITE}/n/1": Reply(b"%PDF" + b"x" * 5000,
+                                 headers={"content-type": "application/pdf"}),
+            f"{SITE}/n/2": html("<p>A parade.</p>"), f"{SITE}/n/4": Reply(status=404)}
+        self.offer("Call log 7", path="/n/3")
+
+        def turn(seen: dict[str, Any]) -> list[Any]:
+            calls = [("download_document", {
+                "link_id": link, "classification": KINDS[text.split()[0]],
+                "pages_are_records": text != "News 5",
+            }) for text, link in visible(seen).items() if text.split()[0] in KINDS]
+            return calls or [FINISH]
+        result = await self.play(turn)
+        self.assertEqual(set(self.noted()), {"1", "2", "5"})
+        self.assertEqual(self.asked(), ["Call log 7"])  # It was on a page that has files.
+        self.assertEqual((result["counts"]["collected"], result["counts"]["unavailable"]), (1, 1))
+
+    async def test_saved_files_stay_and_are_not_downloaded_again(self) -> None:
+        self.rules, rules = {}, self.rules
+        self.offer("Minutes 1 7 2014", "Minutes 1 7 2016", "Call log 1")
+        first = await self.play(choose)
+        self.rules = rules
+        result = await self.play(choose, mode=Mode.INCREMENTAL)
+        self.assertEqual(self.asked(), ["Call log 1"])
+        self.assertEqual(result["counts"]["addresses_noted"], 0)
+        self.assertFalse(list(self.archive.glob("US/**/left-out.json")))
+        self.assertEqual(len(list(self.archive.glob("US/**/originals/*meeting-minutes*"))), 2)
+        # Minutes that are only noted leave no gap in what is saved.
+        self.assertIn("record of meetings", " ".join(first["known_gaps"]))
+        self.assertNotIn("record of meetings", " ".join(result["known_gaps"]))
+
+    async def test_a_kind_that_is_wanted_here_again_is_offered_again(self) -> None:
+        self.offer("Minutes 5 1 2014", "Minutes one")
+        await self.play(choose)
+        self.rules = {}
+        result = await self.play(choose)
+        self.assertEqual((result["counts"]["collected"], self.noted()), (2, {}))

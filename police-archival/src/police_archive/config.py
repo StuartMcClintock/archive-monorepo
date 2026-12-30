@@ -199,6 +199,8 @@ class RunSettings(Strict):
     no_limits: bool = False
     categories: list[Category] = Field(default_factory=lambda: list(Category), min_length=1)
     leave_out: list[Classification] = Field(default_factory=list)  # Within the categories.
+    # Only note the address of these, for wayback/submit.py, instead of downloading the file.
+    address_only: list[Classification] = Field(default_factory=list)
     # Take the agenda of a meeting only if it has no minutes, and none came within this many days.
     agendas_without_minutes_after_days: int | None = Field(None, ge=0)
     # For each department in one run, also with no_limits. The next run continues. None: no limit.
@@ -287,12 +289,15 @@ class FinderSettings(Strict):
 class WaybackSettings(Strict):
     """For submitting public addresses to the Wayback Machine. See wayback/submit.py."""
 
-    # Records that often name private people are better chosen on purpose: a copy there is public
-    # for good, also if the town removes its own.
+    # Records that tie private people to an address, a call or a debt are better chosen on purpose:
+    # a copy there is public for good, also if the town removes its own.
     categories: list[Category] = Field(
-        default_factory=lambda: [Category.MEETINGS, Category.NEWS, Category.NEWSLETTERS],
+        default_factory=lambda: [Category.MEETINGS, Category.RESIDENTS, Category.NEWS,
+                                 Category.ACCOUNTABILITY, Category.NEWSLETTERS],
         min_length=1,
     )
+    leave_out: list[Classification] = Field(  # Within the categories.
+        default_factory=lambda: [Classification.UNSOLVED_CASE])
     # The documented limits for one account are 7 captures a minute and 5 GB a day.
     captures_per_minute: float = Field(5, gt=0, le=7)
     max_active: int = Field(6, ge=1, le=12)

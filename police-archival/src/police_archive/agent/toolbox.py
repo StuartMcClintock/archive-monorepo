@@ -25,7 +25,13 @@ from police_archive.documents.dates import verify_span
 from police_archive.fetch.client import Fetched, FetchError
 from police_archive.fetch.html import ParsedLink, ParsedPage, parse_page
 from police_archive.fetch.retry import with_retries
-from police_archive.models import Classification, DateSpan, OutcomeStatus, ResourceOutcome
+from police_archive.models import (
+    Category,
+    Classification,
+    DateSpan,
+    OutcomeStatus,
+    ResourceOutcome,
+)
 from police_archive.network.url_policy import host_of
 from police_archive.orchestration.acquire import (
     TOO_LARGE,
@@ -34,7 +40,7 @@ from police_archive.orchestration.acquire import (
     UnopenedPage,
 )
 from police_archive.storage.memory import NO_PAGE, NOT_SAVED, stable_url
-from police_archive.storage.queue import QueuedFile
+from police_archive.storage.queue import ADDRESS_ONLY, QueuedFile
 from police_archive.util import clean_metadata
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
@@ -51,6 +57,7 @@ class Toolbox:
         self._archive = acquirer.archive
         self.finished = False
         self._pages_with_files: set[str | None] = set()
+        self._noted = 0  # Addresses, as far as the log says.
 
     async def execute(self, name: str, arguments: Any) -> dict[str, Any]:
         """Run one call and return a short, machine-generated result."""
@@ -141,6 +148,7 @@ class Toolbox:
             link.status = "opened"
         self._note_archived(page.link_ids, saved)
         self._acquirer.log.write("page", url=fetched.final_url, count=len(page.link_ids))
+        self._log_noted()
         return page.id, parsed
 
     def progress(self) -> tuple[int, ...]:
@@ -148,7 +156,8 @@ class Toolbox:
         sources = self._archive.sources
         return (
             len(self._state.pages), self._state.looked, len(self._acquirer.outcomes),
-            self._state.queue.added, len(sources.collection_pages), len(sources.pending_domains),
+            self._state.queue.added, self._state.addresses.added,
+            len(sources.collection_pages), len(sources.pending_domains),
         )
 
     async def _read_page(self, url: str) -> tuple[Fetched, bytes]:
@@ -265,6 +274,10 @@ class Toolbox:
         ):
             link.status = "outside_wanted_dates"
             return False, "outside_wanted_dates"
+        kind = self._kind(link, classification)
+        if kind in state.address_only and not self._needs_a_look(item, link):
+            self._note(link, kind)
+            return True, ";".join([ADDRESS_ONLY, *notes])
         state.queue.add(item)
         link.status = QUEUED
         # A link that says nothing about its type can lead to a folder, and that is still a part of
@@ -288,6 +301,8 @@ class Toolbox:
         if refused := self._left_out(link, item.classification):
             queue.remove(item)  # Now its minutes are known.
             return False, refused
+        if self._kind(link, item.classification) in state.address_only:
+            return await self._save_address(item, link)
         if state.files_used >= state.limits.max_files:
             queue.not_now(item)
             return False, "file_budget_exhausted"
@@ -307,11 +322,23 @@ class Toolbox:
         except UnopenedPage as page:
             # It counts as a page. Its links are now visible, without a second request for it.
             state.files_used -= 1
-            state.pages_used += 1
-            queue.remove(item)
-            link.status = NEW
-            page_id, _ = self._add_page(link, page.fetched, page.data)
-            return True, f"{_PAGE_OPENED}:{page_id}"
+            return self._was_a_page(item, link, page.fetched, page.data)
+        return self._settle(item, link, outcome)
+
+    def _was_a_page(
+        self, item: QueuedFile, link: LinkRecord, fetched: Fetched, data: bytes
+    ) -> tuple[bool, str]:
+        self._state.pages_used += 1
+        self._state.queue.remove(item)
+        link.status = NEW
+        page_id, _ = self._add_page(link, fetched, data)
+        return True, f"{_PAGE_OPENED}:{page_id}"
+
+    def _settle(
+        self, item: QueuedFile, link: LinkRecord, outcome: ResourceOutcome
+    ) -> tuple[bool, str]:
+        """What an answer means for the queue."""
+        state, queue = self._state, self._state.queue
         link.status = outcome.status.value
         ok = outcome.status in (OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED)
         if outcome.code == TOO_LARGE and state.limits.has_large_files and not item.large:
@@ -330,14 +357,68 @@ class Toolbox:
             link.why = NOT_SAVED
         return ok, f"{outcome.status.value}:{outcome.code}"
 
+    # ---- files of which only the address is noted
+
+    def _needs_a_look(self, item: QueuedFile, link: LinkRecord) -> bool:
+        """A link that says nothing about its type can lead to a page with files of its own. Only
+        meetings are clear: such a page has no day of a meeting."""
+        return item.unopened and not (
+            item.classification.category is Category.MEETINGS and self._state.days_of(link))
+
+    async def _save_address(self, item: QueuedFile, link: LinkRecord) -> tuple[bool, str]:
+        state = self._state
+        if self._needs_a_look(item, link):
+            try:
+                page = await with_retries(
+                    lambda: self._read_if_page(item.url), state.limits, self._acquirer.sleep)
+            except FetchError as exc:
+                return self._settle(item, link, self._acquirer.record_fetch_failure(
+                    item.url, exc, item.label, item.classification, item.discovered_on))
+            if page and not (item.pages_are_records and self._is_one_record(*page)):
+                return self._was_a_page(item, link, *page)
+        state.queue.remove(item)
+        self._note(link, self._kind(link, item.classification), item.discovered_on)
+        return True, ADDRESS_ONLY
+
+    async def _read_if_page(self, url: str) -> tuple[Fetched, bytes] | None:
+        """None for a file. Nothing more of it is read than its beginning."""
+        data, limits = bytearray(), self._state.limits
+        async with self._acquirer.fetcher.stream(
+            self._state.department.id, url, "document", limits
+        ) as (fetched, chunks):
+            if (fetched.content_type or "").split(";", 1)[0].strip().lower() not in _HTML_TYPES:
+                return None
+            async for chunk in chunks:
+                data += chunk
+                if len(data) > limits.max_page_bytes or data.startswith(b"%PDF"):
+                    return None
+        return fetched, bytes(data)
+
+    def _note(self, link: LinkRecord, kind: Classification, found_on: str | None = None) -> None:
+        self._state.note_address(link, kind, found_on)
+        self._log_noted()
+
+    def _log_noted(self) -> None:
+        if new := self._state.addresses.added - self._noted:
+            self._noted += new
+            self._acquirer.log.write("noted", count=new)
+
+    @staticmethod
+    def _kind(link: LinkRecord, classification: Classification) -> Classification:
+        """The model may call a packet an agenda."""
+        packet = classification is Classification.MEETING_AGENDA and (
+            meeting_part(link.link.text, link.url) == "packet")
+        return Classification.MEETING_PACKET if packet else classification
+
     def _left_out(self, link: LinkRecord, classification: Classification) -> str | None:
         """Kinds that are not collected for now, and agendas of meetings that have minutes."""
         state = self._state
-        part = meeting_part(link.link.text, link.url)
-        packet = classification is Classification.MEETING_AGENDA and part == "packet"
-        if (Classification.MEETING_PACKET if packet else classification) not in state.kinds:
+        link.kind = self._kind(link, classification)
+        if link.kind not in state.kinds:
             link.status = LEFT_OUT
             return link.status
+        if link.kind in state.address_only:
+            return None
         if classification is Classification.MEETING_AGENDA and state.agendas_after_days is not None:
             if state.minutes_exist(link):
                 link.status = HAS_MINUTES

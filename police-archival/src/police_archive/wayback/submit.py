@@ -102,6 +102,7 @@ class Log:
 
     path: Path
     last: dict[str, dict[str, Any]] = field(default_factory=dict)
+    first: dict[str, dict[str, Any]] = field(default_factory=dict)  # Were not there before.
 
     def __post_init__(self) -> None:
         if self.path.exists() and self.path.stat().st_size:
@@ -111,31 +112,36 @@ class Log:
                     handle.write(b"\n")
         for line in _lines(self.path):
             if isinstance(line.get("url"), str):
-                self.last[stable_url(line["url"])] = line
+                self._keep(line)
+
+    def _keep(self, line: dict[str, Any]) -> None:
+        key = stable_url(line["url"])
+        self.last[key] = line
+        if line.get("status") == SAVED and line.get("first_copy_before") == NONE:
+            self.first[key] = line  # For good, also if a later version is submitted.
 
     def write(self, item: Item, status: str, **more: Any) -> None:
         known = {"sha256": item.sha256, "size": item.size or None, "tries": item.tries or None,
                  "changed": item.changed or None, "first_copy_before": item.before,
                  "looked_up_at": item.checked}
         line = {"at": iso(), "status": status, "url": item.url, "department_id": item.department,
+                "category": Classification(item.kind).category.value,
                 "classification": item.kind}
         line |= {key: value for key, value in (known | more).items() if value is not None}
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(line, ensure_ascii=False) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        self.last[stable_url(item.url)] = line
+        self._keep(line)
 
     def totals(self) -> list[str]:
-        """Of all runs. An address counts once, by its last result."""
+        """Of all runs. An address counts once: as new if it ever was, else by its last result."""
         groups: dict[str, Counter[str]] = defaultdict(Counter)
-        for line in self.last.values():
-            name = str(line.get("status"))
-            if name == SAVED:
-                name = "first" if line.get("first_copy_before") == NONE else "newer"
+        for key, line in (self.last | self.first).items():
+            name = "first" if key in self.first else str(line.get("status"))
             groups[name][str(line.get("classification"))] += 1
         words = {"first": "were not in the Wayback Machine before, and now are",
-                 "newer": "had an older copy, and now a new one",
+                 SAVED: "had an older copy, and now a new one",
                  HAD: "were already there", FAILED: "failed", RETRY: "to try again",
                  SENT: "were sent, without a result yet"}
         return [f"  {sum(groups[key].values())} {word}: " + ", ".join(
@@ -161,10 +167,10 @@ def _lines(path: Path) -> list[dict[str, Any]]:
     return found
 
 
-def candidates(archive: Path, categories: Iterable[Category], log: Log) -> list[Item]:
+def candidates(archive: Path, kinds: Iterable[Classification], log: Log) -> list[Item]:
     """Public files that were not submitted yet. Those that nobody kept come first, and the
     departments take turns, so that no website gets all requests at once."""
-    wanted = {kind.value for kind in Classification if kind.category in set(categories)}
+    wanted = {kind.value for kind in kinds}
     left_out: dict[str, list[Item]] = defaultdict(list)
     kept: dict[str, dict[str, tuple[int, Item]]] = defaultdict(dict)  # The newest version.
     for folder in sorted(archive.glob("US/*/*")):
@@ -174,10 +180,13 @@ def candidates(archive: Path, categories: Iterable[Category], log: Log) -> list[
         except (OSError, ValueError, KeyError, TypeError, AttributeError, UnsafePathError):
             entries = []
         for entry in entries:
-            # Only packets and agendas are on this list. Their addresses were never opened.
-            packet = isinstance(entry, dict) and entry.get("why") == "kind_left_out_for_now"
-            kind = "meeting_packet" if packet else "meeting_agenda"
-            if isinstance(entry, dict) and isinstance(entry.get("url"), str) and kind in wanted:
+            if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
+                continue
+            # The first lists had only packets and agendas, and did not say which.
+            kind = entry.get("classification") or (
+                "meeting_packet" if entry.get("why") == "kind_left_out_for_now"
+                else "meeting_agenda")
+            if kind in wanted:
                 left_out[folder.name].append(Item(entry["url"], folder.name, kind))
         for manifest in sorted(folder.glob("*/manifest.jsonl")):
             for entry in _lines(manifest):
@@ -509,7 +518,10 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="wayback")
     parser.add_argument("--live", action="store_true", help="submit. Without it, only count")
     parser.add_argument("--limit", type=int, help="the most addresses in this run")
-    parser.add_argument("--category", action="append", choices=[item.value for item in Category])
+    parser.add_argument("--category", action="append", choices=[item.value for item in Category],
+                        help="instead of wayback.categories. May be repeated")
+    parser.add_argument("--kind", action="append", choices=[item.value for item in Classification],
+                        help="also this one, such as unsolved_case. May be repeated")
     args = parser.parse_args(argv)
     try:
         settings = load_settings(Path("/config/collection.yaml"))
@@ -522,8 +534,13 @@ def main(argv: list[str] | None = None) -> None:
                 raise SecurityConfigurationError(problems)
             key = load_key()
         log = Log(Path("/data/wayback") / LOG_NAME)
-        categories = [Category(name) for name in args.category or rules.categories]
-        items = candidates(Path("/data/archive"), categories, log)
+        kinds = {Classification(name) for name in args.kind or []}
+        if args.category or not args.kind:
+            categories = {Category(name) for name in args.category or rules.categories}
+            kinds |= {kind for kind in Classification
+                      if kind.category in categories and kind not in rules.leave_out}
+        items = candidates(Path("/data/archive"), kinds, log)
+        others = candidates(Path("/data/archive"), set(Classification) - kinds, log)
     except (ConfigError, SecurityConfigurationError, ValidationError) as exc:
         sys.exit(f"submission refused: {exc}")
     except (OSError, UnsafePathError) as exc:
@@ -533,6 +550,9 @@ def main(argv: list[str] | None = None) -> None:
         or "none"))
     print(f"{sum(item.size for item in items) / 1e9:.1f} GB, and "
           f"{sum(item.sha256 is None for item in items)} of unknown size", flush=True)
+    if others:
+        print(f"{len(others)} are not chosen (--category, --kind): " + ", ".join(
+            f"{count} {kind}" for kind, count in Counter(i.kind for i in others).most_common()))
     print("\n".join(["All runs so far:", *log.totals()]), flush=True)
     items = items[: args.limit] if args.limit is not None else items
     if not args.live:

@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Collection, Iterable, Iterator
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import Field, ValidationError
 
@@ -21,11 +21,11 @@ from police_archive.storage.memory import stable_url
 from police_archive.util import atomic_write_text
 
 if TYPE_CHECKING:
-    from police_archive.agent.state import LinkRecord
+    from police_archive.fetch.html import ParsedLink
 
 FILE_NAME = "queue.json"
 LEFT_OUT_NAME = "left-out.json"
-_LEFT_OUT = frozenset({"kind_left_out_for_now", "its_meeting_has_minutes"})
+ADDRESS_ONLY = "address_only"
 MAX_TRIES = 3  # In as many runs.
 _RANK = {
     # Call logs and notices are often online for days only. Towns have to keep their minutes.
@@ -140,28 +140,61 @@ class DownloadQueue:
         ) + "\n")
 
 
-def note_left_out(
-    folder: Path, left_out: Iterable[tuple[LinkRecord, str | None]], today: date
-) -> int:
-    """Keep the addresses of files that are not collected for now, for example to submit them to
-    another archive. A file that was collected after all is taken off the list."""
-    path = folder / LEFT_OUT_NAME
-    try:
-        known = json.loads(path.read_text(encoding="utf-8"))["files"] if path.exists() else {}
-    except (ValueError, KeyError, TypeError):
-        known = {}
-    files = dict(known)
-    for link, found_on in left_out:
-        key = stable_url(link.url)
-        if link.status not in _LEFT_OUT:
-            files.pop(key, None)
-        elif files.get(key, {}).get("why") != link.status:
-            files[key] = {
-                "url": link.url, "why": link.status, "label": link.link.text[:300],
-                "heading": (link.link.heading or "")[:300], "row": (link.link.row or "")[:300],
-                "found_on": found_on, "first_seen": today.isoformat(),
-            }
-    if files != known:
-        atomic_write_text(path, json.dumps(
-            {"schema_version": 1, "files": files}, ensure_ascii=False, indent=1) + "\n")
-    return len(files)
+class AddressList:
+    """Files whose address is noted instead of a copy, for example to submit it to another archive:
+    left-out.json in the department's folder. Some kinds are only kept this way (ADDRESS_ONLY), and
+    others are left out by a rule."""
+
+    def __init__(self, folder: Path | None = None) -> None:
+        self._path = folder / LEFT_OUT_NAME if folder else None
+        self._files: dict[str, dict[str, Any]] = {}
+        self.added = 0
+        if self._path and self._path.exists():
+            try:
+                files = json.loads(self._path.read_text(encoding="utf-8"))["files"]
+                self._files = {key: item for key, item in files.items() if isinstance(item, dict)}
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+        self._saved = dict(self._files)
+
+    def __len__(self) -> int:
+        return len(self._files)
+
+    def holds(self, url: str, kinds: Collection[Classification]) -> bool:
+        """Whether an earlier run noted this file, and its kind is still kept this way."""
+        item = self._files.get(stable_url(url), {})
+        return item.get("why") == ADDRESS_ONLY and item.get("classification") in kinds
+
+    def note(
+        self, url: str, why: str, kind: Classification | None, link: ParsedLink,
+        day: date | None, found_on: str | None,
+    ) -> None:
+        key = stable_url(url)
+        known = self._files.get(key, {})
+        name = kind.value if kind else known.get("classification")
+        if known.get("why") == why and known.get("classification") == name:
+            return
+        self._files[key] = {
+            "url": url, "why": why, "classification": name, "label": link.text[:300],
+            "heading": (link.heading or "")[:300], "row": (link.row or "")[:300],
+            "day": day.isoformat() if day else None, "found_on": found_on,
+            "first_seen": known.get("first_seen") or date.today().isoformat(),
+        }
+        self.added += why == ADDRESS_ONLY
+
+    def discard(self, url: str) -> None:
+        self._files.pop(stable_url(url), None)
+
+    def by_category(self) -> Counter[str]:
+        known = {kind.value: kind.category.value for kind in Classification}
+        return Counter(
+            known[item["classification"]] for item in self._files.values()
+            if item.get("why") == ADDRESS_ONLY and item.get("classification") in known
+        )
+
+    def save(self) -> None:
+        if self._path is None or self._files == self._saved:
+            return
+        atomic_write_text(self._path, json.dumps(
+            {"schema_version": 1, "files": self._files}, ensure_ascii=False, indent=1) + "\n")
+        self._saved = dict(self._files)

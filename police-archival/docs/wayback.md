@@ -1,13 +1,21 @@
 # Submitting to the Wayback Machine
 
-Some public files are found but not kept here: meeting packets, and agendas of meetings that have minutes. This
-job asks the Internet Archive to keep them, and then the files that this archive did save, so that they exist in
-two places. It sends **addresses, never files**: the Internet Archive fetches each one from the website itself.
+The archive keeps some records itself and leaves others to the Internet Archive. This job submits the **addresses**
+of public files, never files: the Internet Archive fetches each one from the website itself.
 
-**A submission is public and hard to take back.** The copy stays when the town removes its own. For this reason
-only `meetings`, `news` and `newsletters` are submitted (`wayback.categories` in
-[collection.yaml](../config/collection.yaml)). Call logs, complaints and notices often name private people or
-their homes. News releases and minutes can name people too, so decide whether these three are right for you.
+| Kinds | Here | Wayback Machine |
+|---|---|---|
+| Minutes, transcripts, agendas, packets; news releases, crime alerts; newsletters, manager reports; resident surveys, input and requests | address only | yes |
+| Complaints, force, stops, reviews, oversight, surveillance | saved | yes |
+| Call logs, notices, unsolved cases | saved | **no** |
+
+The first row is `run.address_only` and the last one follows from `wayback.categories` and `wayback.leave_out`, in
+[collection.yaml](../config/collection.yaml). Files that were saved before a kind became "address only" stay here.
+
+**A submission is public and hard to take back.** The copy stays when the town removes its own. Call logs, notices
+and unsolved cases can tie private people to an address, a call or a debt. Accountability is in both places, because
+the owner of a website can ask the Internet Archive to exclude it. News and minutes can name people too, so decide
+whether this is right for you, and read the Internet Archive's [terms](https://archive.org/about/terms) first.
 
 ## Set up, once
 
@@ -39,6 +47,20 @@ Files that nobody kept have no known size, so the Internet Archive itself can en
 stops and says so. These limits are from a
 [draft of its documentation](https://docs.google.com/document/d/1Nsv52MvSjbLb2PCpHlat0gkzw0EvtSgpKHu4mk0MnrA)
 and can change.
+
+## Submitting what is kept here, too
+
+Each saved file has its address in a manifest, so one command submits all of them:
+
+```bash
+sudo archival wayback police -- --category calls --category notices --kind unsolved_case   # only counts
+sudo archival wayback police -- --live --category calls --category notices --kind unsolved_case
+```
+
+This works while the website still offers the file. Many towns replace or remove call logs after days, and then the
+Wayback Machine cannot fetch them. The archive has the original bytes, address, time of collection, type and checksum
+of each one (`originals/`, `manifest.jsonl`), which is what an upload to archive.org as an ordinary item would need. That
+is a different service, and nothing here does it yet.
 
 ## The record
 

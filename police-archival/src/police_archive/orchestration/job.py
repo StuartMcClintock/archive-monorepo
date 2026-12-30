@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from police_archive.agent.state import NEW, AgentState
+from police_archive.agent.state import HAS_MINUTES, LEFT_OUT, AgentState
 from police_archive.agent.workflow import DepartmentWorkflow, StopReason
 from police_archive.config import Configuration, Department, Mode, without_work_limits
 from police_archive.documents.scanner import Scanner
@@ -36,7 +36,7 @@ from police_archive.storage.handoff import (
 from police_archive.storage.index import ArchiveIndex
 from police_archive.storage.memory import Memory
 from police_archive.storage.quarantine import ByteBudget, Quarantine
-from police_archive.storage.queue import DownloadQueue, note_left_out
+from police_archive.storage.queue import AddressList, DownloadQueue
 from police_archive.util import atomic_write_json, atomic_write_text, iso
 
 _LIMITS = {
@@ -49,6 +49,7 @@ _LIMITS = {
     ),
 }
 _SUCCESS = frozenset({OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED})
+_KEPT = frozenset({"archived", *(item.value for item in _SUCCESS)})  # Of a link.
 
 
 @dataclass(frozen=True)
@@ -120,7 +121,8 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
         log.write("queue_unreadable")
     state = AgentState(
         department, limits, context.mode, context.categories,
-        kinds=kinds, memory=memory, queue=queue,
+        kinds=kinds, memory=memory, queue=queue, addresses=AddressList(archive.directory),
+        address_only=kinds & frozenset(run.address_only),
         agendas_after_days=run.agendas_without_minutes_after_days,
         seconds=run.exploring_minutes * 60 if run.exploring_minutes else None,
     )
@@ -138,15 +140,16 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
         reason, error = "llm_error", exc.label
     except Exception as exc:  # One department must never take down the others.
         reason, error = "internal_error", type(exc).__name__
-    left_out = note_left_out(
-        archive.directory,
-        (
-            (link, page.url if (page := state.pages.get(link.page_id or "")) else None)
-            for link in state.links.values() if link.status != NEW
-        ),
-        date.today(),
-    )
-    log.write("left_out", count=left_out)
+    for link in state.links.values():
+        if link.status in (LEFT_OUT, HAS_MINUTES):
+            page = state.pages.get(link.page_id or "")
+            state.addresses.note(
+                link.url, link.status, link.kind, link.link,
+                next(iter(state.days_of(link)), None), page.url if page else None)
+        elif link.status in _KEPT:
+            state.addresses.discard(link.url)
+    state.addresses.save()
+    log.write("left_out", count=len(state.addresses))
     if error:
         log.write("job_error", reason=reason, code=error)
 
@@ -200,6 +203,7 @@ def _build_result(
         f"no archived record of {category.value} is dated within {span.start} to {span.end}; "
         "cause not established"
         for category, span in archive.long_silences()
+        if any(kind.category is category for kind in state.kinds - state.address_only)
     ]
     by_category = archive.coverage_by_category()
     if error:
@@ -222,7 +226,8 @@ def _build_result(
         stop_reason=reason,
         error=error,
         counts={"relevant_discovered": len(outcomes) + len(missed)}
-        | {item.value: counts.get(item.value, 0) for item in OutcomeStatus},
+        | {item.value: counts.get(item.value, 0) for item in OutcomeStatus}
+        | {"addresses_noted": state.addresses.added},
         observed_periods=periods,
         coverage_by_category=by_category,
         coverage_status=(

@@ -35,7 +35,7 @@ _FOR_GOOD = frozenset({"same_record_as_another_link", "of_another_place"})
 _LEFT_OUT = "kind_left_out_for_now"
 _BY_RULE = frozenset({"excluded_kind_of_record", "category_not_wanted", _LEFT_OUT})
 _SECOND_DECISION = 2
-_SAVED = frozenset({"collected", "unchanged", "archived", "queued"})
+_SAVED = frozenset({"collected", "unchanged", "archived", "queued", "address_only"})
 _FAILED = frozenset({"failed", "unavailable", "access_denied"})
 # Some websites write the time of the visit into every address of a file.
 _CHANGES_EVERY_TIME = frozenset({"tmstv"})

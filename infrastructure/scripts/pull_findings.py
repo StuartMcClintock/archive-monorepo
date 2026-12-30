@@ -67,17 +67,17 @@ def _newer_map(data, target):
 
 
 def _count_submissions(data):
-    """(addresses, those that were not in the Wayback Machine before). The last line about an address counts."""
-    last = {}
+    """(addresses, those that were not in the Wayback Machine before). Once new, an address stays so, also if a later version is submitted."""
+    first = {}
     for line in data.decode("utf-8").splitlines():
         try:
             doc = json.loads(line)
-            last[doc["url"]] = doc.get("status") == "saved" and doc.get("first_copy_before") == "none"
+            first[doc["url"]] = first.get(doc["url"]) or (doc.get("status") == "saved" and doc.get("first_copy_before") == "none")
         except (ValueError, TypeError, KeyError, AttributeError):
             continue   # a line that a crash cut off
-    if data and not last:
+    if data and not first:
         raise ValueError("submissions.jsonl has no submissions")
-    return len(last), sum(last.values())
+    return len(first), sum(first.values())
 
 
 def _is_newer(what, data, target):
