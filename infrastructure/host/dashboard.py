@@ -16,6 +16,7 @@ import sys
 import time
 from collections import Counter
 from datetime import date, datetime, timezone
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import BaseServer
@@ -61,6 +62,13 @@ dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}dt{c
 TEXT_STATUS = {"extracted": ("good", "readable"), "native_machine_readable": ("good", "readable"), "unsupported": ("warning", "no text found"), "failed": ("critical", "could not be read")}
 OUTCOMES = {"collected": "saved", "unchanged": "already saved", "quarantined": "quarantined", "failed": "failed", "unsupported": "unsupported", "access_denied": "refused by the site",
             "unavailable": "no longer there", "pending_domain_approval": "waiting for your approval of a site"}
+# What a department is doing in each phase of the collector, and whether that uses the model.
+PHASES = {"revisit": ("Checking its record pages for changes", False), "seed": ("Opening its starting pages", False), "decide": ("Exploring: the model is choosing the next step", True),
+          "act": ("Exploring: opening what the model chose", True), "second_look": ("Looking again at links it skipped before", False), "download": ("Downloading its queue", False)}
+ENDS = {"finished": ("good", "finished"), "time_limit": ("warning", "reached its time limit"), "timeout": ("warning", "reached its time limit"), "step_budget": ("warning", "reached its step limit"),
+        "token_budget": ("warning", "reached its token limit"), "stalled": ("warning", "got stuck"), "department_storage_limit": ("warning", "reached its storage limit"),
+        "archive_storage_limit": ("critical", "the archive is full"), "no_accessible_source": ("warning", "no page could be opened"), "llm_error": ("critical", "the model was not available"),
+        "internal_error": ("critical", "failed")}
 
 
 # ---------------------------------------------------------------- text
@@ -85,6 +93,23 @@ def when(text):
 def pull_time(name):
     match = re.match(r"(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)", str(name))
     return "{}-{}-{} {}:{} UTC".format(*match.groups()) if match else esc(name)
+
+
+def moment(value):
+    """Seconds since 1970 of a time in a log, or 0."""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0
+
+
+def whole(value):
+    return value if type(value) is int and 0 <= value < 10 ** 12 else 0
+
+
+def lasting(seconds):
+    minutes = max(0, int(seconds)) // 60
+    return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
 
 
 def plural(count, word):
@@ -156,8 +181,12 @@ class Archive:
         self.root = BASE / "previous" / tag / "archive" if tag else BASE / "archive"
         if not self.root.is_dir():
             raise Refused("no such archive")
-        self.entries = [entry for path in sorted(self.root.glob("US/*/*/*/manifest.jsonl")) for entry in _objects(_read(path, self.root))]
-        self.entries.sort(key=lambda entry: (span(entry) or (date.max, date.max), str(entry.get("link_label"))))
+
+    @cached_property
+    def entries(self):
+        """Read only when a page needs them: they are many megabytes, and the live page is built every 10 seconds."""
+        found = [entry for path in sorted(self.root.glob("US/*/*/*/manifest.jsonl")) for entry in _objects(_read(path, self.root))]
+        return sorted(found, key=lambda entry: (span(entry) or (date.max, date.max), str(entry.get("link_label"))))
 
     def link(self, path, **query):
         query = {key: value for key, value in {"archive": self.tag, **query}.items() if value}
@@ -210,7 +239,32 @@ class Archive:
             latest = max(path.stat().st_mtime for path in (self.root / "runs" / name).rglob("*"))
         except (OSError, ValueError):
             latest = 0
-        return ("good", "running") if time.time() - latest < QUIET_MINUTES * 60 else ("warning", "ended without finishing")
+        if time.time() - latest < QUIET_MINUTES * 60:
+            return "good", "running"
+        # While it waits for a plan limit to reset, nothing is written for hours.
+        waits = any(paused_until(events) + QUIET_MINUTES * 60 > time.time() for events in self.logs(name).values())
+        return ("good", "running") if waits else ("warning", "ended without finishing")
+
+    def logs(self, name):
+        """The events of each department that has started, by its ID."""
+        return {path.stem: list(_objects(_read(path, self.root))) for path in sorted((self.root / "runs" / name / "logs").glob("*.jsonl"))}
+
+    def queued(self, department):
+        """How many files wait in the queue of a department."""
+        for path in self.root.glob("US/*/*/queue.json"):
+            if path.parent.name == department:
+                try:
+                    files = json.loads(_read(path, self.root))["files"]
+                except (ValueError, KeyError, TypeError):
+                    return 0
+                return len(files) if isinstance(files, (list, dict)) else 0
+        return 0
+
+
+def paused_until(events):
+    """When a wait for the plan limit ends, if that is the last thing that a department did. Else 0."""
+    last = events[-1] if events else {}
+    return moment(last.get("at")) + whole(last.get("count")) if last.get("event") == "paused" else 0
 
 
 def current_or(query):
@@ -346,6 +400,78 @@ def overview(archive, _query):
     return "Overview", body, False
 
 
+def doing(archive, department, events):
+    """(what a department is doing now, whether that uses the model, files left in its queue)"""
+    phase, queue = "", 0
+    for event in events:
+        if event.get("event") == "phase":
+            phase = str(event.get("phase"))
+        elif event.get("event") == "queue":
+            queue = whole(event.get("count"))
+        elif event.get("event") == "download":
+            queue = max(0, queue - 1)
+    left = queue if phase == "download" else archive.queued(department)
+    if (until := paused_until(events)) > time.time():
+        return f"Waiting for the plan limit to reset, until {datetime.fromtimestamp(until, timezone.utc):%H:%M} UTC", False, left
+    if events and events[-1].get("event") in ("stop", "left_out"):
+        return "Finishing", False, left
+    if phase == "seed" and any(path.parent.name == department for path in archive.root.glob("US/*/*/memory.json")):
+        return "Reopening pages it knows, to look for new links", False, left
+    return *PHASES.get(phase, ("Starting", False)), left
+
+
+def live(archive, query):
+    """What each department of the latest pull is doing. It reads the logs only, not the manifests."""
+    found = pulls(archive.root)
+    if not found:
+        return "Live", '<section><p class="soft">No pull yet.</p></section>', False
+    name = found[-1]["id"]
+    summary, _, _ = archive.pull(name)
+    kind, state = archive.state(name, summary)
+    running, now, logs = state == "running", time.time(), archive.logs(name)
+    active, ended, tokens, recent, saved = [], [], 0, 0, 0
+    for department, events in logs.items():
+        used = files = 0
+        for event in events:
+            spent = whole(event.get("tokens_in")) + whole(event.get("tokens_out"))
+            used += spent
+            files += event.get("event") == "archived"
+            if spent and now - moment(event.get("at")) < 600:
+                recent += spent
+        tokens, saved = tokens + used, saved + files
+        first, last = (moment(events[0].get("at")), moment(events[-1].get("at"))) if events else (now, now)
+        end = next((event for event in reversed(events) if event.get("event") == "job_finished"), None)
+        if end or not running:
+            result = status(*ENDS.get(str(end.get("reason")), ("warning", str(end.get("reason")).replace("_", " ")))) if end else status("critical", "cut off")
+            ended.append((last, (esc(department), result, files, f"{used:,}", lasting(last - first), archive.queued(department))))
+            continue
+        text, model, left = doing(archive, department, events)
+        quiet = now - max(last, paused_until(events))
+        news = next((event for event in reversed(events) if event.get("event") != "phase"), {})
+        age = "waiting" if quiet < 0 else "just now" if quiet < 60 else f"{lasting(quiet)} ago"
+        active.append((not model, text, (esc(department), esc(text), status("good", "yes") if model else "no", files, left, f"{used:,}", lasting(now - first),
+                                         f"{happened(news)}<br>{outside(news.get('url'))}" if news.get("url") else happened(news), status("warning", age) if quiet > QUIET_MINUTES * 60 else age)))
+    requested = summary.get("departments_requested")
+    requested = [str(item) for item in requested] if isinstance(requested, list) else []
+    waiting = [department for department in requested if department not in logs]
+    total = max(len(requested), len(logs))
+    body = f'<p>{status(kind, state)} <a href="{archive.link("/pull", id=name)}">Pull of {pull_time(name)}</a></p>'
+    if not running:
+        body += '<p class="soft">Nothing is being collected now. This is the latest pull.</p>'
+    body += tiles([("Departments ended", f"{len(ended)} of {total}"), ("Files saved", f"{saved:,}"), ("Model tokens used", f"{tokens:,}"), ("Tokens in the last 10 minutes", f"{recent:,}"), *host_tiles()])
+    if running:
+        active.sort(key=lambda item: item[:2])
+        body += "<section><h2>Working now</h2>" + table(("Department", "What it is doing", "Uses credits|", "Saved#", "In queue#", "Tokens#", "Time|", "Latest event", "When|"), [row for _, _, row in active], "No department at this moment.") + "</section>"
+        if waiting:
+            body += f'<section><h2>Not started yet: {len(waiting)}</h2><p>{", ".join(esc(department) for department in waiting)}</p></section>'
+    if ended:
+        ended.sort(key=lambda item: item[0], reverse=True)
+        body += "<section><h2>Ended</h2>" + table(("Department", "Result", "Saved#", "Tokens#", "Time|", "Left in queue#"), [row for _, row in ended]) + "</section>"
+    if waiting and not running:
+        body += f'<section><h2>Never started: {len(waiting)}</h2><p>{", ".join(esc(department) for department in waiting)}</p></section>'
+    return "Live", body, running
+
+
 def pull_list(archive, _query):
     return "Pulls", f"<section>{pull_rows(archive, pulls(archive.root))}</section>", False
 
@@ -359,7 +485,7 @@ def pull_page(archive, query):
     body = f'<p>{status(kind, state)} <span class="soft">{esc(name)}</span></p>'
     if summary.get("finished_at"):
         body += f'<p class="soft">Finished {when(summary["finished_at"])}, mode {esc(summary.get("mode"))}, work limits {"off" if summary.get("no_limits") else "on"}</p>'
-    tokens = sum(event.get(key) or 0 for _, event in events for key in ("tokens_in", "tokens_out") if isinstance(event.get(key), int))
+    tokens = sum(whole(event.get(key)) for _, event in events for key in ("tokens_in", "tokens_out"))
     body += tiles([("Files saved", len(entries)), ("Looked relevant", totals.get("relevant_discovered", "–")), ("Refused by the site", totals.get("access_denied", "–")),
                    ("Model tokens used", f"{tokens:,}")])
     notes = [f"<li>{status(level, text)}: {', '.join(file_link(archive, entry) for entry in files[:8])}{' and more' if len(files) > 8 else ''}</li>" for level, text, files in concerns(archive, entries)]
@@ -412,7 +538,11 @@ def happened(event):
     elif name == "page":
         text = f"Read a page with {plural(count, 'link')}"
     elif name == "decision":
-        text = f"Model chose {plural(count, 'step')}, {(event.get('tokens_in') or 0) + (event.get('tokens_out') or 0):,} tokens"
+        text = f"The model chose {plural(count, 'step')}, {whole(event.get('tokens_in')) + whole(event.get('tokens_out')):,} tokens"
+    elif name == "download":
+        text = f"Tried a file from the queue: {code.replace('_', ' ')}"
+    elif name == "paused":
+        text = f"The plan limit was reached. Waiting {lasting(whole(count))}"
     else:
         text = " ".join(str(event[key]) for key in ("event", "phase", "status", "reason", "category", "code") if event.get(key)).replace("_", " ")
     bad = re.search(r"http_4|http_5|robots|refused|denied|error|failed|quarantin", f"{name} {code} {event.get('status')}")
@@ -544,7 +674,7 @@ def highlight(text, words):
     return "".join(f"<mark>{esc(part)}</mark>" if number % 2 else esc(part) for number, part in enumerate(parts))
 
 
-PAGES = {"/": overview, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page}
+PAGES = {"/": overview, "/live": live, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page}
 
 
 def render(path, query):
@@ -559,7 +689,7 @@ def render(path, query):
         archive, title, body, refresh, code = None, "Not found", f"<section><p>{esc(problem)}</p></section>", False, 404
     tag = archive.tag if archive else ""
     link = archive.link if archive else (lambda target: target)
-    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/pulls", "Pulls"), ("/files", "Files")))
+    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files")))
     aside = f"<p>{status('warning', f'You are looking at the archive set aside as {tag}.')} <a href='/'>Go to the current one</a></p>" if tag else ""
     again = '<meta http-equiv="refresh" content="10">' if refresh else ""
     live = '<p class="soft">This page updates itself every 10 seconds.</p>' if refresh else ""
