@@ -27,7 +27,8 @@ Changes AWS or can cost money (asks first where it matters)
 
 On the instance, through Systems Manager
   connect                      open a terminal
-  pull-findings police [--checks|--maps]  copy finder results, verification reports or scout maps to this Mac
+  pull-findings police [--checks|--maps|--submissions]  copy finder results, verification reports, scout maps
+                                          or the record of submissions to the Wayback Machine to this Mac
   dashboard [--port <n>]       look at the police archive in your browser, view only
   update <project>             after a commit: deploy, build, test, start and verify in one step
   deploy <project|all> [--ref <commit>] [--no-build]

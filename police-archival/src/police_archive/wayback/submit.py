@@ -4,6 +4,9 @@ One batch job, apart from everything that collects. It reads the archive, holds 
 Internet Archive account, and talks to one address, which is fixed here. It sends addresses only,
 never a file: the Internet Archive fetches each one itself. No model takes part.
 
+Before each submission it looks up the first copy that the Wayback Machine has, and notes that, so
+that the record shows which files were not there before. Without this answer nothing is sent.
+
 The interface is Save Page Now 2. Its documentation is a draft that changes, so an answer that is
 not understood counts as a failure, and several in a row end the run:
 https://docs.google.com/document/d/1Nsv52MvSjbLb2PCpHlat0gkzw0EvtSgpKHu4mk0MnrA
@@ -44,6 +47,7 @@ from police_archive.util import UnsafePathError, iso, read_regular
 
 SAVE = "https://web.archive.org/save"
 STATUS = f"{SAVE}/status"
+INDEX = "https://web.archive.org/cdx/search/cdx"  # Documented, and needs no key.
 SECRET = Path("/run/secrets/internet_archive_key")
 LOG_NAME = "submissions.jsonl"
 MAX_FILE = 256 * 1024 * 1024  # Of our own manifests and lists.
@@ -58,6 +62,8 @@ MAX_TRIES = 3  # In as many runs.
 SHOW_EVERY = 25
 
 SAVED, HAD, FAILED, RETRY = "saved", "already_there", "failed", "try_again"
+SENT = "sent"  # Accepted, without a result yet.
+NONE = "none"  # Instead of the time of the first copy.
 _DONE = frozenset({SAVED, HAD, FAILED})
 # About the account, for today.
 _USED_UP = frozenset({"max-daily-bandwidth"})
@@ -86,6 +92,8 @@ class Item:
     size: int = 0
     changed: bool = False  # An older version was submitted before.
     tries: int = 0
+    before: str | None = None  # The first copy at the time of `checked`, or NONE.
+    checked: str | None = None
 
 
 @dataclass
@@ -96,18 +104,43 @@ class Log:
     last: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.path.exists() and self.path.stat().st_size:
+            with self.path.open("rb+") as handle:
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":  # A crash cut the last line off.
+                    handle.write(b"\n")
         for line in _lines(self.path):
             if isinstance(line.get("url"), str):
                 self.last[stable_url(line["url"])] = line
 
     def write(self, item: Item, status: str, **more: Any) -> None:
-        known = {"sha256": item.sha256, "size": item.size or None, "tries": item.tries or None}
+        known = {"sha256": item.sha256, "size": item.size or None, "tries": item.tries or None,
+                 "changed": item.changed or None, "first_copy_before": item.before,
+                 "looked_up_at": item.checked}
         line = {"at": iso(), "status": status, "url": item.url, "department_id": item.department,
                 "classification": item.kind}
         line |= {key: value for key, value in (known | more).items() if value is not None}
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         self.last[stable_url(item.url)] = line
+
+    def totals(self) -> list[str]:
+        """Of all runs. An address counts once, by its last result."""
+        groups: dict[str, Counter[str]] = defaultdict(Counter)
+        for line in self.last.values():
+            name = str(line.get("status"))
+            if name == SAVED:
+                name = "first" if line.get("first_copy_before") == NONE else "newer"
+            groups[name][str(line.get("classification"))] += 1
+        words = {"first": "were not in the Wayback Machine before, and now are",
+                 "newer": "had an older copy, and now a new one",
+                 HAD: "were already there", FAILED: "failed", RETRY: "to try again",
+                 SENT: "were sent, without a result yet"}
+        return [f"  {sum(groups[key].values())} {word}: " + ", ".join(
+                    f"{count} {kind}" for kind, count in groups[key].most_common())
+                for key, word in words.items() if groups[key]] or ["  nothing yet"]
 
     def bytes_of(self, day: str) -> int:
         return sum(line.get("size") or 0 for line in self.last.values()
@@ -166,15 +199,22 @@ def candidates(archive: Path, categories: Iterable[Category], log: Log) -> list[
             item.tries = before.get("tries", 0) if type(before.get("tries", 0)) is int else 0
             item.changed = bool(item.sha256 and before.get("sha256")
                                 and item.sha256 != before["sha256"])
+            new = item.changed
+            if before.get("status") in (SENT, RETRY) and before.get("changed"):
+                item.changed = True  # The new version did not get there yet.
+            if before.get("status") == SENT or before.get("code") == "no-result":
+                # A copy that is there by now can be the one that was asked for then.
+                item.before, item.checked = before.get("first_copy_before"), before.get(
+                    "looked_up_at")
             done = before.get("status") in _DONE or item.tries >= MAX_TRIES
-            if key in seen or (done and not item.changed):
+            if key in seen or (done and not new):
                 continue
             seen.add(key)
             try:
                 item.url = normalize_url(item.url)
             except PolicyError:
                 continue
-            item.tries = 0 if item.changed else item.tries
+            item.tries = 0 if new else item.tries
             found.append(item)
     return found
 
@@ -191,16 +231,24 @@ def _in_turn(lists: list[list[Item]]) -> list[Item]:
 
 
 class Service:
-    """The two requests that are needed. Every answer is checked before it is used."""
+    """The three requests that are needed. Every answer is checked before it is used."""
 
     def __init__(self, upstream: Upstream, key: str, agent: str, keep_days: int) -> None:
         self._upstream = upstream
         self._keep_days = keep_days
+        self._agent = agent
         self._headers = {
             "Accept": "application/json", "Accept-Encoding": "identity",
             "Authorization": f"LOW {key}", "User-Agent": agent,
             "Content-Type": "application/x-www-form-urlencoded",
         }
+
+    async def first_copy(self, url: str) -> tuple[int, dict[str, str], Any]:
+        """The oldest copy of a page or file, but not of an error."""
+        query = urlencode({"url": url, "output": "json", "fl": "timestamp", "limit": "1",
+                           "filter": "statuscode:200"})
+        return await self._request("GET", f"{INDEX}?{query}", {
+            "Accept-Encoding": "identity", "User-Agent": self._agent})
 
     async def submit(self, item: Item) -> tuple[int, dict[str, str], Any]:
         return await self._post(SAVE, {
@@ -208,7 +256,6 @@ class Service:
             # If it has a copy that is newer than this, that one counts. A file that changed since
             # needs a new one.
             "if_not_archived_within": f"{1 if item.changed else self._keep_days}d",
-            "skip_first_archive": "1",
             "delay_wb_availability": "1",  # Costs them less. The copy shows after about 12 hours.
         })
 
@@ -216,13 +263,17 @@ class Service:
         return await self._post(STATUS, {"job_ids": ",".join(jobs)})
 
     async def _post(self, url: str, form: dict[str, str]) -> tuple[int, dict[str, str], Any]:
+        return await self._request("POST", url, self._headers, urlencode(form).encode())
+
+    async def _request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None = None,
+    ) -> tuple[int, dict[str, str], Any]:
         """Status 0 means that there was no answer."""
         data = bytearray()
         try:
             async with (
                 asyncio.timeout(TIMEOUT),
-                self._upstream.open(
-                    "POST", url, self._headers, TIMEOUT, urlencode(form).encode()) as response,
+                self._upstream.open(method, url, headers, TIMEOUT, body) as response,
             ):
                 async for chunk in response.body:
                     data += chunk
@@ -310,6 +361,17 @@ class Submitter:
 
     async def _submit(self, item: Item) -> float:
         """0 if the item is dealt with, else the seconds after which to try it again."""
+        if item.before is None:
+            status, headers, answer = await self._service.first_copy(item.url)
+            found = _first(answer) if status == 200 else None
+            if found is None:
+                return self._refused(INDEX, headers, f"index_http_{status}")
+            self._refusals[INDEX] = 0
+            item.before, item.checked = found, iso(self._now())
+            oldest = self._now() - timedelta(days=self._rules.keep_days)
+            if found != NONE and _time(found) > oldest and not item.changed:
+                self._note(item, HAD, timestamp=found)
+                return 0
         sent = self._now()
         status, headers, answer = await self._service.submit(item)
         if status == 401:
@@ -322,11 +384,13 @@ class Submitter:
             raise Stop("the Internet Archive takes no more from this account today")
         if status == 200 and "same snapshot" in str(answer.get("message")).lower():
             self._refusals[SAVE] = 0
-            self._note(item, HAD)
+            # There was none at the look before, so this one was made since, for an earlier request.
+            self._note(item, SAVED if item.before == NONE else HAD)
             return 0
         if status == 200 and isinstance(job, str) and re.fullmatch(r"[\w-]{8,100}", job):
             self._refusals[SAVE] = 0
             self._jobs[job] = _Job(item, self._clock(), sent)
+            self._log.write(item, SENT, job_id=job)
             return 0
         if code and code != "user-session-limit":
             self._refusals[SAVE] = 0
@@ -357,7 +421,7 @@ class Submitter:
             if not isinstance(result, dict) or result.get("job_id") not in self._jobs:
                 continue
             if result.get("status") == "success":
-                self._success(self._jobs.pop(result["job_id"]), str(result.get("timestamp")))
+                self._success(self._jobs.pop(result["job_id"]), result)
             elif result.get("status") == "error":
                 self._judge(self._jobs.pop(result["job_id"]).item, _code(result) or "unknown")
         for name, job in list(self._jobs.items()):
@@ -365,13 +429,19 @@ class Submitter:
                 del self._jobs[name]
                 self._judge(job.item, "no-result")
 
-    def _success(self, job: _Job, stamp: str) -> None:
+    def _success(self, job: _Job, result: dict[str, Any]) -> None:
+        stamp = str(result.get("timestamp"))
         self._host_refusals[host_of(job.item.url)] = 0
         if not re.fullmatch(r"\d{14}", stamp):
             return self._judge(job.item, "no-timestamp")
-        taken = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
-        status = HAD if taken < job.sent - timedelta(minutes=10) else SAVED
-        self._note(job.item, status, timestamp=stamp)
+        item, since = job.item, job.sent
+        if item.before == NONE and item.checked:  # Earlier than `sent` if an earlier run asked.
+            since = datetime.fromisoformat(item.checked)
+        status = HAD if _time(stamp) < since - timedelta(minutes=10) else SAVED
+        # Not documented, but a second witness if it is there.
+        first = result.get("first_archive")
+        self._note(item, status, timestamp=stamp,
+                   first_archive=first if isinstance(first, bool) else None)
 
     def _judge(self, item: Item, code: str) -> None:
         self.codes[code] += 1
@@ -384,18 +454,35 @@ class Submitter:
 
     def _note(self, item: Item, status: str, **more: Any) -> None:
         self._log.write(item, status, **more)
-        self.counts[status] += 1
+        self.counts["first" if status == SAVED and item.before == NONE else status] += 1
         if sum(self.counts.values()) - self._shown >= SHOW_EVERY:
             self._shown = sum(self.counts.values())
             print(self.summary(), flush=True)
 
     def summary(self) -> str:
-        words = {SAVED: "new in the Wayback Machine", HAD: "were already there",
+        words = {"first": "are there for the first time", SAVED: "have a newer copy",
+                 HAD: "were already there",
                  FAILED: "failed", RETRY: "to try again", "skipped": "skipped for now"}
         text = ", ".join(f"{self.counts[key]} {word}" for key, word in words.items()
                          if self.counts[key]) or "nothing yet"
         codes = ", ".join(f"{count} {code}" for code, count in self.codes.most_common(6))
         return f"{iso()} {text}" + (f" ({codes})" if codes else "")
+
+
+def _time(stamp: str) -> datetime:
+    return datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+
+
+def _first(answer: Any) -> str | None:
+    """The time in [["timestamp"], ["20020120142510"]], NONE for [], or None if it is neither."""
+    if answer == []:
+        return NONE
+    try:
+        header, row = answer
+        _time(row[0])
+        return str(row[0]) if header == ["timestamp"] else None
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
 
 
 def _code(answer: dict[str, Any]) -> str:
@@ -446,6 +533,7 @@ def main(argv: list[str] | None = None) -> None:
         or "none"))
     print(f"{sum(item.size for item in items) / 1e9:.1f} GB, and "
           f"{sum(item.sha256 is None for item in items)} of unknown size", flush=True)
+    print("\n".join(["All runs so far:", *log.totals()]), flush=True)
     items = items[: args.limit] if args.limit is not None else items
     if not args.live:
         print("nothing was sent. Add --live to submit")
@@ -460,7 +548,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"submission ended early: {exc}")
     except KeyboardInterrupt:
         print("submission interrupted. The next run goes on")
-    print(submitter.summary(), flush=True)
+    print("\n".join([submitter.summary(), "All runs so far:", *log.totals()]), flush=True)
 
 
 if __name__ == "__main__":

@@ -165,6 +165,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | E | `sudo archival wayback police -- --live` | [Submit public addresses to the Wayback Machine](../police-archival/docs/wayback.md). May run beside a collection |
 | M | `./infra pull-findings police --checks` | Download verification reports to `police-archival/data/verifications/` |
 | M | `./infra pull-findings police --maps` | Download the scout's maps to `police-archival/data/maps/`. A later map replaces an earlier one |
+| M | `./infra pull-findings police --submissions` | Download the record of submissions to the Wayback Machine to `police-archival/data/wayback/`. Replaces your copy only if it continues it |
 | E | `sudo archival findings police [name]` | Lists what these two left, or prints one file |
 | E | `sudo archival stop-jobs` | Ends collections cleanly |
 | E | `sudo archival collect <project> --then-stop -- <options>` | Also stops the instance, 5 minutes after the last job is done. For `scout` and `find` too |

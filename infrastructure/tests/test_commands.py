@@ -308,6 +308,9 @@ class RemoteTests(Commands):
         text = self.infra("pull-findings", "police", "--maps", answers=ready(ssm__start_session=["FINDER 0\nEND-FINDER\n"]))
         self.assertIn("police-archival/data/maps", text)
         self.assertIn("/srv/archival/police/archive/maps", self.sandbox.requests()[-1]["arguments"][-1])
+        text = self.infra("pull-findings", "police", "--submissions", answers=ready(ssm__start_session=["FINDER 0\nEND-FINDER\n"]))
+        self.assertIn("police-archival/data/wayback", text)
+        self.assertIn("/srv/archival/police/wayback", self.sandbox.requests()[-1]["arguments"][-1])
         self.assertIn("no finder output", self.infra("pull-findings", "police", code=1, answers=ready(ssm__start_session=["session ended"])))
 
     def test_arguments(self):

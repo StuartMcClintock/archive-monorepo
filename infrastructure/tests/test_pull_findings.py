@@ -116,3 +116,28 @@ class FinderTransfer(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pull(**wrong)
         self.assertIn("2026-12-29", target.read_text())
+
+    def test_the_record_of_submissions_only_grows(self):
+        self.file.unlink()
+        file, target = self.source / "submissions.jsonl", self.destination / "submissions.jsonl"
+        lines = [json.dumps({"url": f"https://example.org/{n}", "status": status, "first_copy_before": before}) + "\n"
+                 for n, status, before in ((1, "sent", "none"), (1, "saved", "none"), (2, "saved", "20200101000000"), (3, "already_there", "20200101000000"))]
+
+        def pull(text):
+            file.write_text(text)
+            args = shlex.split(json.loads(pull_findings.parameters("submissions"))["command"][0])
+            self.assertEqual(args[-3], "/srv/archival/police/wayback")
+            args[-3] = str(self.source)
+            data = subprocess.run([sys.executable, *args[3:]], capture_output=True, check=True).stdout
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                pull_findings.receive(io.BytesIO(data), self.destination, "submissions")
+            return out.getvalue()
+
+        self.assertIn("1 addresses, 1 of them not", pull("".join(lines[:2])))
+        self.assertIn("1 replaced by a newer record", pull("".join(lines[:2]) + '{"cut o\n' + lines[2] + lines[3]))
+        self.assertIn("3 addresses, 1 of them not", pull(file.read_text()))
+        before = target.read_bytes()
+        for wrong in ("".join(lines[1:]), lines[0], ""):   # something is missing from the start or the end
+            with self.assertRaisesRegex(ValueError, "local copy differs"):
+                pull(wrong)
+        self.assertEqual(target.read_bytes(), before)
