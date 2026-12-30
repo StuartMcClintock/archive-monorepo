@@ -16,6 +16,9 @@ from typing import Any
 CHUNK = 1024 * 1024
 
 
+COLLECTING_NAME = ".collecting"  # In the archive.
+
+
 class UnsafePathError(ValueError):
     """A path escaped its root, or was not a plain regular file."""
 

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import tempfile
 import unittest
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,9 +19,10 @@ from urllib.parse import parse_qs, urlsplit
 from police_archive.config import ConfigError, WaybackSettings
 from police_archive.models import Category, Classification
 from police_archive.network.connector import UpstreamError, UpstreamResponse
+from police_archive.orchestration.runner import shown_as_collecting
 from police_archive.wayback import submit
 from police_archive.wayback.submit import (
-    INDEX, SAVE, STATUS, Log, Service, Stop, Submitter, candidates,
+    INDEX, SAVE, STATUS, Log, Service, Source, Stop, Submitter, candidates, is_collecting,
 )
 
 KEY = "Synthetic1234567:Secret1234567890"
@@ -143,16 +145,24 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                 handle.write(json.dumps({"source_url": url, "classification": kind, "size": 1000,
                                          "sha256": "a" * 64, "version": 1} | more) + "\n")
 
-    async def submit(self, *categories: Category) -> Submitter:
+    async def submit(self, *categories: Category, since: float = 0, until: float | None = None,
+                     events: dict[float, Callable[[], None]] | None = None) -> Submitter:
+        """With `until`, a collection runs beside it from `since` up to then."""
+        coming = dict(events or {})
+
         async def sleep(seconds: float) -> None:
             self.time += seconds
+            for when in [when for when in coming if when <= self.time]:
+                coming.pop(when)()
         self.log = Log(self.log.path)
         kinds = {kind for kind in Classification if kind.category in (categories or MEETINGS)}
         items = candidates(self.archive, kinds, self.log)
         service = Service(self.fake, KEY, "police-archive/0.1", self.rules.keep_days)
         submitter = Submitter(service, self.log, self.rules, sleep=sleep, now=self.now,
                               clock=lambda: self.time)
-        await submitter.run(items)
+        source = None if until is None else Source(
+            lambda: candidates(self.archive, kinds, self.log), lambda: since <= self.time < until)
+        await submitter.run(items, source)
         return submitter
 
     def sent(self) -> list[str]:
@@ -213,6 +223,92 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.time += 86_400
         await self.submit()
         self.assertEqual(len(self.statuses()), 5)
+
+    async def test_what_a_collection_finds_meanwhile_is_submitted_too(self) -> None:
+        self.saved("a-pd", ("https://a.example/first", "meeting_minutes"))
+
+        def find(name: str) -> Callable[[], None]:
+            return lambda: self.saved("a-pd", (f"https://a.example/{name}", "meeting_minutes"))
+        # The last one is saved right before the collection ends.
+        await self.submit(until=20_000, events={5_000: find("second"), 19_990: find("last")})
+        self.assertEqual(self.sent(), ["first", "second", "last"])  # Each of them once.
+        self.assertEqual(self.fake.looked, [form["url"] for form in self.fake.forms])
+        self.assertLess(self.fake.at[1], 5_000 + 700)
+        self.assertLess(self.time, 20_000 + 2_000)  # It does not keep the server on for long.
+
+    async def test_a_collection_that_starts_a_little_later_counts_from_its_end(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        await self.submit(since=500, until=5_000, events={4_990: lambda: self.saved(
+            "a-pd", ("https://a.example/last", "meeting_minutes"))})
+        self.assertEqual(self.sent(), ["f", "last"])
+
+    async def test_a_website_that_refuses_does_not_keep_the_run_alive(self) -> None:
+        self.rules = WaybackSettings(captures_per_minute=1, max_active=1)
+        names = [f"https://a.example/{n}" for n in range(8)]
+        self.saved("a-pd", *((name, "meeting_minutes") for name in names))
+        self.fake.answers = dict.fromkeys(names, "no-access")
+        submitter = await self.submit(until=0)
+        self.assertEqual((len(self.sent()), submitter.counts["skipped"]), (5, 3))
+        self.assertLess(self.time, 2_400)
+
+    async def test_it_does_not_wait_for_a_collection_that_is_not_there(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        await self.submit(until=0)
+        self.assertEqual(self.statuses(), {"f": "saved"})
+        self.assertLess(self.time, 1_200)
+
+    async def test_what_has_an_answer_is_not_tried_again_in_the_same_run(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.answers = {"https://a.example/f": "read-timeout"}
+        await self.submit(until=10_000)
+        self.assertEqual((self.sent(), self.statuses()), (["f"], {"f": "try_again"}))
+
+    async def test_a_run_waits_for_the_next_day(self) -> None:
+        self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(5)),
+                   size=1_500_000_000)
+        await self.submit(until=0)
+        self.assertEqual(self.sent(), list("01234"))
+        self.assertLess(self.fake.at[2], 3_600)
+        self.assertTrue(43_200 < self.fake.at[3] < 43_200 + 600)  # The test starts at noon.
+        self.assertIn("waiting for 12.1 hours: today's share is used up", self.said.getvalue())
+
+    async def test_an_account_that_is_used_up_waits_too(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.answers = {"https://a.example/f": "max-daily-bandwidth"}
+        await self.submit(until=0, events={40_000: self.fake.answers.clear})
+        self.assertEqual((self.sent(), self.statuses()), (["f", "f"], {"f": "saved"}))
+        self.assertGreater(self.fake.at[1], 43_200)
+
+    async def test_a_service_that_is_down_is_worth_a_wait_only_beside_a_collection(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.refuse = [(503, {}, b"")] * 6
+        await self.submit(until=50_000)
+        self.assertEqual(self.statuses(), {"f": "saved"})
+        self.saved("a-pd", ("https://a.example/g", "meeting_minutes"))
+        self.fake.refuse = [(503, {}, b"")] * 6
+        with self.assertRaisesRegex(Stop, "in a row"):
+            await self.submit(until=0)
+        self.fake.refuse = [(401, {}, b"{}")]
+        with self.assertRaisesRegex(Stop, "refuses the key"):  # Waiting would not help.
+            await self.submit(until=self.time + 50_000)
+
+    async def test_results_that_do_not_come_are_asked_for_later(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.refuse_status = 8
+        early: list[dict[str, str]] = []
+        await self.submit(until=50_000, events={3 * 3_600: lambda: early.append(self.statuses())})
+        self.assertEqual(early, [{"f": "sent"}])  # An hour after the 6th, the 7th and the 8th.
+        self.assertEqual((self.sent(), self.statuses()), (["f"], {"f": "saved"}))
+
+    def test_a_running_collection_is_seen_without_disturbing_it(self) -> None:
+        self.assertFalse(is_collecting(self.archive))
+        with shown_as_collecting(self.archive):
+            self.assertTrue(is_collecting(self.archive))
+        self.assertFalse(is_collecting(self.archive))  # Though the file is still there.
+        with (self.archive / ".collecting").open() as look:
+            fcntl.flock(look, fcntl.LOCK_SH)
+            with shown_as_collecting(self.archive):
+                self.assertTrue(is_collecting(self.archive))
 
     async def test_each_answer_is_noted(self) -> None:
         names = ("new", "had", "same", "not-found", "read-timeout", "strange-code", "pending")
@@ -394,6 +490,27 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                           self.said.getvalue())
             with self.assertRaisesRegex(SystemExit, "live operation is disabled"):
                 submit.main(["--live"])
+
+        followed = []
+
+        class Runs:
+            def __init__(self, *_: Any) -> None:
+                pass
+
+            async def run(self, items: list[Any], source: Source | None) -> None:
+                followed.append((len(items), source and len(source.items())))
+
+            def summary(self) -> str:
+                return "summary"
+        with mock.patch.object(submit, "load_settings", lambda _: settings), \
+                mock.patch.multiple(submit, Path=inside, Submitter=Runs, load_key=lambda: KEY,
+                                    require_live_opt_in=lambda _: None, Service=mock.Mock(),
+                                    container_problems=list, forbidden_credentials=lambda _: [],
+                                    attestation_problems=lambda _: []):
+            settings.run.user_agent = "police-archive/0.1"
+            submit.main(["--live"])
+            submit.main(["--live", "--limit", "1"])
+        self.assertEqual(followed, [(1, 1), (1, None)])  # A trial stays a trial.
 
 
 if __name__ == "__main__":

@@ -16,7 +16,13 @@ from police_archive.models import Category, DepartmentResult, OutcomeStatus
 from police_archive.orchestration.job import Dependencies, JobContext, JobReport, run_department
 from police_archive.storage.index import ArchiveIndex
 from police_archive.storage.quarantine import ByteBudget, Quarantine, directory_bytes
-from police_archive.util import atomic_write_json, atomic_write_text, iso, new_run_id
+from police_archive.util import (
+    COLLECTING_NAME,
+    atomic_write_json,
+    atomic_write_text,
+    iso,
+    new_run_id,
+)
 
 INDEX_NAME = "archive-index.sqlite"
 
@@ -40,6 +46,19 @@ def run_lock(staging_dir: Path) -> Iterator[None]:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise RunLockedError("another collection run holds the archive lock") from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def shown_as_collecting(root: Path) -> Iterator[None]:
+    """Lets a job that can only read the archive see that a collection is running. Shared, so that
+    its look can never refuse a run. The kernel releases this too if the process dies."""
+    root.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(root / COLLECTING_NAME, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
         yield
     finally:
         os.close(descriptor)
@@ -100,7 +119,8 @@ async def run_collection(
                 no_limits=no_limits,
                 categories=wanted,
             )
-            reports = await _run_pool(context, departments, count)
+            with shown_as_collecting(root):
+                reports = await _run_pool(context, departments, count)
         finally:
             index.close()
         summary = header | _summarize(reports) | {"llm": dependencies.model.report()}
@@ -157,7 +177,8 @@ def _summarize(reports: list[tuple[str, JobReport | str]]) -> dict[str, Any]:
         "finished_at": iso(),
         "totals": {
             name: totals.get(name, 0)
-            for name in ("relevant_discovered", *(item.value for item in OutcomeStatus))
+            for name in ("relevant_discovered", *(item.value for item in OutcomeStatus),
+                         "addresses_noted")
         },
         "departments": departments,
     }

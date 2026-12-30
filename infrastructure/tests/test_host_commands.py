@@ -131,7 +131,7 @@ class HostCommandTests(unittest.TestCase):
         (vendor / "claude").unlink()
         self.assertIn("vendor/claude is missing", self.build())
 
-    def job(self, function, project="police", running=(), services=("gateway",), model=None, arguments=(), then_stop=False):
+    def job(self, function, project="police", running=(), services=("gateway",), model=None, arguments=(), then_stop=False, no_wayback=False, live=True):
         """The services count as running, and `running` are the jobs beside them."""
         ready = dict.fromkeys(("built", "tested", "verified", "authorized"), True)
         with mock.patch.multiple(self.host, project_states=lambda project: ready, uptime=lambda: 0, read_deadline=lambda: None,
@@ -140,7 +140,7 @@ class HostCommandTests(unittest.TestCase):
                                  settings=lambda: {"MAX_RUNTIME_MINUTES": 120, "MAX_EXTENDED_RUNTIME_MINUTES": 240, "STOP_GRACE_MINUTES": 5}):
             self.composed.clear()
             self.extra.clear()
-            self.call(function, project=project, alongside=False, arguments=[*arguments, "--live"], model=model, then_stop=then_stop)
+            self.said = self.call(function, project=project, alongside=False, arguments=[*arguments, *["--live"] * live], model=model, then_stop=then_stop, no_wayback=no_wayback)
         return [argument for argument in self.composed[-1] if not str(argument).startswith("archival-job-")]
 
     def test_each_job_runs_in_its_own_container(self):
@@ -260,6 +260,26 @@ class HostCommandTests(unittest.TestCase):
         self.job(self.host.collect, running=[submitting], services=("police-archive-gateway-1", "police-archive-llm-anthropic-cli-1"))
         with self.assertRaisesRegex(Refused, "already running"):
             self.job(self.host.collect, running=[submitting, collecting])
+
+    def test_a_collection_starts_the_wayback_job(self):
+        self.models(MODELS)
+        services = ("police-archive-gateway-1", "police-archive-llm-anthropic-cli-1")
+
+        def started(**more):
+            self.job(self.host.collect, services=services, **more)
+            return [list(command[8:]) for command in self.composed if "run" in command]
+        self.assertEqual([command[0] for command in started()], ["collector"])   # no key: the collection runs all the same
+        self.assertIn("nothing is submitted to the Wayback Machine: no key", self.said)
+        (self.host.CONFIG / "police/secrets").mkdir()
+        (self.host.CONFIG / "police/secrets/internet_archive_key").write_text("synthetic")
+        both = started(arguments=["--department", "x-pd"], then_stop=True)
+        self.assertEqual(both[1], ["wayback", "police_archive.wayback.submit", "--live"])   # nothing meant for the collector
+        self.assertEqual(len(both), 2)
+        self.assertEqual(len(started(no_wayback=True)), 1)
+        self.assertEqual(len(started(live=False)), 1)
+        running = {"Labels": "com.docker.compose.project=police-archive,com.docker.compose.service=wayback"}
+        self.assertEqual(len(started(running=[running])), 1)
+        self.assertIn("running already", self.said)
 
     def test_a_short_submission_shows_its_result(self):
         answers = lambda *command, **k: mock.Mock(stdout="3 addresses\nnothing was sent. Add --live" if command[1] == "logs" else "Exited (0) 1 second ago", stderr="")

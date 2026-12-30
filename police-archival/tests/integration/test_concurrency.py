@@ -18,6 +18,7 @@ from police_archive.gateway.app import create_app
 from police_archive.gateway.core import GatewayCore
 from police_archive.network.throttle import HostThrottle
 from police_archive.orchestration.runner import RunLockedError, run_collection, run_lock
+from police_archive.wayback.submit import is_collecting
 from tests.support.fakes import (
     ALPHAVILLE,
     BETATOWN,
@@ -136,6 +137,7 @@ class IsolationTests(OfflineCase):
             await run_collection(self.configuration, [], Mode.BACKFILL, self.dependencies())
 
         async def interrupt(observation: str) -> None:
+            self.assertTrue(is_collecting(self.archive))  # The Wayback job looks for this.
             raise asyncio.CancelledError
 
         self.model.decide = interrupt
@@ -149,6 +151,7 @@ class IsolationTests(OfflineCase):
             )
         summary = json.loads((self.archive / "runs/interrupted-run/summary.json").read_text())
         self.assertEqual(summary["status"], "running")
+        self.assertFalse(is_collecting(self.archive))
 
 
 class RealServerTests(OfflineCase):

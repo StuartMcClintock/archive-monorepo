@@ -384,6 +384,19 @@ def test(args):
 def collect(args):
     """Start a real collection in the background. It keeps running when you disconnect, until the automatic stop."""
     start_job(args, "job_service", "collect")
+    if args.project == "police" and "--live" in args.arguments and not args.no_wayback:
+        submit_alongside()
+
+
+def submit_alongside():
+    """What a collection finds goes to the Wayback Machine meanwhile. A problem there never harms the collection."""
+    if any(_label(item, "service") == "wayback" for item in containers(jobs=True)):
+        print("the Wayback job is running already, and submits what is found")
+        return
+    try:
+        wayback(argparse.Namespace(project="police", arguments=["--live"], alongside=True, then_stop=False))
+    except Refused as problem:
+        print(f"the collection is running, but nothing is submitted to the Wayback Machine: {problem}")
 
 
 def scout(args):
@@ -936,6 +949,8 @@ def main():
     for name, handler in (("up", up), ("collect", collect), ("scout", scout), ("find", find)):   # all but up pass everything after "--" to the application
         command = add(name, handler)
         command.add_argument("--alongside", action="store_true", help="although the other project is running")
+        if name == "collect":
+            command.add_argument("--no-wayback", action="store_true", help="police: do not submit what is found to the Wayback Machine meanwhile")
         if name != "up":
             command.add_argument("--then-stop", action="store_true", help="stop the instance when the job is done, however it ends")
             command.add_argument("--model", metavar="name", help='police: a name from "archival models", for this run only')

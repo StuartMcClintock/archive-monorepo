@@ -162,7 +162,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | E | `sudo archival scout police -- <options>` | Maps where departments publish records, in the background. Contacts real websites, and reads a few files without keeping them |
 | E | `sudo archival find police -- <options>` | Searches the web for missing department websites, in the background. `--search free` uses the free searches in turn, and `--search <name>` one of them |
 | E | `sudo archival check-findings police -- --live --workers 4` | Verify finder homepages from an isolated container, without search or model keys |
-| E | `sudo archival wayback police -- --live` | [Submit public addresses to the Wayback Machine](../police-archival/docs/wayback.md). May run beside a collection |
+| E | `sudo archival wayback police -- --live` | [Submit public addresses to the Wayback Machine](../police-archival/docs/wayback.md). A collection starts this by itself, unless you add `--no-wayback` before `--` |
 | M | `./infra pull-findings police --checks` | Download verification reports to `police-archival/data/verifications/` |
 | M | `./infra pull-findings police --maps` | Download the scout's maps to `police-archival/data/maps/`. A later map replaces an earlier one |
 | M | `./infra pull-findings police --submissions` | Download the record of submissions to the Wayback Machine to `police-archival/data/wayback/`. Replaces your copy only if it continues it |
