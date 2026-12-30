@@ -301,7 +301,7 @@ class DashboardTests(unittest.TestCase):
             return ago, "phase", {"phase": name}
 
         def row(text, department):
-            return re.sub(r"<[^>]+>", "|", re.search(rf"<tr><td[^>]*>{department}</td>.*?</tr>", text)[0])
+            return re.sub(r"<[^>]+>", "|", re.search(rf"<tr><td[^>]*><a [^>]*>{department}</a></td>.*?</tr>", text)[0])
 
         spent = {"count": 2, "tokens_in": 1000, "tokens_out": 234}
         log("exploring", (3000, "decision", spent), phase(65, "decide"), (61, "decision", spent), phase(60, "act"), queue=7)
@@ -324,7 +324,7 @@ class DashboardTests(unittest.TestCase):
                                       "opening": ("Opening its starting pages",), "silent": ("Exploring", "15 min ago"), "strange": ("Starting",), "done": ("reached its time limit", "|3|", "1 h 0 min")}.items():
                 for part in parts:
                     self.assertIn(part, row(text, department))
-            self.assertLess(text.index("<td class=\"\">exploring"), text.index("<td class=\"\">loading"))
+            self.assertLess(text.index(">exploring</a>"), text.index(">loading</a>"))
 
             # While it waits for the plan limit, nothing is written. That is not the end of the run.
             log("exploring", phase(4000, "decide"), (4000, "paused", {"count": 9000}), queue=0)
@@ -341,6 +341,60 @@ class DashboardTests(unittest.TestCase):
             self.assertNotIn("http-equiv", text)
             self.assertIn("cut off", row(text, "exploring"))
             self.assertIn("Never started: 3", text)
+
+    def test_how_one_agent_works(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve() / "police"
+        base.mkdir()
+        build(base)
+        run, place, site = base / "archive/runs" / PULL, base / "archive/US/CA/x-pd", "https://pd.example/"
+        (run / "summary.json").write_text('{"status": "running"}')
+        events = [
+            ("phase", {"phase": "seed"}), ("page", {"url": site, "count": 4}), ("phase", {"phase": "decide"}), ("decision", {"count": 3, "tokens_in": 5000, "tokens_out": 100}), ("phase", {"phase": "act"}),
+            ("skipped", {"url": site + "form.pdf", "reason": "not_a_record"}), ("skipped", {"url": "javascript:alert(1)", "reason": EVIL}), ("tool", {"tool": "skip_links", "code": "2 skipped:not_a_record"}),
+            ("tool", {"tool": "download_series", "code": "8 queued, 2 access_denied:robots_disallowed"}), ("tool", {"tool": "download_document", "code": "queued"}),
+            *[("resource", {"url": f"{site}no{number}.pdf", "status": "access_denied", "code": "robots_disallowed"}) for number in range(5)], ("tool_refused", {"code": "invalid arguments: summary"}),
+            ("phase", {"phase": "decide"}), ("llm_error", {"category": "timeout"}), ("decision", {"tokens_in": 70, "tokens_out": 7}), ("phase", {"phase": "act"}), ("tool", {"tool": "finish_collection", "code": "finished"}),
+            ("phase", {"phase": "download"}), ("queue", {"count": 3}), ("archived", {"url": site + "files/1", "bytes": 9, "version_id": "d1-v001"}), ("download", {"code": "collected:new_document"})]
+        start = int(time.time()) - 100
+        (run / "logs/x-pd.jsonl").write_text("".join(json.dumps({"at": datetime.fromtimestamp(start + number * 3, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "event": event, **more}) + "\n"
+                                                     for number, (event, more) in enumerate(events)))
+        (place / "queue.json").write_text(json.dumps({"files": [{"url": site + "a.pdf", "label": EVIL, "classification": "meeting_minutes", "day": "2026-01-02"}, 7]}))
+        (place / "left-out.json").write_text(json.dumps({"files": {"a": {"url": site + "b.pdf", "label": "Agenda", "why": "its_meeting_has_minutes"}, "b": None}}))
+        (place / "sources.json").write_text(json.dumps({"pending_domains": {"files.example": {"example_url": "https://files.example/x", "reason": EVIL}}}))
+        address = f"/department?pull={PULL}&id=x-pd"
+        with mock.patch.object(dashboard, "BASE", base):
+            pages = {}
+            for view in ("steps", "queue", "skipped", "problems", "saved"):
+                pages[view] = self.page(f"{address}&view={view}")
+                self.assertEqual(Checker(pages[view]).active, [])
+                self.assertIn('http-equiv="refresh"', pages[view])
+            for view, parts in {
+                "steps": ("Turn 1 of the model · chose 9 files, skipped 2 links (1 not a record", "6 problems · 5,100 tokens, 3 s to answer", "Turn 2 of the model · 1 problem · 77 tokens, 6 s", "Downloading its queue", "saved 1 file", "Opening its starting pages", "read 1 page"),
+                "queue": ("meeting minutes", "2026-01-02", "a.pdf"), "skipped": ("not a record", "form.pdf", "its meeting has minutes", "Left out by your rules: 1"),
+                "problems": ("refused by the site (robots disallowed)", "no4.pdf", "not possible: invalid arguments: summary", "did not answer: timeout", "files.example"), "saved": ("Calls for service 2025-01",)}.items():
+                for part in parts:
+                    self.assertIn(part, pages[view])
+            self.assertNotIn("no0.pdf", pages["problems"])   # Only the newest examples.
+            self.assertNotIn("Calls for service 2025-02", pages["saved"])
+
+            with open(run / "logs/x-pd.jsonl", "a") as log:
+                log.write(json.dumps({"at": "2026-12-30T07:00:00Z", "event": "phase", "phase": "decide"}))
+            self.assertIn("Waiting for the model · nothing new", self.page(address))
+            text = self.page(address + "&still=1")
+            self.assertNotIn("http-equiv", text)
+            self.assertTrue(all("still=1" in link for link in Checker(text).links if "view=queue" in link))
+            self.assertIn("refused by the site", self.page("/live?view=problems"))
+            row = re.search(r"<tr><td class=\"d\">\d\d-\d\d \d\d:\d0.*?</tr>", self.page("/live?view=pace"))[0]
+            self.assertRegex(re.sub("<[^>]+>+", "|", row), r"\|[\d,]+\|")
+            for wrong in (f"/department?pull={PULL}&id=../x-pd", f"/department?pull={PULL}", "/department?id=x-pd", "/live?pull=../runs"):
+                self.page(wrong, 404)
+            for name in ("queue.json", "left-out.json", "sources.json"):
+                for damaged in ("{", "[]", '{"files": 5, "pending_domains": 5}'):
+                    (place / name).write_text(damaged)
+                    for view in pages:
+                        self.page(f"{address}&view={view}")
 
 
 if __name__ == "__main__":

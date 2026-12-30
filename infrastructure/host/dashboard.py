@@ -57,6 +57,7 @@ form{display:flex;gap:10px;flex-wrap:wrap;align-items:end}label{font-size:13px;c
 input,select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 9px}input[type=search]{width:280px;max-width:80vw}
 button,.button{background:var(--full);color:var(--on-full);border:0;border-radius:6px;padding:8px 14px;text-decoration:none;display:inline-block;cursor:pointer}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px/1.5 ui-monospace,monospace}mark{background:var(--mark);color:inherit}ul{margin:6px 0;padding-left:20px}
+.tabs{display:flex;gap:18px;flex-wrap:wrap;margin:18px 0 0}details{border-top:1px solid var(--line);padding:8px 0}summary{cursor:pointer}details li{margin:4px 0;overflow-wrap:anywhere}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 """
 TEXT_STATUS = {"extracted": ("good", "readable"), "native_machine_readable": ("good", "readable"), "unsupported": ("warning", "no text found"), "failed": ("critical", "could not be read")}
@@ -245,20 +246,27 @@ class Archive:
         waits = any(paused_until(events) + QUIET_MINUTES * 60 > time.time() for events in self.logs(name).values())
         return ("good", "running") if waits else ("warning", "ended without finishing")
 
-    def logs(self, name):
+    def logs(self, name, only=None):
         """The events of each department that has started, by its ID."""
-        return {path.stem: list(_objects(_read(path, self.root))) for path in sorted((self.root / "runs" / name / "logs").glob("*.jsonl"))}
+        return {path.stem: list(_objects(_read(path, self.root))) for path in sorted((self.root / "runs" / name / "logs").glob("*.jsonl")) if only in (None, path.stem)}
 
-    def queued(self, department):
-        """How many files wait in the queue of a department."""
-        for path in self.root.glob("US/*/*/queue.json"):
+    def beside(self, department, name, key):
+        """One list or table from a file that the collector keeps for a department, such as its queue."""
+        for path in self.root.glob(f"US/*/*/{name}"):
             if path.parent.name == department:
                 try:
-                    files = json.loads(_read(path, self.root))["files"]
+                    value = json.loads(_read(path, self.root))[key]
                 except (ValueError, KeyError, TypeError):
-                    return 0
-                return len(files) if isinstance(files, (list, dict)) else 0
-        return 0
+                    return {}
+                return value if isinstance(value, (list, dict)) else {}
+        return {}
+
+    def queued(self, department):
+        return len(self.beside(department, "queue.json", "files"))
+
+    def of(self, department):
+        """The files of one department, without reading the manifests of all others."""
+        return [entry for path in sorted(self.root.glob("US/*/*/*/manifest.jsonl")) if path.parent.parent.name == department for entry in _objects(_read(path, self.root))]
 
 
 def paused_until(events):
@@ -420,56 +428,253 @@ def doing(archive, department, events):
     return *PHASES.get(phase, ("Starting", False)), left
 
 
+def tabs(archive, path, query, options):
+    """Links to the views of a page: (value, name). The first is the default."""
+    chosen = query.get("view") if query.get("view") in [value for value, _ in options] else options[0][0]
+    kept = {key: query.get(key) for key in ("pull", "id", "still")}
+    links = " ".join(f"<b>{name}</b>" if value == chosen else f'<a href="{archive.link(path, **kept, view=value)}">{name}</a>' for value, name in options)
+    return chosen, f'<p class="tabs">{links}</p>'
+
+
+def spent(event):
+    return whole(event.get("tokens_in")) + whole(event.get("tokens_out"))
+
+
+def ending(events):
+    """The event that ended a department, or nothing."""
+    return next((event for event in reversed(events) if event.get("event") == "job_finished"), None)
+
+
+def result(end):
+    if not end:
+        return status("critical", "cut off")
+    return status(*ENDS.get(str(end.get("reason")), ("warning", str(end.get("reason")).replace("_", " "))))
+
+
+def department_link(archive, pull, department, view=""):
+    return f'<a href="{archive.link("/department", pull=pull, id=department, view=view)}">{esc(department)}</a>'
+
+
 def live(archive, query):
-    """What each department of the latest pull is doing. It reads the logs only, not the manifests."""
+    """What each department of a pull is doing, by default of the latest. It reads the logs only, not the manifests."""
     found = pulls(archive.root)
     if not found:
         return "Live", '<section><p class="soft">No pull yet.</p></section>', False
-    name = found[-1]["id"]
+    name = query.get("pull") or found[-1]["id"]
     summary, _, _ = archive.pull(name)
     kind, state = archive.state(name, summary)
     running, now, logs = state == "running", time.time(), archive.logs(name)
-    active, ended, tokens, recent, saved = [], [], 0, 0, 0
-    for department, events in logs.items():
-        used = files = 0
-        for event in events:
-            spent = whole(event.get("tokens_in")) + whole(event.get("tokens_out"))
-            used += spent
-            files += event.get("event") == "archived"
-            if spent and now - moment(event.get("at")) < 600:
-                recent += spent
-        tokens, saved = tokens + used, saved + files
-        first, last = (moment(events[0].get("at")), moment(events[-1].get("at"))) if events else (now, now)
-        end = next((event for event in reversed(events) if event.get("event") == "job_finished"), None)
-        if end or not running:
-            result = status(*ENDS.get(str(end.get("reason")), ("warning", str(end.get("reason")).replace("_", " ")))) if end else status("critical", "cut off")
-            ended.append((last, (esc(department), result, files, f"{used:,}", lasting(last - first), archive.queued(department))))
-            continue
-        text, model, left = doing(archive, department, events)
-        quiet = now - max(last, paused_until(events))
-        news = next((event for event in reversed(events) if event.get("event") != "phase"), {})
-        age = "waiting" if quiet < 0 else "just now" if quiet < 60 else f"{lasting(quiet)} ago"
-        active.append((not model, text, (esc(department), esc(text), status("good", "yes") if model else "no", files, left, f"{used:,}", lasting(now - first),
-                                         f"{happened(news)}<br>{outside(news.get('url'))}" if news.get("url") else happened(news), status("warning", age) if quiet > QUIET_MINUTES * 60 else age)))
+    everything = [event for events in logs.values() for event in events]
     requested = summary.get("departments_requested")
     requested = [str(item) for item in requested] if isinstance(requested, list) else []
     waiting = [department for department in requested if department not in logs]
-    total = max(len(requested), len(logs))
+    ended = [department for department, events in logs.items() if ending(events) or not running]
     body = f'<p>{status(kind, state)} <a href="{archive.link("/pull", id=name)}">Pull of {pull_time(name)}</a></p>'
-    if not running:
+    if not running and name == found[-1]["id"]:
         body += '<p class="soft">Nothing is being collected now. This is the latest pull.</p>'
-    body += tiles([("Departments ended", f"{len(ended)} of {total}"), ("Files saved", f"{saved:,}"), ("Model tokens used", f"{tokens:,}"), ("Tokens in the last 10 minutes", f"{recent:,}"), *host_tiles()])
+    body += tiles([("Departments ended", f"{len(ended)} of {max(len(requested), len(logs))}"), ("Files saved", f"{sum(event.get('event') == 'archived' for event in everything):,}"),
+                   ("Model tokens used", f"{sum(map(spent, everything)):,}"),
+                   ("Tokens in the last 10 minutes", f"{sum(spent(event) for event in everything if spent(event) and now - moment(event.get('at')) < 600):,}"), *host_tiles()])
+    view, links = tabs(archive, "/live", query, (("departments", "Departments"), ("pace", "Pace"), ("problems", "Problems")))
+    body += links
+    if view == "pace":
+        body += pace(everything)
+    elif view == "problems":
+        body += problems(archive, name, logs)
+    else:
+        body += departments_now(archive, name, logs, ended, running)
+        if waiting:
+            body += f'<section><h2>{"Not started yet" if running else "Never started"}: {len(waiting)}</h2><p>{", ".join(esc(department) for department in waiting)}</p></section>'
+    return "Live", body, running
+
+
+def departments_now(archive, name, logs, ended, running):
+    active, done, now = [], [], time.time()
+    for department, events in logs.items():
+        used, files = f"{sum(map(spent, events)):,}", sum(event.get("event") == "archived" for event in events)
+        first, last = (moment(events[0].get("at")), moment(events[-1].get("at"))) if events else (now, now)
+        shown = department_link(archive, name, department)
+        if department in ended:
+            done.append((last, (shown, result(ending(events)), files, used, lasting(last - first), archive.queued(department))))
+            continue
+        text, model, left = doing(archive, department, events)
+        news = next((event for event in reversed(events) if event.get("event") != "phase"), {})
+        active.append((not model, text, (shown, esc(text), status("good", "yes") if model else "no", files, left, used, lasting(now - first), described(news), age(events))))
+    body = ""
     if running:
         active.sort(key=lambda item: item[:2])
         body += "<section><h2>Working now</h2>" + table(("Department", "What it is doing", "Uses credits|", "Saved#", "In queue#", "Tokens#", "Time|", "Latest event", "When|"), [row for _, _, row in active], "No department at this moment.") + "</section>"
-        if waiting:
-            body += f'<section><h2>Not started yet: {len(waiting)}</h2><p>{", ".join(esc(department) for department in waiting)}</p></section>'
-    if ended:
-        ended.sort(key=lambda item: item[0], reverse=True)
-        body += "<section><h2>Ended</h2>" + table(("Department", "Result", "Saved#", "Tokens#", "Time|", "Left in queue#"), [row for _, row in ended]) + "</section>"
-    if waiting and not running:
-        body += f'<section><h2>Never started: {len(waiting)}</h2><p>{", ".join(esc(department) for department in waiting)}</p></section>'
-    return "Live", body, running
+    if done:
+        done.sort(key=lambda item: item[0], reverse=True)
+        body += "<section><h2>Ended</h2>" + table(("Department", "Result", "Saved#", "Tokens#", "Time|", "Left in queue#"), [row for _, row in done]) + "</section>"
+    return body
+
+
+def age(events):
+    """How long ago the last event was. Long silence is marked, unless it is a wait for the plan limit."""
+    quiet = time.time() - max(moment(events[-1].get("at")) if events else 0, paused_until(events))
+    text = "waiting" if quiet < 0 else "just now" if quiet < 60 else f"{lasting(quiet)} ago"
+    return status("warning", text) if quiet > QUIET_MINUTES * 60 else text
+
+
+def described(event):
+    return happened(event) + (f"<br>{outside(event.get('url'))}" if event.get("url") else "")
+
+
+def pace(events):
+    """What happened in every 10 minutes, newest first."""
+    slots = {}
+    for event in events:
+        if at := moment(event.get("at")):
+            slot = slots.setdefault(int(at // 600), Counter())
+            slot.update({"tokens": spent(event), str(event.get("event")): 1})
+    rows = [(f"{datetime.fromtimestamp(slot * 600, timezone.utc):%m-%d %H:%M}", f"{count['tokens']:,}", count["decision"], count["page"], count["archived"], count["llm_error"]) for slot, count in sorted(slots.items(), reverse=True)[:144]]
+    return "<section><h2>Pace, for every 10 minutes</h2>" + table(("From (UTC)|", "Tokens#", "Model turns#", "Pages read#", "Files saved#", "Model errors#"), rows) + "</section>"
+
+
+def trouble(event):
+    """Why something was not saved or done, in plain words, or nothing."""
+    name, code = event.get("event"), str(event.get("code") or "").replace("_", " ")
+    if name == "resource" and event.get("status") not in ("collected", "unchanged"):
+        return f"{OUTCOMES.get(event.get('status'), event.get('status'))} ({code})"
+    if name in ("tool_refused", "llm_error", "job_error", "handoff_refused", "memory_unreadable", "queue_unreadable"):
+        named = {"tool_refused": "The agent asked for something that is not possible", "llm_error": "The model did not answer"}.get(name, name.replace("_", " "))
+        return ": ".join(str(part).replace("_", " ") for part in (named, event.get("category"), code) if part)
+    return ""
+
+
+def problems(archive, pull, logs):
+    """The same trouble in one department is one line."""
+    groups = {}
+    for department, events in logs.items():
+        for event in events:
+            if text := trouble(event):
+                groups.setdefault((department, text), []).append(event)
+    rows = []
+    for (department, text), events in sorted(groups.items(), key=lambda item: -len(item[1]))[:ROWS]:
+        examples = list(dict.fromkeys(str(event["url"]) for event in reversed(events) if event.get("url")))[:3]
+        rows.append((department_link(archive, pull, department, "problems"), esc(text), len(events), esc(str(events[-1].get("at"))[11:19]), "<br>".join(map(outside, examples))))
+    body = "<section><h2>What did not work</h2>" + table(("Department", "What", "Times#", "Last|", "Newest examples"), rows, "Nothing so far.") + "</section>"
+    wanted = [(esc(department), esc(host), outside(item.get("example_url")), esc(item.get("reason"))) for department in logs for host, item in sorted(archive.beside(department, "sources.json", "pending_domains").items()) if isinstance(item, dict)]
+    return body + "<section><h2>Sites waiting for your approval</h2>" + table(("Department", "Site", "Example", "Why"), wanted[:ROWS], "None.") + "</section>"
+
+
+# ---------------------------------------------------------------- one department
+def steps(events):
+    """The log in parts: each turn of the model with what followed, and the work without the model between them."""
+    found, asked, turn = [], None, 0   # `asked` is the question to the model that has no answer yet.
+
+    def part(title, event):
+        return {"title": title, "at": event.get("at"), "events": [], "tokens": 0, "thought": 0}
+    for event in events:
+        name, phase = event.get("event"), str(event.get("phase"))
+        if name == "decision":
+            turn += 1
+            step = asked or part("", event)
+            found.append({**step, "title": f"Turn {turn} of the model", "tokens": spent(event), "thought": max(0, moment(event.get("at")) - moment(step["at"]))})
+            asked = None
+        elif name == "phase" and phase == "decide":
+            asked = part("Waiting for the model", event)
+        elif name == "phase" and phase != "act":   # What follows "act" belongs to the turn that has just begun.
+            found += [asked] if asked and asked["events"] else []
+            asked = None
+            found.append(part(PHASES.get(phase, (phase,))[0], event))
+        elif name != "phase":
+            if not asked and not found:
+                found.append(part("Start", event))
+            (asked or found[-1])["events"].append(event)
+    return found + ([asked] if asked else [])
+
+
+def summed(events):
+    """What happened in one part, in one line."""
+    count, reasons = Counter(), Counter()
+    for event in events:
+        name, code = event.get("event"), str(event.get("code") or "")
+        if name == "tool" and event.get("tool") in ("download_document", "download_series"):
+            count["queued"] += sum(int(number or 1) for number in re.findall(r"(?:(\d{1,6}) )?queued", code))
+        elif name == "skipped":
+            reasons[str(event.get("reason")).replace("_", " ")] += 1
+        elif trouble(event):
+            count["trouble"] += 1
+        else:
+            count[name] += 1
+    parts = [text for key, text in (("page", f"read {plural(count['page'], 'page')}"), ("queued", f"chose {plural(count['queued'], 'file')}"), ("archived", f"saved {plural(count['archived'], 'file')}")) if count[key]]
+    if reasons:
+        parts.append(f"skipped {plural(sum(reasons.values()), 'link')} ({', '.join(f'{number} {reason}' for reason, number in reasons.most_common(4))})")
+    if count["trouble"]:
+        parts.append(plural(count["trouble"], "problem"))
+    return ", ".join(parts) or "nothing new"
+
+
+def step_view(archive, events, query):
+    found, limit = steps(events), 1000 if query.get("all") else 25
+    shown = found[:-limit - 1:-1]
+    body = ""
+    for number, step in enumerate(shown):
+        facts = [str(step["at"])[11:19], step["title"], summed(step["events"])] + ([f"{step['tokens']:,} tokens, {step['thought']:.0f} s to answer"] if step["tokens"] else [])
+        lines = "".join(f"<li>{esc(str(event.get('at'))[11:19])} {described(event)}</li>" for event in step["events"][:-101:-1])
+        more = f"<p class=\"soft\">Only the newest 100 of {len(step['events'])} are shown.</p>" if len(step["events"]) > 100 else ""
+        body += f"<details{' open' if number == 0 else ''}><summary>{' · '.join(esc(fact) for fact in facts)}</summary>{more}<ul>{lines}</ul></details>"
+    everything = "" if len(shown) == len(found) else f' <a href="{archive.link("/department", **{key: query.get(key) for key in ("pull", "id", "still")}, all="1")}">Show all</a>'
+    return f'<section><h2>Step by step</h2><p class="soft">Newest first, {len(shown)} of {len(found)}. Open a line for details. The agent gives a reason only from a fixed list, and its other thoughts are not recorded.{everything}</p>{body}</section>'
+
+
+def queue_view(archive, department, _events, _query):
+    files = archive.beside(department, "queue.json", "files")
+    files = [item for item in (files.values() if isinstance(files, dict) else files) if isinstance(item, dict)]
+    kinds = Counter(str(item.get("classification")).replace("_", " ") for item in files)
+    rows = [(esc(item.get("label")), esc(str(item.get("classification")).replace("_", " ")), esc(item.get("day") or "unknown"), outside(item.get("url")), outside(item.get("discovered_on"))) for item in files[:ROWS]]
+    return ("<section><h2>Chosen, and not downloaded yet</h2><p class=\"soft\">Calls come first and meetings last. The list on the disk can be some files behind.</p>" + table(("Kind", "Files#"), [(esc(kind), number) for kind, number in kinds.most_common()], "The queue is empty.") + "</section>"
+            + (f"<section><h2>{'The files' if len(files) <= ROWS else f'{ROWS} of the files'}</h2>{table(('File', 'Kind', 'Date|', 'Address', 'Found on'), rows)}</section>" if rows else ""))
+
+
+def skipped_view(archive, department, events, _query):
+    skipped = [event for event in events if event.get("event") == "skipped"]
+    reasons = Counter(str(event.get("reason")).replace("_", " ") for event in skipped)
+    left = archive.beside(department, "left-out.json", "files")
+    left = [item for item in (left.values() if isinstance(left, dict) else left) if isinstance(item, dict)]
+    body = "<section><h2>Links that the agent decided against</h2>" + table(("Reason", "Links#"), [(esc(reason), number) for reason, number in reasons.most_common()], "None in this pull.") + "</section>"
+    if skipped:
+        body += f"<section><h2>The newest of them</h2>{table(('Time|', 'Reason', 'Address'), [(esc(str(event.get('at'))[11:19]), esc(str(event.get('reason')).replace('_', ' ')), outside(event.get('url'))) for event in skipped[:-ROWS - 1:-1]])}</section>"
+    rows = [(esc(" · ".join(str(item[key]) for key in ("label", "heading") if item.get(key))), esc(str(item.get("why")).replace("_", " ")), outside(item.get("url"))) for item in left[:ROWS]]
+    return body + f"<section><h2>Left out by your rules{f': {len(left)}' if left else ''}</h2><p class=\"soft\">From all pulls. Written when a department ends.</p>{table(('File', 'Rule', 'Address'), rows)}</section>"
+
+
+def saved_view(archive, department, events, _query):
+    pull = {event.get("version_id") for event in events if event.get("event") == "archived"}
+    entries = [entry for entry in archive.of(department) if entry.get("version_id") in pull]
+    entries.sort(key=lambda entry: str(entry.get("collected_at")), reverse=True)
+    return f'<section><h2>Saved by this pull</h2><p><a href="{archive.link("/files", department=department)}">All files of this department</a></p>{file_rows(archive, entries[:ROWS])}</section>'
+
+
+def department_page(archive, query):
+    """How the agent of one department works in one pull."""
+    pull, department = query.get("pull", ""), query.get("id", "")
+    summary, _, _ = archive.pull(pull)
+    events = archive.logs(pull, department).get(department)
+    if events is None:
+        raise Refused("this department has not started in this pull")
+    running, end = archive.state(pull, summary)[1] == "running", ending(events)
+    count = Counter(event.get("event") for event in events)
+    first, last = (moment(events[0].get("at")), moment(events[-1].get("at"))) if events else (0, 0)
+    if running and not end:
+        text, model, left = doing(archive, department, events)
+        now = f"{status('good', text)}{' (uses credits)' if model else ''}, {age(events)}"
+        last = time.time()
+    else:
+        now, left = result(end), archive.queued(department)
+    body = f'<p>{now}</p><p class="soft"><a href="{archive.link("/live", pull=pull)}">All departments</a> of the pull of {pull_time(pull)}</p>'
+    body += tiles([("Files saved", f"{count['archived']:,}"), ("In the queue", f"{left:,}"), ("Pages read", f"{count['page']:,}"), ("Links skipped", f"{count['skipped']:,}"), ("Model turns", count["decision"]),
+                   ("Model tokens used", f"{sum(map(spent, events)):,}"), ("Time", lasting(last - first))])
+    view, links = tabs(archive, "/department", query, (("steps", "Step by step"), ("queue", "Queue"), ("skipped", "Skipped"), ("problems", "Problems"), ("saved", "Saved files")))
+    if view == "steps":
+        shown = step_view(archive, events, query)
+    elif view == "problems":
+        shown = problems(archive, pull, {department: events})
+    else:
+        shown = {"queue": queue_view, "skipped": skipped_view, "saved": saved_view}[view](archive, department, events, query)
+    return esc(department), body + links + shown, running and not end
 
 
 def pull_list(archive, _query):
@@ -482,7 +687,7 @@ def pull_page(archive, query):
     kind, state = archive.state(name, summary)
     entries = [entry for entry in archive.entries if entry.get("run_id") == name]
     totals = summary.get("totals") if isinstance(summary.get("totals"), dict) else {}
-    body = f'<p>{status(kind, state)} <span class="soft">{esc(name)}</span></p>'
+    body = f'<p>{status(kind, state)} <span class="soft">{esc(name)}</span> <a href="{archive.link("/live", pull=name)}">What each department did</a></p>'
     if summary.get("finished_at"):
         body += f'<p class="soft">Finished {when(summary["finished_at"])}, mode {esc(summary.get("mode"))}, work limits {"off" if summary.get("no_limits") else "on"}</p>'
     tokens = sum(whole(event.get(key)) for _, event in events for key in ("tokens_in", "tokens_out"))
@@ -529,7 +734,7 @@ def happened(event):
     name, code, count = event.get("event"), str(event.get("code") or ""), event.get("count")
     if name == "tool":
         words = {"fetch_page": "opened a page", "download_document": "downloaded a file", "download_series": "downloaded a series", "list_links": "looked at more links", "register_source": "remembered a page", "check_archive": "checked the archive",
-                 "request_domain_approval": "asked for approval of a site", "report_unsupported": "reported an unsupported source", "finish_collection": "finished"}
+                 "skip_links": "decided against links", "request_domain_approval": "asked for approval of a site", "report_unsupported": "reported an unsupported source", "finish_collection": "finished"}
         text = f"Agent {words.get(event.get('tool'), event.get('tool'))}: {code.replace('_', ' ')}"
     elif name == "resource":
         text = f"{OUTCOMES.get(event.get('status'), event.get('status'))}" + (f" ({code.replace('_', ' ')})" if code else "")
@@ -541,6 +746,8 @@ def happened(event):
         text = f"The model chose {plural(count, 'step')}, {whole(event.get('tokens_in')) + whole(event.get('tokens_out')):,} tokens"
     elif name == "download":
         text = f"Tried a file from the queue: {code.replace('_', ' ')}"
+    elif name == "skipped":
+        text = f"Skipped a link: {str(event.get('reason')).replace('_', ' ')}"
     elif name == "paused":
         text = f"The plan limit was reached. Waiting {lasting(whole(count))}"
     else:
@@ -674,7 +881,7 @@ def highlight(text, words):
     return "".join(f"<mark>{esc(part)}</mark>" if number % 2 else esc(part) for number, part in enumerate(parts))
 
 
-PAGES = {"/": overview, "/live": live, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page}
+PAGES = {"/": overview, "/live": live, "/department": department_page, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page}
 
 
 def render(path, query):
@@ -691,8 +898,12 @@ def render(path, query):
     link = archive.link if archive else (lambda target: target)
     menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files")))
     aside = f"<p>{status('warning', f'You are looking at the archive set aside as {tag}.')} <a href='/'>Go to the current one</a></p>" if tag else ""
-    again = '<meta http-equiv="refresh" content="10">' if refresh else ""
-    live = '<p class="soft">This page updates itself every 10 seconds.</p>' if refresh else ""
+    # A page that updates itself closes what was opened in it, so it can be held.
+    held_still = bool(query.get("still"))
+    other = html.escape(path + "?" + urlencode({key: value for key, value in {**query, "still": "" if held_still else "1"}.items() if value}))
+    again = '<meta http-equiv="refresh" content="10">' if refresh and not held_still else ""
+    live = ("" if not refresh else f'<p class="soft">This page is held still. <a href="{other}">Update it every 10 seconds</a></p>' if held_still
+            else f'<p class="soft">This page updates itself every 10 seconds. <a href="{other}">Hold it still</a></p>')
     return code, (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">{again}<title>{title} · Police archive</title>'
                   f'<link rel="stylesheet" href="/style.css"></head><body><header><div><nav><b>Police archive</b>{menu}</nav></div></header><main>{aside}<h1>{title}</h1>{live}{body}'
                   f'<p class="soft">View only. As of {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC.</p></main></body></html>')

@@ -290,7 +290,8 @@ Jobs do not continue after a stop. Start them again: both applications recognize
 
 `./infra dashboard` shows the police archive in your browser: pulls, what deserves a check, which months are covered, search, extracted text and downloads. It
 is view only, and works while the instance runs. Its page "Live" shows what each department of the running collection is doing, whether that uses credits, and
-how much is queued. It updates itself every 10 seconds. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.
+how much is queued. It updates itself every 10 seconds. Choose a department to follow its agent step by step, and to see its queue, what it skipped and why, and
+what did not work. The agent's reasons come from a fixed list: free text of a model is never logged. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.
 Pages have no scripts, and show text only. **An original that you download is a file from a website**, so open it with care. Curriculum is not in it yet.
 
 Archived originals are untrusted, even after a clean virus scan. In a terminal on the instance, look at them as text:
