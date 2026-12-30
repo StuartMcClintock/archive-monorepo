@@ -97,9 +97,10 @@ class AgentState:
     kinds: frozenset[Classification] = frozenset(Classification)
     agendas_after_days: int | None = None  # Only without minutes. None: every agenda.
     memory: Memory | None = None  # Of earlier runs. The scout has none.
-    seconds: float | None = None  # For the whole department.
+    seconds: float | None = None  # For exploring the website.
     clock: Callable[[], float] = time.monotonic
     on_pause: Callable[[float], None] = lambda _: None
+    download_seconds: float = 0  # Working through the queue, which has no time limit.
     paused_seconds: float = 0  # Waiting for the plan limit, which is not the fault of a website.
     links: dict[str, LinkRecord] = field(default_factory=dict)
     pages: dict[str, PageRecord] = field(default_factory=dict)
@@ -132,7 +133,7 @@ class AgentState:
         self._started = self.clock()
 
     def spent(self) -> float:
-        return self.clock() - self._started - self.paused_seconds
+        return self.clock() - self._started - self.paused_seconds - self.download_seconds
 
     def pause(self, seconds: float) -> None:
         self.paused_seconds += seconds

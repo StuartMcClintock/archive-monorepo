@@ -32,20 +32,22 @@ run:
   # Take the agenda of a meeting only if it has no minutes, and none came within this many days.
   # null: take every agenda.
   agendas_without_minutes_after_days: 90
-  # The most time for one department in one run, also with no_limits. Then the next department has
-  # its turn, and the next run continues where this one stopped. null: no limit.
-  department_minutes: 120
+  # The most time to explore the website of one department in one run, also with no_limits. The next
+  # run continues where this one stopped. Downloading what was chosen does not count, needs no model
+  # and goes on until the queue is empty. null: no limit.
+  exploring_minutes: 120
   # When the Claude plan reaches its 5-hour limit, the collector downloads what is queued, waits for
   # the reset and goes on. If the wait would be longer than this, as with a weekly limit, the run
   # ends, and the next one continues. 0: never wait.
   max_pause_minutes: 360
   # Each run remembers the pages it opened and the links it decided against. Pages with records are
-  # opened in every run. The others get a second look by these rules, after everything that is new.
+  # opened in every run, but a backfill waits for record_page_days. The others get a second look by these rules, after everything that is new.
   second_looks:
+    record_page_days: 3
     page_days: 30              # Doubles each time a page has nothing new,
     page_max_days: 365         # up to this.
     link_days: 180             # Once, for links that were "not a record", or passed over.
-    share: 0.2                 # The most time for it, as a part of department_minutes.
+    share: 0.2                 # The most time for it, as a part of exploring_minutes.
   # true lifts max_pages, max_files, max_revisits, max_agent_steps, token_budget and
   # agent_timeout_seconds, here, in departments.yaml and in hard_limits. Download sizes, storage,
   # request pacing, token_ceiling and any llm.broker_token_ceiling still apply. For one run: --limits

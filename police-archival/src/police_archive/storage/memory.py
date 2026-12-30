@@ -133,9 +133,16 @@ class Memory:
         return sorted((link.why, url) for url, link in self._before.links.items()
                       if link.why in (UNSUPPORTED, NOT_SAVED))
 
-    def pages_to_open(self) -> list[PageMemory]:
+    def opened_recently(self, url: str) -> bool:
+        """Whether an earlier run has just read this page to its end, for all that is wanted now."""
+        page = self._before.pages.get(stable_url(url))
+        return page is not None and not page.unfinished and self._covered[page.scope] and (
+            self._today < page.opened_on + timedelta(days=self.rules.record_page_days))
+
+    def pages_to_open(self, skip_recent: bool = False) -> list[PageMemory]:
         """Pages with something left to do, then those with records, the longest unseen first."""
-        wanted = [page for page in self._before.pages.values() if page.unfinished or page.records]
+        wanted = [page for page in self._before.pages.values() if page.unfinished or (
+            page.records and not (skip_recent and self.opened_recently(page.url)))]
         return sorted(wanted, key=lambda page: (not page.unfinished, page.opened_on))
 
     def pages_due(self) -> list[PageMemory]:
@@ -184,8 +191,8 @@ class Memory:
             if (old_page := before.pages.get(key)) and link.status in _FAILED:
                 pages[key] = old_page.model_copy(update={
                     "opened_on": self._today, "wait_days": self._wait(old_page, False)})
-            if link.page_id is None:
-                continue
+            if link.page_id is None and link.why != NOT_SAVED:
+                continue  # Not found on a page: a starting page, or a file from the queue.
             if link.status in _SAVED or link.status == "opened":
                 links.pop(key, None)
             elif why := self._decision(state, link, finished):
