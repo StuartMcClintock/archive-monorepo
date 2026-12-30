@@ -10,10 +10,12 @@ import shlex
 import sys
 import tempfile
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 
 NAME = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json"
 LIMIT = 64 * 1024 * 1024
+FINGERPRINTS = "wayback-fingerprints.jsonl"   # In police-archival/, and meant to be committed.
 MAP_NAME = r"[a-z0-9][a-z0-9-]{1,62}\.json"   # the department ID
 REMOTE = {"results": "/srv/archival/police/finder/results", "checks": "/srv/archival/police/verifications",
           "maps": "/srv/archival/police/archive/maps", "submissions": "/srv/archival/police/wayback"}
@@ -24,7 +26,7 @@ EXPORT = r"""
 import base64, gzip, hashlib, os, re, stat, sys
 folder, pattern, limit = sys.argv[1:]
 os.chdir(folder)
-names = sorted(name for name in os.listdir() if name.endswith((".json", ".jsonl")))
+names = sorted(name for name in os.listdir() if name.endswith((".json", ".jsonl")) and name != "progress.json")   # The Wayback job's note for the dashboard.
 print("FINDER", len(names))
 for name in names:
     if not re.fullmatch(pattern, name):
@@ -78,6 +80,23 @@ def _count_submissions(data):
     if data and not first:
         raise ValueError("submissions.jsonl has no submissions")
     return len(first), sum(first.values())
+
+
+def add_fingerprint(record, path):
+    """Note the SHA-256 of the record, which is public once it is pushed, while the record itself is not. The record only grows,
+    so each line can be checked for good against its first `bytes` bytes. Returns whether there is something new to commit."""
+    data = record.read_bytes()
+    known = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    for line in known:
+        if len(data) < line["bytes"] or hashlib.sha256(data[:line["bytes"]]).hexdigest() != line["sha256"]:
+            raise ValueError(f"the record does not continue the one of {line['at']} in {path.name}. Nothing was added")
+    if not data or known and known[-1]["bytes"] == len(data):
+        return False
+    addresses, new = _count_submissions(data)
+    line = {"at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "addresses": addresses, "new_to_wayback": new}
+    with path.open("a") as handle:
+        handle.write(json.dumps(line) + "\n")
+    return True
 
 
 def _is_newer(what, data, target):
@@ -163,7 +182,7 @@ def receive(stream, destination, what="results"):
     print(f"Verified {count} files ({len(saved)} new, {newer}{count - len(saved) - len(replaced)} unchanged) in {destination}")
     if what == "submissions":
         print(f"{proposals} addresses, {missing} of them not in the Wayback Machine before.")
-        return
+        return count
     if what == "maps":
         print(f"{proposals} series of records, {missing} notes on outside websites. The registry is unchanged.")
         return
@@ -179,7 +198,15 @@ if __name__ == "__main__":
         print(parameters(what))
     elif len(sys.argv) == 3 and sys.argv[1] == "verify":
         try:
-            receive(sys.stdin.buffer, Path(sys.argv[2]), what)
+            folder = Path(sys.argv[2])
+            if receive(sys.stdin.buffer, folder, what) and what == "submissions":
+                path = folder.parents[1] / FINGERPRINTS
+                if add_fingerprint(folder / "submissions.jsonl", path):
+                    branch = f"wayback-fingerprint-{datetime.now(timezone.utc):%Y%m%d-%H%M}"
+                    print(f"Added its fingerprint to {path}\nIt proves something from the day it is on GitHub. To publish it:\n"
+                          f"  git switch -c {branch}\n  git add police-archival/{FINGERPRINTS}\n  git commit -m 'Add a fingerprint of the Wayback Machine record'\n  git push -u origin {branch}")
+                else:
+                    print("Its fingerprint is noted already.")
         except (OSError, EOFError, ValueError, RecursionError, zlib.error) as exc:
             sys.exit(f"error: {exc}")
     else:

@@ -94,6 +94,23 @@ record; losing that file does no harm.
 `./infra pull-findings police --submissions`, because the instance has the only other one. It refuses a record that
 does not continue your copy.
 
+### Proving that it was you
+
+The Internet Archive does not say who asked for a copy, as far as its documentation tells. So that command also adds a line to
+[`wayback-fingerprints.jsonl`](../wayback-fingerprints.jsonl) with the SHA-256 of the record, and prints how to publish it. Do this
+after each run: it shows that you had this exact record, with the job number of each submission, by the day GitHub received it.
+Your own clock and the date of a commit prove nothing, because anyone can set them. The time of a merged pull request is GitHub's.
+The fingerprint does not reveal any address.
+
+The record only grows, so an old fingerprint can always be checked, with the `bytes` of its line:
+
+```bash
+head -c <bytes> police-archival/data/wayback/submissions.jsonl | shasum -a 256
+```
+
+This is evidence, not certainty: it shows who had the record, and the Wayback Machine shows that the copies exist. Never edit
+either file, and keep a backup of the record, because without it the fingerprints prove nothing.
+
 "Not there" means: no successful copy of this address in the index, which can be some hours behind. The same file
 may be there under another address. Every line has the address and the `timestamp`, so anyone can check it.
 
