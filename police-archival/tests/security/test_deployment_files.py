@@ -53,6 +53,8 @@ class ComposeTests(unittest.TestCase):
                     if name == "verifier":
                         allowed += (r"|^\$\{FINDER_DIR:-\./data/finder\}/results$"
                                     r"|^\./data/verifications$")
+                    if name == "wayback":
+                        allowed += r"|^\./data/wayback$"
                     self.assertTrue(named or re.match(allowed, source))
 
     def test_network_topology(self) -> None:
@@ -123,6 +125,16 @@ class ComposeTests(unittest.TestCase):
                          {"config/collection.yaml:ro", "config/deployment-attestation.yaml:ro",
                           "data/results:ro", "data/checks"})
 
+    def test_the_wayback_job_reads_the_archive_and_has_its_own_network(self) -> None:
+        service = SERVICES["wayback"]
+        self.assertEqual(service["networks"], ["wayback_egress"])
+        self.assertFalse(any("wayback_egress" in s.get("networks", [])
+                             for n, s in SERVICES.items() if n != "wayback"))
+        self.assertEqual({m.split(":/")[-1] for m in service["volumes"]},
+                         {"config/collection.yaml:ro", "config/deployment-attestation.yaml:ro",
+                          "data/archive:ro", "data/wayback"})
+        self.assertIn("/run/secrets/internet_archive_key", _FORBIDDEN_PATHS)
+
     def test_the_firewall_script_covers_every_network(self) -> None:
         script = (ROOT / "docker/egress-firewall.sh").read_text()
         for name, network in COMPOSE["networks"].items():
@@ -140,6 +152,7 @@ class ComposeTests(unittest.TestCase):
                 "llm-openai-api": ["openai_api_key"],
                 "llm-anthropic-api": ["anthropic_api_key"],
                 "lookup": [secret_name(name) for name in PROVIDERS],
+                "wayback": ["internet_archive_key"],
             },
         )
         logins = {
@@ -190,7 +203,7 @@ class ComposeTests(unittest.TestCase):
     def test_live_mode_is_off_by_default(self) -> None:
         for name in (
             "gateway", "llm-openai-api", "llm-anthropic-cli", "collector", "finder", "lookup",
-            "verifier",
+            "verifier", "wayback",
         ):
             value = SERVICES[name]["environment"]["POLICE_ARCHIVE_LIVE"]
             self.assertEqual(value, "${POLICE_ARCHIVE_LIVE:-}")
@@ -251,7 +264,8 @@ class ImageTests(unittest.TestCase):
         entry_points = {
             "gateway": "police_archive.gateway.app, police_archive.llm.broker, "
             "police_archive.network.egress_proxy, police_archive.browser.service, "
-            "police_archive.lookup.service, police_archive.lookup.verify",
+            "police_archive.lookup.service, police_archive.lookup.verify, "
+            "police_archive.wayback.submit",
             "collector": "police_archive.cli",
             "processor": "police_archive.processing.service, police_archive.processing.worker",
         }

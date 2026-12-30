@@ -18,6 +18,7 @@ attack on one component gains little. Containers reduce risk; they do not remove
 | finder | broker and lookup only | none | its own results |
 | lookup | internet, finder | search keys | nothing |
 | verifier | dedicated outbound network | none | verification reports only |
+| wayback | dedicated outbound network | Internet Archive key | its own list of submissions; reads the archive |
 | clamav-update | internet | none | definitions |
 
 Only one LLM broker needs to run: the one you selected. API brokers contact provider URLs fixed in code.
@@ -75,6 +76,8 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
   much smaller attack surface.
 - **The finder reads unknown websites.** It parses their HTML in its own container. What it leaves is text from
   strangers: the registry strips control characters, but a convincing false website can still convince a reviewer.
+- **Submissions to the Wayback Machine** are public and hard to take back. Only categories that you list are sent, as
+  addresses, by a job that you start yourself. See [wayback](wayback.md).
 - **Verification reports.** The verifier has read-only access to finder results and no access to the
   registry, archive or search keys. Its public HTTPS client validates DNS answers at each hop.
   A compromised instance could still forge observations. Keep automatic approvals off when in doubt.

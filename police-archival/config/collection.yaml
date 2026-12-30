@@ -121,6 +121,15 @@ finder:
   # provider's own limit ends a long run. Set a number if your plan there can charge you for more.
   search_ceiling: null
 
+# Asks the Wayback Machine to keep public files that were found, first those that are left out here.
+# Only addresses are sent. See docs/wayback.md.
+wayback:
+  categories: [meetings, news, newsletters]   # The others often name private people, or their homes.
+  captures_per_minute: 5       # The Internet Archive allows 7 for one account,
+  max_daily_bytes: 4500000000  # and 5 GB a day. Files of unknown size are not counted here.
+  max_active: 6
+  keep_days: 3650              # A copy there that is not older than this is enough.
+
 # Container paths. The Compose file mounts dedicated project locations here.
 storage:
   archive_dir: /data/archive

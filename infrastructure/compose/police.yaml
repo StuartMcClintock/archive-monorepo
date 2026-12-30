@@ -41,6 +41,12 @@ services:
       - {type: bind, source: /srv/archival/police/finder/results, target: /data/results, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: /srv/archival/police/verifications, target: /data/checks, bind: {create_host_path: false}}
 
+  wayback:
+    volumes:
+      - {type: bind, source: /etc/archival/police/deployment-attestation.yaml, target: /config/deployment-attestation.yaml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/archive, target: /data/archive, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/wayback, target: /data/wayback, bind: {create_host_path: false}}
+
   llm-openai-api: {mem_limit: 512m, memswap_limit: 512m}
   llm-anthropic-api: {mem_limit: 512m, memswap_limit: 512m}
   # One process for each model request, and as many at once as --workers.
@@ -91,3 +97,5 @@ secrets:
     file: /etc/archival/police/secrets/youcom_api_key
   serper_api_key:
     file: /etc/archival/police/secrets/serper_api_key
+  internet_archive_key:
+    file: /etc/archival/police/secrets/internet_archive_key
