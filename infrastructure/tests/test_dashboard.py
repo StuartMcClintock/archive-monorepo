@@ -65,6 +65,12 @@ def build(base):
               {"at": "2026-12-24T18:58:00Z", "event": "tool", "tool": "download_document", "target": "L3", "code": "http_403"}, {"at": "2026-12-24T18:59:00Z", "event": "archived", "url": "https://pd.example/files/1", "bytes": 90700}]
     (run / "logs/x-pd.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
     (base / "previous").mkdir()
+    (base / "wayback").mkdir()
+    lines = [("minutes", "meetings", "sent", "none"), ("minutes", "meetings", "saved", "none"), ("minutes", "meetings", "saved", "20261230000000"), ("agenda", "meetings", "saved", "none"), ("news", "news", "saved", "none"),
+             ("old", "news", "saved", "20010101000000"), ("had", "news", "already_there", "20200101000000"), ("late", "newsletters", "try_again", "none"), ("gone", "newsletters", "failed", "none"), (EVIL, EVIL, "saved", "none")]
+    (base / "wayback/submissions.jsonl").write_text("".join(json.dumps({
+        "at": "2026-12-30T12:00:00Z", "status": state, "url": f"https://pd.example/{name}", "department_id": "x-pd", "category": category, "classification": "meeting_minutes" if category == "meetings" else category,
+        "first_copy_before": before, "timestamp": "20261230120000"}) + "\n" for name, category, state, before in lines) + '{"url": "https://pd.exam')
     return entries
 
 
@@ -142,12 +148,35 @@ class DashboardTests(unittest.TestCase):
             checked = Checker(text)
             self.assertEqual((checked.active, checked.open), ([], []), address)
             self.assertNotIn("\x1b", text)
-            self.assertFalse([link for link in checked.links if not re.match(r"/|https://pd\.example/", link)])
+            self.assertFalse([link for link in checked.links if not re.match(r"/|https://(pd\.example|web\.archive\.org/web/\d{14}/https://pd\.example)/", link)])
             policy = self.headers["Content-Security-Policy"]
             self.assertIn("default-src 'none'", policy)
             self.assertNotIn("script-src", policy)
             waiting += checked.links
         self.assertGreater(len(seen), 60)
+
+    def test_what_the_wayback_machine_did_not_have(self):
+        text = self.page("/wayback")
+        self.assertIn("<strong>4</strong><span>documents are in the Wayback Machine because of this project", text)
+
+        def cells(name):
+            row = re.search(rf"<tr><td class=\"\">(<b>)?{name}(</b>)?</td>.*?</tr>", text)[0]
+            return [re.sub("<[^>]+>", "", cell) for cell in row.split("</td>")[:-1]]
+        self.assertEqual(cells("meetings"), ["meetings", "2", "0", "0", "0"])   # once new, always counted, and only once
+        self.assertEqual(cells("news"), ["news", "1", "1", "1", "0"])
+        self.assertEqual(cells("newsletters"), ["newsletters", "0", "0", "0", "2"])
+        self.assertEqual(cells("All"), ["All", "4", "1", "1", "2"])
+        self.assertEqual(cells("x-pd"), ["x-pd", "4", "1", "1", "2"])
+        self.assertIn('href="https://web.archive.org/web/20261230120000/https://pd.example/news"', text)
+        self.assertIn('http-equiv="refresh"', text)   # its latest line is new, so it is still running
+        overview = self.page("/")
+        self.assertIn("<strong>4</strong>", overview)
+        self.assertIn('href="/wayback"', overview)
+        record = self.base / "wayback/submissions.jsonl"
+        self.addCleanup(record.write_text, record.read_text())
+        record.unlink()
+        self.assertIn("Nothing was submitted yet", self.page("/wayback"))
+        self.assertNotIn("because of this project", self.page("/"))
 
     def test_what_a_person_should_look_at(self):
         text = self.page(f"/pull?id={PULL}")
@@ -352,7 +381,7 @@ class DashboardTests(unittest.TestCase):
         (run / "summary.json").write_text('{"status": "running"}')
         events = [
             ("phase", {"phase": "seed"}), ("page", {"url": site, "count": 4}), ("phase", {"phase": "decide"}), ("decision", {"count": 3, "tokens_in": 5000, "tokens_out": 100}), ("phase", {"phase": "act"}),
-            ("skipped", {"url": site + "form.pdf", "reason": "not_a_record"}), ("skipped", {"url": "javascript:alert(1)", "reason": EVIL}), ("tool", {"tool": "skip_links", "code": "2 skipped:not_a_record"}),
+            ("noted", {"count": 7}), ("skipped", {"url": site + "form.pdf", "reason": "not_a_record"}), ("skipped", {"url": "javascript:alert(1)", "reason": EVIL}), ("tool", {"tool": "skip_links", "code": "2 skipped:not_a_record"}),
             ("tool", {"tool": "download_series", "code": "8 queued, 2 access_denied:robots_disallowed"}), ("tool", {"tool": "download_document", "code": "queued"}),
             *[("resource", {"url": f"{site}no{number}.pdf", "status": "access_denied", "code": "robots_disallowed"}) for number in range(5)], ("tool_refused", {"code": "invalid arguments: summary"}),
             ("phase", {"phase": "decide"}), ("llm_error", {"category": "timeout"}), ("decision", {"tokens_in": 70, "tokens_out": 7}), ("phase", {"phase": "act"}), ("tool", {"tool": "finish_collection", "code": "finished"}),
@@ -361,7 +390,7 @@ class DashboardTests(unittest.TestCase):
         (run / "logs/x-pd.jsonl").write_text("".join(json.dumps({"at": datetime.fromtimestamp(start + number * 3, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "event": event, **more}) + "\n"
                                                      for number, (event, more) in enumerate(events)))
         (place / "queue.json").write_text(json.dumps({"files": [{"url": site + "a.pdf", "label": EVIL, "classification": "meeting_minutes", "day": "2026-01-02"}, 7]}))
-        (place / "left-out.json").write_text(json.dumps({"files": {"a": {"url": site + "b.pdf", "label": "Agenda", "why": "its_meeting_has_minutes"}, "b": None}}))
+        (place / "left-out.json").write_text(json.dumps({"files": {"a": {"url": site + "b.pdf", "label": "Agenda", "why": "its_meeting_has_minutes"}, "b": None, "c": {"url": site + "c.pdf", "label": EVIL, "why": "address_only", "classification": "news_release"}}}))
         (place / "sources.json").write_text(json.dumps({"pending_domains": {"files.example": {"example_url": "https://files.example/x", "reason": EVIL}}}))
         address = f"/department?pull={PULL}&id=x-pd"
         with mock.patch.object(dashboard, "BASE", base):
@@ -371,8 +400,8 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(Checker(pages[view]).active, [])
                 self.assertIn('http-equiv="refresh"', pages[view])
             for view, parts in {
-                "steps": ("Turn 1 of the model · chose 9 files, skipped 2 links (1 not a record", "6 problems · 5,100 tokens, 3 s to answer", "Turn 2 of the model · 1 problem · 77 tokens, 6 s", "Downloading its queue", "saved 1 file", "Opening its starting pages", "read 1 page"),
-                "queue": ("meeting minutes", "2026-01-02", "a.pdf"), "skipped": ("not a record", "form.pdf", "its meeting has minutes", "Left out by your rules: 1"),
+                "steps": ("Turn 1 of the model · chose 9 files, noted the address of 7 files, skipped 2 links (1 not a record", "6 problems · 5,100 tokens, 3 s to answer", "Turn 2 of the model · 1 problem · 77 tokens, 6 s", "Downloading its queue", "saved 1 file", "Opening its starting pages", "read 1 page"),
+                "queue": ("meeting minutes", "2026-01-02", "a.pdf"), "skipped": ("not a record", "form.pdf", "its meeting has minutes", "Left out by your rules: 1", "Only the address is noted, for the Wayback Machine: 1", "news release", "c.pdf"),
                 "problems": ("refused by the site (robots disallowed)", "no4.pdf", "not possible: invalid arguments: summary", "did not answer: timeout", "files.example"), "saved": ("Calls for service 2025-01",)}.items():
                 for part in parts:
                     self.assertIn(part, pages[view])
