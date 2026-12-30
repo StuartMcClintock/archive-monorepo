@@ -6,9 +6,11 @@ text come from websites and are not trusted: everything is escaped, no page has 
 import calendar
 import csv
 import hashlib
+import heapq
 import html
 import io
 import json
+import random
 import re
 import shutil
 import socket
@@ -372,6 +374,15 @@ def concerns(archive, entries):
     return found
 
 
+def until_stop():
+    """Seconds until the automatic stop, or None."""
+    try:
+        extended = DEADLINE.read_text() if DEADLINE.exists() else None
+        return max(0, int(current_limit(extended, parse_settings(SETTINGS.read_text())) - float(UPTIME.read_text().split()[0])))
+    except (OSError, ValueError, KeyError, Refused):
+        return None
+
+
 def host_tiles():
     tiles = []
     try:
@@ -379,12 +390,8 @@ def host_tiles():
         tiles.append((f"Free of {size(usage.total)} for archives", size(usage.free)))
     except OSError:
         pass
-    try:
-        extended = DEADLINE.read_text() if DEADLINE.exists() else None
-        left = max(0, int(current_limit(extended, parse_settings(SETTINGS.read_text())) - float(UPTIME.read_text().split()[0]))) // 60
-        tiles.append(("Until the automatic stop", f"{left // 60} h {left % 60} min"))
-    except (OSError, ValueError, KeyError, Refused):
-        pass
+    if (left := until_stop()) is not None:
+        tiles.append(("Until the automatic stop", f"{left // 3600} h {left // 60 % 60} min"))
     return tiles
 
 
@@ -463,6 +470,16 @@ def time_left(note, last):
     return f"About {rest} of running at the pace of the last {plural(round(hours), 'hour')} ({count / hours / 60:.1f} a minute). This is a rough estimate."
 
 
+def bar(parts, total, label):
+    """`parts` are (class, words, count). The caller adds what is left, and closes the paragraph."""
+    shapes, start = "", 0
+    for name, _, count in parts:
+        width = min(count / total * 100, 100 - start)
+        shapes += f'<rect class="{name}" x="{start:.3f}%" y="0" width="{width:.3f}%" height="18"/>'
+        start += width
+    return f'<svg class="bar" role="img" aria-label="{esc(label)}">{shapes}</svg><p class="key">' + "".join(f'<i class="{name}"></i>{count:,} {words}' for name, words, count in parts)
+
+
 def backlog(first, last):
     """A bar of the whole list over all runs, since one job often ends with the instance."""
     note, running = noted_progress()
@@ -472,11 +489,6 @@ def backlog(first, last):
     ended = [line for url, line in last.items() if url not in first and answered(line)]
     there = sum(line["status"] in ("saved", "already_there") for line in ended)
     parts = [("new", "new to the Wayback Machine", len(first)), ("had", "already there", there), ("not", "could not be saved", len(ended) - there)]
-    shapes, start = "", 0
-    for name, _, count in parts:
-        width = min(count / total * 100, 100 - start)
-        shapes += f'<rect class="{name}" x="{start:.3f}%" y="0" width="{width:.3f}%" height="18"/>'
-        start += width
     ago = pace_of(time.time() - moment(note.get("at")))
     if running and state == "waiting":
         now = status("warning", f"Waiting until {when(note.get('until'))}: {note.get('message')}")
@@ -491,8 +503,7 @@ def backlog(first, last):
     else:
         now = status("warning", f"The latest job stopped {ago} ago without finishing") + " To go on: sudo archival wayback police -- --live"
     body = (f'<section><h2>The whole list, over all runs</h2><p><b>{percent(note)}</b> done: {total - left:,} of {total:,} addresses have an answer</p>'
-            f'<svg class="bar" role="img" aria-label="{percent(note)} done">{shapes}</svg><p class="key">'
-            + "".join(f'<i class="{name}"></i>{count:,} {words}' for name, words, count in parts) + f'<i></i>{left:,} left</p><p>{now}</p>')
+            + bar(parts, total, f"{percent(note)} done") + f'<i></i>{left:,} left</p><p>{now}</p>')
     if running and note.get("collecting") is True:
         body += "<p>A collection is running and can add more addresses, so the percentage can go down.</p>"
     if running and state == "submitting":
@@ -600,6 +611,152 @@ def department_link(archive, pull, department, view=""):
     return f'<a href="{archive.link("/department", pull=pull, id=department, view=view)}">{esc(department)}</a>'
 
 
+# ---------------------------------------------------------------- how long a pull still takes
+def likely(lengths, ages):
+    """[(length, weight)] of how long a department takes. Those that are still running count as "longer than their age" (Kaplan-Meier):
+    without them it would always look nearly done, because the short ones end first."""
+    left, still, found = len(lengths) + len(ages), 1.0, []
+    for length, ended in sorted([(length, True) for length in lengths] + [(age, False) for age in ages], key=lambda item: (item[0], not item[1])):
+        if ended:
+            found.append((length, still / left))
+            still -= still / left
+        left -= 1
+    return found
+
+
+def time_range(lengths, running, waiting, workers):
+    """Seconds until a pull ends, as (from, to): eight of ten invented endings are within it. None if too little is known.
+
+    `lengths` are of departments that have ended. `running` has (age, seconds for its queue, the most seconds of exploring after
+    that queue, or None if only the queue is left) for each that has not.
+    """
+    if len(lengths) < 10:
+        return None
+    chance = random.Random(1)   # The same numbers give the same answer, so the page does not flicker.
+    known = likely(lengths, [age for age, _, after in running if after is not None])
+    values, weights = zip(*known)
+    ends, later = [], []
+    for age, _, _ in running:
+        longer = [(length - age, weight) for length, weight in known if length > age]
+        later.append(tuple(zip(*longer)) if longer else ((600, 1800, 3600), (1, 1, 1)))
+    for _ in range(200):
+        free = [queue if after is None else max(chance.choices(*more)[0], queue and queue + after * chance.uniform(0.1, 1))
+                for (_, queue, after), more in zip(running, later)]
+        free += [0] * max(0, workers - len(free))
+        heapq.heapify(free)
+        for length in chance.choices(values, weights, k=waiting):
+            heapq.heapreplace(free, free[0] + length)   # The next one begins where the first worker is free.
+        ends.append(max(free))
+    ends.sort()
+    return ends[20], ends[179]
+
+
+LENGTHS = {}   # Of the departments of finished pulls, which do not change, by folder.
+
+
+def length_of(events):
+    """Seconds that a department took, without waits for the plan limit. None if it did not end by itself."""
+    end = ending(events)
+    if not end or end.get("reason") in ("llm_error", "internal_error", "archive_storage_limit"):
+        return None
+    return max(0, moment(end.get("at")) - moment(events[0].get("at")) - sum(whole(event.get("count")) for event in events if event.get("event") == "paused"))
+
+
+def lengths_for(archive, name, mode, logs):
+    """From this pull once it has enough of its own, because it can differ from earlier ones. Else also from the latest ones of the same mode."""
+    own = [length for events in logs.values() if (length := length_of(events)) is not None]
+    if len(own) >= 15:
+        return own
+    earlier = []
+    for pull in reversed(pulls(archive.root)):
+        if pull["id"] >= name or pull["status"] != "finished" or len(earlier) >= 20:
+            continue
+        folder = archive.root / "runs" / pull["id"]
+        if folder not in LENGTHS:
+            LENGTHS[folder] = archive.pull(pull["id"])[0].get("mode"), [length for events in archive.logs(pull["id"]).values() if (length := length_of(events)) is not None]
+        earlier += LENGTHS[folder][1] if LENGTHS[folder][0] == mode else []
+    return own + earlier
+
+
+def work_left(events, minutes, now):
+    """(age in seconds, seconds for its queue or 0, the most seconds of exploring after it or None if there is none, words for the table)"""
+    first, phase, since, loading, waits, looked = moment(events[0].get("at")) if events else now, "", now, 0, 0, False
+    queue, took = 0, []
+    for event in events:
+        at = moment(event.get("at"))
+        if event.get("event") == "phase":
+            loading += at - since if phase == "download" else 0
+            phase, since = str(event.get("phase")), at
+            looked = looked or phase == "second_look"
+        elif event.get("event") == "paused":
+            waits += whole(event.get("count"))
+        elif event.get("event") == "queue":
+            queue, took = whole(event.get("count")), [at]
+        elif event.get("event") == "download":
+            queue, took = max(0, queue - 1), [*took, at]
+    age = max(0, now - first - waits)
+    if events and events[-1].get("event") in ("stop", "left_out"):
+        return age, 0, None, "almost nothing"
+    explored = max(0, age - loading - (now - since if phase == "download" else 0))
+    over = looked or bool(minutes and explored >= minutes * 60)   # The queue comes last then. Before, exploring goes on after it.
+    after = None if over else max(0, minutes * 60 - explored)
+    if paused_until(events) > now:
+        return age, 0, 0, ""
+    more = f"at most {about(minutes * 60 - explored)} of exploring" if minutes and not over else "" if over else "exploring"
+    if phase != "download":
+        return age, 0, 0, "nearly done exploring" if over else more if minutes else ""
+    recent = took[-60:]
+    if queue and (len(recent) < 6 or now - recent[0] < 60):
+        return age, 0, 0, "" if over else f"its queue, then {more}"
+    rest = queue * (now - recent[0]) / (len(recent) - 1) if queue else 0
+    return age, rest, after, f"about {about(rest)} for its queue" + ("" if over else f", then {more}")
+
+
+def about(seconds):
+    """Rounded, because nothing here is exact."""
+    minutes = seconds / 60
+    if minutes < 55:
+        return f"{max(5, 5 * round(minutes / 5))} min"
+    half = round(minutes / 30) / 2 if minutes < 360 else round(minutes / 60)
+    return f"{half:g} hour" + ("" if half == 1 else "s")
+
+
+def progress_of(archive, name, summary, logs, requested, ended, running):
+    """A bar of the departments of a pull, the time that it took, and about how long it still takes."""
+    now, total = time.time(), max(len(requested), len(logs))
+    if not total:
+        return ""
+    working = len(logs) - len(ended)
+    waiting = max(0, total - len(logs))
+    parts = [("new", "ended", len(ended)), ("had", "working now", working)]
+    events = [event for one in logs.values() for event in one]
+    start = moment(summary.get("started_at")) or min((moment(event.get("at")) for event in events), default=now)
+    until = now if running else moment(summary.get("finished_at")) or max((moment(event.get("at")) for event in events), default=start)
+    body = (f"<section><h2>Progress</h2><p><b>{len(ended)} of {plural(total, 'department')}</b> ended. Time {'so far' if running else 'taken'}: {lasting(until - start)}</p>"
+            + bar(parts, total, f"{len(ended)} of {total} ended") + f"<i></i>{waiting} not started</p>")
+    if running:
+        minutes = whole(summary.get("exploring_minutes"))
+        active = [work_left(one, minutes, now)[:3] for department, one in logs.items() if department not in ended]
+        resumes = max((paused_until(one) for one in logs.values()), default=0)
+        found = time_range(lengths_for(archive, name, summary.get("mode"), logs), active, waiting, max(1, min(64, whole(summary.get("workers")) or 1)))
+        if resumes > now:
+            body += f"<p>{status('warning', f'Waiting for the plan limit to reset, until {datetime.fromtimestamp(resumes, timezone.utc):%H:%M} UTC')}</p>"
+        if not found:
+            body += '<p class="soft">How long it still takes shows once 10 departments have ended, in this pull or earlier ones.</p>'
+        elif not working and not waiting:
+            body += "<p>It is finishing.</p>"
+        else:
+            low, high = about(found[0]), about(found[1])
+            short = low.split()[0] if low.split()[1].rstrip("s") == high.split()[1].rstrip("s") else low
+            span_of = low if low == high else f"{short} to {high}"
+            body += (f"<p>Roughly <b>{span_of}</b> left{' after that' if resumes > now else ''}</p><p class=\"soft\">A guess from how long departments took so far. The last ones are often the longest. "
+                     "Waits for the plan limit that are still to come are not included.</p>")
+            stop = until_stop()
+            if stop is not None and found[1] + max(0, resumes - now) > stop:
+                body += f"<p>{status('warning', f'The instance stops in {lasting(stop)}, which may be too early. To extend: sudo archival extend 2h')}</p>"
+    return body + "</section>"
+
+
 def live(archive, query):
     """What each department of a pull is doing, by default of the latest. It reads the logs only, not the manifests."""
     found = pulls(archive.root)
@@ -617,7 +774,8 @@ def live(archive, query):
     body = f'<p>{status(kind, state)} <a href="{archive.link("/pull", id=name)}">Pull of {pull_time(name)}</a></p>'
     if not running and name == found[-1]["id"]:
         body += '<p class="soft">Nothing is being collected now. This is the latest pull.</p>'
-    body += tiles([("Departments ended", f"{len(ended)} of {max(len(requested), len(logs))}"), ("Files saved", f"{sum(event.get('event') == 'archived' for event in everything):,}"),
+    body += progress_of(archive, name, summary, logs, requested, ended, running)
+    body += tiles([("Files saved", f"{sum(event.get('event') == 'archived' for event in everything):,}"),
                    ("Model tokens used", f"{sum(map(spent, everything)):,}"),
                    ("Tokens in the last 10 minutes", f"{sum(spent(event) for event in everything if spent(event) and now - moment(event.get('at')) < 600):,}"), *host_tiles()])
     view, links = tabs(archive, "/live", query, (("departments", "Departments"), ("pace", "Pace"), ("problems", "Problems")))
@@ -627,13 +785,13 @@ def live(archive, query):
     elif view == "problems":
         body += problems(archive, name, logs)
     else:
-        body += departments_now(archive, name, logs, ended, running)
+        body += departments_now(archive, name, logs, ended, running, whole(summary.get("exploring_minutes")))
         if waiting:
             body += f'<section><h2>{"Not started yet" if running else "Never started"}: {len(waiting)}</h2><p>{", ".join(esc(department) for department in waiting)}</p></section>'
     return "Live", body, running
 
 
-def departments_now(archive, name, logs, ended, running):
+def departments_now(archive, name, logs, ended, running, minutes):
     active, done, now = [], [], time.time()
     for department, events in logs.items():
         used, files = f"{sum(map(spent, events)):,}", sum(event.get("event") == "archived" for event in events)
@@ -644,11 +802,11 @@ def departments_now(archive, name, logs, ended, running):
             continue
         text, model, left = doing(archive, department, events)
         news = next((event for event in reversed(events) if event.get("event") != "phase"), {})
-        active.append((not model, text, (shown, esc(text), status("good", "yes") if model else "no", files, left, used, lasting(now - first), described(news), age(events))))
+        active.append((not model, text, (shown, esc(text), status("good", "yes") if model else "no", files, left, used, lasting(now - first), work_left(events, minutes, now)[3] or "not known", described(news), age(events))))
     body = ""
     if running:
         active.sort(key=lambda item: item[:2])
-        body += "<section><h2>Working now</h2>" + table(("Department", "What it is doing", "Uses credits|", "Saved#", "In queue#", "Tokens#", "Time|", "Latest event", "When|"), [row for _, _, row in active], "No department at this moment.") + "</section>"
+        body += "<section><h2>Working now</h2>" + table(("Department", "What it is doing", "Uses credits|", "Saved#", "In queue#", "Tokens#", "Time so far|", "Still to come", "Latest event", "When|"), [row for _, _, row in active], "No department at this moment.") + "</section>"
     if done:
         done.sort(key=lambda item: item[0], reverse=True)
         body += "<section><h2>Ended</h2>" + table(("Department", "Result", "Saved#", "Tokens#", "Time|", "Left in queue#"), [row for _, row in done]) + "</section>"

@@ -151,6 +151,7 @@ class IsolationTests(OfflineCase):
             )
         summary = json.loads((self.archive / "runs/interrupted-run/summary.json").read_text())
         self.assertEqual(summary["status"], "running")
+        self.assertIn("exploring_minutes", summary)  # The dashboard says how much is left of it.
         self.assertFalse(is_collecting(self.archive))
 
 
