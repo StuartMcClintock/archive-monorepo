@@ -121,7 +121,7 @@ class FinderTransfer(unittest.TestCase):
         self.file.unlink()
         file, target = self.source / "submissions.jsonl", self.destination / "submissions.jsonl"
         lines = [json.dumps({"url": f"https://example.org/{n}", "status": status, "first_copy_before": before}) + "\n"
-                 for n, status, before in ((1, "sent", "none"), (1, "saved", "none"), (2, "saved", "20200101000000"), (3, "already_there", "20200101000000"))]
+                 for n, status, before in ((1, "sent", "none"), (1, "saved", "none"), (2, "saved", "20200101000000"), (3, "already_there", "20200101000000"), (1, "saved", "20261230000000"))]
 
         def pull(text):
             file.write_text(text)
@@ -134,7 +134,7 @@ class FinderTransfer(unittest.TestCase):
             return out.getvalue()
 
         self.assertIn("1 addresses, 1 of them not", pull("".join(lines[:2])))
-        self.assertIn("1 replaced by a newer record", pull("".join(lines[:2]) + '{"cut o\n' + lines[2] + lines[3]))
+        self.assertIn("1 replaced by a newer record", pull("".join(lines[:2]) + '{"cut o\n' + "".join(lines[2:])))
         self.assertIn("3 addresses, 1 of them not", pull(file.read_text()))
         before = target.read_bytes()
         for wrong in ("".join(lines[1:]), lines[0], ""):   # something is missing from the start or the end

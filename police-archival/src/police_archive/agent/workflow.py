@@ -106,6 +106,7 @@ class DepartmentWorkflow:
     def _remember(self, finished: bool = False) -> None:
         if self.state.memory:
             self.state.memory.save(self.state, finished)
+        self.state.addresses.save()
         self.state.queue.save()
 
     def _stop(self, reason: StopReason) -> Phase:
@@ -176,6 +177,7 @@ class DepartmentWorkflow:
                 known
                 for known in self._acquirer.archive.sources.documents.values()
                 if known.classification.category in self.state.categories
+                and known.classification not in self.state.address_only
             ),
             key=lambda known: (known.last_checked_at, known.source_url),
         )
@@ -327,7 +329,7 @@ class DepartmentWorkflow:
         counts = Counter(item.status.value for item in self._acquirer.outcomes.values())
         files = Counter(
             entry.classification.category.value for entry in self._acquirer.archive.entries
-        )
+        ) + state.addresses.by_category()
         observation = state.observation(counts, MAX_OBSERVATION_CHARS, files)
         # Four characters per token is rough, but this only decides whether to start a turn.
         estimate = (len(observation) + _OVERHEAD_CHARS) // 4

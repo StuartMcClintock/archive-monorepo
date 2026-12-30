@@ -29,7 +29,7 @@ from police_archive.fetch.html import ParsedLink, ParsedPage, url_filename
 from police_archive.models import Category, Classification
 from police_archive.network.url_policy import host_of
 from police_archive.storage.memory import KNOWN, LATER, Memory, stable_url
-from police_archive.storage.queue import DownloadQueue
+from police_archive.storage.queue import ADDRESS_ONLY, AddressList, DownloadQueue
 
 LINK_WINDOW = 60
 EXTERNAL_WINDOW = 15
@@ -42,6 +42,10 @@ NEW, ARCHIVED, UNAPPROVED, SKIPPED = "new", "archived", "unapproved_host", "skip
 LEFT_OUT, HAS_MINUTES = "kind_left_out_for_now", "its_meeting_has_minutes"
 QUEUED = "queued"
 MINUTES_MAY_FOLLOW = "minutes_may_follow"  # A later run decides.
+_MEETING_KINDS = {
+    "minutes": Classification.MEETING_MINUTES, "agenda": Classification.MEETING_AGENDA,
+    "packet": Classification.MEETING_PACKET,
+}
 _DATED = re.compile(
     r"(?<!\d)(?:19|20)\d\d(?!\d)|\b(?:january|february|march|april|june|july|august|september|"
     r"october|november|december|quarter|older|previous|next|archives?)\b",
@@ -59,6 +63,7 @@ class LinkRecord:
     fresh: bool = False  # No earlier run decided on it.
     second_look: bool = False
     why: str = ""  # It was skipped.
+    kind: Classification | None = None  # If only its address is noted.
     path: list[str] = field(default_factory=list)  # From an earlier run, if no page led here now.
     depth: int | None = None  # The same.
 
@@ -95,6 +100,7 @@ class AgentState:
     categories: tuple[Category, ...] = tuple(Category)
     # Within the categories. What is not in here is left out for now.
     kinds: frozenset[Classification] = frozenset(Classification)
+    address_only: frozenset[Classification] = frozenset()  # Noted, but not downloaded.
     agendas_after_days: int | None = None  # Only without minutes. None: every agenda.
     memory: Memory | None = None  # Of earlier runs. The scout has none.
     seconds: float | None = None  # For exploring the website.
@@ -123,6 +129,7 @@ class AgentState:
     tokens_estimated: int = 0  # Stands in for unreported usage, for the budget only.
     turns_without_usage: int = 0
     queue: DownloadQueue = field(default_factory=DownloadQueue)
+    addresses: AddressList = field(default_factory=AddressList)
     _by_url: dict[str, str] = field(default_factory=dict)
     _minutes: dict[date, list[frozenset[str]]] = field(default_factory=dict)  # Bodies by day.
     _minutes_urls: set[str] = field(default_factory=set)
@@ -157,6 +164,8 @@ class AgentState:
             record.status = ARCHIVED
         elif link.url in self.queue:
             record.status = QUEUED
+        elif self.addresses.holds(link.url, self.address_only):
+            record.status = ADDRESS_ONLY
         elif self.memory and (decided := self.memory.status_of(link.url)):
             record.status = decided
         else:
@@ -203,6 +212,16 @@ class AgentState:
         names += link.path
         return list(dict.fromkeys(name for name in names if name))[:20]
 
+    def note_address(
+        self, record: LinkRecord, kind: Classification, found_on: str | None = None
+    ) -> None:
+        """Instead of a download. The file can then be submitted to another archive."""
+        page = self.pages.get(record.page_id or "")
+        record.status, record.kind = ADDRESS_ONLY, kind
+        self.addresses.note(record.url, ADDRESS_ONLY, kind, record.link,
+                            next(iter(self.days_of(record)), None),
+                            page.url if page else found_on)
+
     # ---- meetings
 
     def days_of(self, record: LinkRecord) -> list[date]:
@@ -239,7 +258,13 @@ class AgentState:
             (record, part) for record, part in files
             if part and (record.link.kind == "document" or self.days_of(record))
         ]
+        any_date = not (self.department.collect_from or self.department.collect_to)
         for record, part in files:
+            kind = _MEETING_KINDS[part]
+            if record.status == NEW and kind in self.address_only and any_date and (
+                self.days_of(record)
+            ):
+                self.note_address(record, kind)  # Its day and its words leave nothing to decide.
             if part == "minutes":
                 self._minutes_urls.add(self._pair(record.url, "minutes"))
                 for day in self.days_of(record):
@@ -247,14 +272,14 @@ class AgentState:
             elif part == "agenda":
                 self._agendas.append(record)
             elif record.status == NEW and Classification.MEETING_PACKET not in self.kinds:
-                record.status = LEFT_OUT
-        if self.agendas_after_days is None:
+                record.status, record.kind = LEFT_OUT, kind
+        if self.agendas_after_days is None or Classification.MEETING_AGENDA in self.address_only:
             return
         for record in self._agendas:  # Of all pages: this one may hold the minutes for them.
             if record.status != NEW:
                 continue
             if self.minutes_exist(record):
-                record.status = HAS_MINUTES
+                record.status, record.kind = HAS_MINUTES, Classification.MEETING_AGENDA
             elif self.minutes_may_follow(record):
                 record.status = MINUTES_MAY_FOLLOW
 
@@ -478,7 +503,10 @@ class AgentState:
                 kind.value for kind in Classification
                 if kind.category in self.categories and kind not in self.kinds
             ),
-            "agendas": "all" if self.agendas_after_days is None else "only_without_minutes",
+            "agendas": "all" if (
+                self.agendas_after_days is None
+                or Classification.MEETING_AGENDA in self.address_only
+            ) else "only_without_minutes",
             "files_by_category": {
                 category.value: files[category.value] for category in self.categories
             },
@@ -541,7 +569,9 @@ class AgentState:
             "link_totals": {
                 "all": len(internal),
                 "unhandled": sum(record.status == NEW for record in internal),
-                "already_archived": sum(record.status == ARCHIVED for record in internal),
+                "already_archived": sum(
+                    record.status in (ARCHIVED, ADDRESS_ONLY) for record in internal
+                ),
                 "decided_in_earlier_runs": sum(
                     record.status in (KNOWN, LATER) for record in internal
                 ),

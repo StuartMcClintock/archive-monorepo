@@ -16,7 +16,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from police_archive.config import ConfigError, WaybackSettings
-from police_archive.models import Category
+from police_archive.models import Category, Classification
 from police_archive.network.connector import UpstreamError, UpstreamResponse
 from police_archive.wayback import submit
 from police_archive.wayback.submit import (
@@ -147,7 +147,8 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         async def sleep(seconds: float) -> None:
             self.time += seconds
         self.log = Log(self.log.path)
-        items = candidates(self.archive, categories or MEETINGS, self.log)
+        kinds = {kind for kind in Classification if kind.category in (categories or MEETINGS)}
+        items = candidates(self.archive, kinds, self.log)
         service = Service(self.fake, KEY, "police-archive/0.1", self.rules.keep_days)
         submitter = Submitter(service, self.log, self.rules, sleep=sleep, now=self.now,
                               clock=lambda: self.time)
@@ -168,7 +169,9 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         path.write_text(json.dumps({"files": {
             "1": {"url": "https://b.example/packet", "why": "kind_left_out_for_now"},
             "2": {"url": "https://b.example/agenda", "why": "its_meeting_has_minutes"},
-            "3": {"url": "http://10.0.0.1/", "why": "its_meeting_has_minutes"}, "4": 5}}))
+            "3": {"url": "http://10.0.0.1/", "why": "its_meeting_has_minutes"}, "4": 5,
+            "5": {"url": "https://b.example/survey", "why": "address_only",
+                  "classification": "resident_survey"}}}))
         done = await self.submit()
         self.assertEqual(self.sent(), ["packet", "agenda", "a0", "b0", "a1", "b1"])
         self.assertEqual(done.counts, {"first": 6})
@@ -178,8 +181,8 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.fake.forms.clear()
         await self.submit()
         self.assertEqual(self.sent(), [])  # Nothing is ever submitted twice.
-        await self.submit(Category.CALLS)
-        self.assertEqual(self.sent(), ["log"])
+        await self.submit(Category.CALLS, Category.RESIDENTS)
+        self.assertEqual(self.sent(), ["survey", "log"])
 
     async def test_the_limits_of_the_service_are_kept(self) -> None:
         self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(30)))
@@ -299,6 +302,9 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         lines = {n: self.log.last[f"https://a.example/{n}?a=1&b=2"] for n in names}
         self.assertEqual([lines[n]["first_copy_before"] for n in names],
                          ["none", "20240506070809", "20010203040506"])
+        self.assertEqual(lines["none"]["category"], "meetings")
+        self.assertIn("  1 had an older copy, and now a new one: 1 meeting_minutes",
+                      self.log.totals())
         self.assertEqual(lines["none"]["looked_up_at"], "2026-12-30T12:00:00Z")
         self.assertRegex(lines["none"]["timestamp"], "^20261230")
         text = self.log.path.read_text()
@@ -351,7 +357,10 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([form["if_not_archived_within"] for form in self.fake.forms],
                          ["3650d", "1d", "1d"])
         self.assertEqual(self.statuses(), {"f": "saved"})
-        self.assertIn("had an older copy", " ".join(self.log.totals()))
+        # It was new once, and that stays true.
+        for log in (self.log, Log(self.log.path)):
+            self.assertEqual(log.totals(), ["  1 were not in the Wayback Machine before, and now "
+                                            "are: 1 meeting_minutes"])
 
     def test_only_a_complete_key_is_accepted(self) -> None:
         path = self.root / "key"
@@ -363,7 +372,9 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submit.load_key(path), KEY)
 
     def test_without_live_nothing_is_sent(self) -> None:
-        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"),
+                   ("https://a.example/l", "incident_log"),
+                   ("https://a.example/u", "unsolved_case"))
         settings = mock.Mock(wayback=self.rules)
         real = Path
 
@@ -376,6 +387,11 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             submit.main([])
             self.assertIn("1 addresses", self.said.getvalue())
             self.assertIn("nothing was sent", self.said.getvalue())
+            self.assertIn("2 are not chosen (--category, --kind): 1 incident_log, 1 unsolved_case",
+                          self.said.getvalue())
+            submit.main(["--category", "calls", "--kind", "unsolved_case"])
+            self.assertIn("2 addresses are not submitted yet: 1 incident_log, 1 unsolved_case",
+                          self.said.getvalue())
             with self.assertRaisesRegex(SystemExit, "live operation is disabled"):
                 submit.main(["--live"])
 
