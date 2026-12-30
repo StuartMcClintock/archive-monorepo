@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
+import functools
 import io
 import json
 import unittest
@@ -13,12 +15,13 @@ from typing import Any
 from unittest import mock
 
 from police_archive import cli
+from police_archive.agent.state import AgentState
 from police_archive.config import Mode
-from police_archive.llm.base import Decision, ErrorCategory, LlmError
+from police_archive.llm.base import Decision, ErrorCategory, LlmError, ToolCall
 from police_archive.llm.contract import LlmConfig
 from police_archive.llm.session import RunModel
 from police_archive.orchestration.runner import run_collection
-from tests.support.fakes import ALPHAVILLE, OfflineCase, html
+from tests.support.fakes import ALPHAVILLE, GAMMATON, OfflineCase, html, pdf
 
 CONFIG = LlmConfig(provider="openai", backend="cli", model="fixture-model", max_concurrency=2)
 C = ErrorCategory
@@ -237,6 +240,124 @@ class RetryTests(OfflineCase):
                     await model.decide("{}")
                 self.assertEqual(caught.exception.code, "run_halted")
                 self.assertEqual(model.report()["requests"], 1)
+
+
+class PauseTests(OfflineCase):
+    """A plan with a limit that resets after some hours, on a clock that only waiting moves."""
+
+    departments = [GAMMATON]
+    llm = CONFIG
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = 0.0
+        self.said: list[str] = []
+        self.asked: list[float] = []
+
+    def plan(self, limits: list[tuple[float, float]], told: bool = True,
+             answer: Any = None, longest: float = 21_600) -> RunModel:
+        """Every request between the two times of a limit is refused."""
+        case = self
+
+        class Client:
+            async def decide(self, observation: str) -> Decision:
+                case.asked.append(case.now)
+                await asyncio.sleep(0)
+                for start, end in limits:
+                    if start <= case.now < end:
+                        raise LlmError(C.SUBSCRIPTION_EXHAUSTED,
+                                       retry_after=end - case.now if told else 1800)
+                return answer(json.loads(observation)) if answer else Decision(calls=[])
+
+        async def sleep(seconds: float) -> None:
+            until = self.now + seconds
+            await asyncio.sleep(0)
+            self.now = max(self.now, until)
+
+        return RunModel(Client(), CONFIG, max_pause=longest, sleep=sleep, say=self.said.append,
+                        clock=lambda: self.now)
+
+    async def test_all_requests_wait_once_for_the_reset(self) -> None:
+        model = self.plan([(0, 7200)])
+        await asyncio.gather(*(model.decide("{}") for _ in range(5)))
+        self.assertEqual(len([at for at in self.asked if at < 7200]), 2)  # Those already running.
+        self.assertEqual(self.now, 7260)
+        report = model.report()
+        self.assertEqual((report["pauses"], report["paused_seconds"], len(self.said)),
+                         (1, 7260, 1))
+        self.assertIsNone(report["halted_by"])
+
+    async def test_without_a_time_it_tries_again_every_half_hour(self) -> None:
+        model = self.plan([(0, 7000)], told=False)
+        await model.decide("{}")
+        self.assertEqual(self.asked, [0, 1860, 3720, 5580, 7440])
+
+    async def test_a_limit_that_lasts_too_long_ends_the_run(self) -> None:
+        for limits, told in ([(0, 90_000)], True), ([(0, 90_000)], False):
+            self.now, self.asked = 0, []
+            model = self.plan(limits, told)
+            with self.subTest(told=told), self.assertRaises(LlmError):
+                await model.decide("{}")
+            self.assertEqual(model.report()["quota_termination"], "subscription_exhausted")
+            self.assertLessEqual(self.now, 21_600)
+        # Several limits in one run are fine, if there is an answer between them.
+        self.now = 0
+        model = self.plan([(0, 18_000), (20_000, 38_000)])
+        await model.decide("{}")
+        self.now = 20_000
+        await model.decide("{}")
+        self.assertEqual(model.report()["pauses"], 2)
+
+    async def test_the_queue_is_downloaded_during_the_wait(self) -> None:
+        site = "https://gammaton.example"
+        names = ("a", "b", "c")
+        self.upstream.replies |= {
+            f"{site}/pd/dispatch": html("<html>" + "".join(
+                f"<a href='/{n}.pdf'>Minutes {n}</a>" for n in names)),
+            **{f"{site}/{n}.pdf": pdf(n) for n in names}}
+        done: list[float] = []
+
+        def answer(seen: dict[str, Any]) -> Decision:
+            if len(self.asked) == 1:
+                self.now = 100  # The limit is reached after the first answer.
+                calls = [ToolCall(name="download_document", arguments={
+                    "link_id": link["id"], "classification": "meeting_minutes"})
+                    for link in seen["current_page"]["links"]]
+            elif not done:  # One more turn, which would be too late if the wait counted.
+                done.extend([self.now, len(list(self.archive.glob("US/*/*/*/originals/*")))])
+                calls = [ToolCall(name="list_links", arguments={"page_id": "P1"})]
+            else:
+                calls = [ToolCall(name="finish_collection", arguments={"summary": "done"})]
+            return Decision(calls=calls)
+
+        model = self.plan([(50, 18_000)], answer=answer)
+        self.configuration.settings.run.no_limits = True
+        self.configuration.settings.run.department_minutes = 60
+        dependencies = dataclasses.replace(self.dependencies(), model=model)
+        state = functools.partial(AgentState, clock=lambda: self.now)
+        with mock.patch("police_archive.orchestration.job.AgentState", state):
+            summary = await run_collection(
+                self.configuration, self.configuration.departments, Mode.BACKFILL, dependencies)
+        result = summary["departments"]["gammaton-pd"]
+        self.assertEqual((result["stop_reason"], result["counts"]["collected"]), ("finished", 3))
+        self.assertEqual(done, [18_060, 3])  # All were saved before the model answered again.
+        self.assertEqual((summary["llm"]["pauses"], result["usage"]["agent_turns"]), (1, 3))
+
+    async def test_the_wait_does_not_use_up_the_time_of_a_department(self) -> None:
+        finish = [ToolCall(name="finish_collection", arguments={"summary": "done"})]
+        model = self.plan([(0, 7200)], answer=lambda _: Decision(calls=finish))
+        sleep = model._sleep
+
+        async def slow(seconds: float) -> None:
+            await asyncio.sleep(0.4)
+            await sleep(seconds)
+
+        model._sleep = slow
+        self.configuration = self.make_configuration(agent_timeout_seconds=0.3)
+        dependencies = dataclasses.replace(self.dependencies(), model=model)
+        summary = await run_collection(
+            self.configuration, self.configuration.departments, Mode.BACKFILL, dependencies)
+        self.assertEqual(summary["departments"]["gammaton-pd"]["stop_reason"], "finished")
 
 
 if __name__ == "__main__":

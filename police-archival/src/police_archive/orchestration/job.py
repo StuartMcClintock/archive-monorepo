@@ -126,7 +126,8 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
     )
     error: str | None = None
     try:
-        async with asyncio.timeout(limits.agent_timeout_seconds):
+        async with asyncio.timeout(limits.agent_timeout_seconds) as timeout:
+            state.on_pause = lambda seconds: timeout.reschedule((timeout.when() or 0) + seconds)
             stop = await DepartmentWorkflow(state, acquirer, dependencies.model).run()
         reason = stop.value
         if stop is StopReason.NO_ACCESSIBLE_SOURCE:
