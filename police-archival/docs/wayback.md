@@ -47,7 +47,7 @@ With `--limit` it submits only what is on the list at the start.
 
 | Limit | Here | Allowed for one account |
 |---|---|---|
-| New copies a minute | 5 | 7 |
+| New copies a minute | 5, and at most one look at the index every 4 seconds | 7 |
 | New copies a day | 7,200 at most | 30,000 |
 | Bytes a day (UTC) | 4.5 GB, of files whose size is known | 5 GB |
 
@@ -84,6 +84,11 @@ it sends nothing. Lines are only added:
 | `saved` | `none` | **It was not there before, and now is.** This is the number to quote |
 | `saved` | a time | It had an older copy, and now has a new one |
 | `already_there` | a time | It had one, so nothing was sent |
+
+`./infra dashboard` shows them on the page "Wayback Machine", with a bar for the whole list over all runs. "Done" means that an
+address has an answer, not that it was saved. While a collection runs, the list grows, so the percentage can go down.
+The time left is a rough estimate from the last hours. The job notes the numbers for this in `progress.json` beside the
+record; losing that file does no harm.
 
 `sudo archival wayback police` counts these over all runs, by kind. Copy the record to your Mac after each run with
 `./infra pull-findings police --submissions`, because the instance has the only other one. It refuses a record that

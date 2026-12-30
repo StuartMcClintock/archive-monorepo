@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import fcntl
 import json
 import os
@@ -47,7 +48,13 @@ from police_archive.security.preflight import (
     require_live_opt_in,
 )
 from police_archive.storage.memory import stable_url
-from police_archive.util import COLLECTING_NAME, UnsafePathError, iso, read_regular
+from police_archive.util import (
+    COLLECTING_NAME,
+    UnsafePathError,
+    atomic_write_json,
+    iso,
+    read_regular,
+)
 
 SAVE = "https://web.archive.org/save"
 STATUS = f"{SAVE}/status"
@@ -57,9 +64,12 @@ LOG_NAME = "submissions.jsonl"
 MAX_FILE = 256 * 1024 * 1024  # Of our own manifests and lists.
 MAX_ANSWER = 16 * 1024 * 1024  # The answer about a page lists everything that it loaded.
 TIMEOUT = 60.0
+SHORT_TIMEOUT = 20.0  # For questions. They take a second or two, and can be asked again.
 POLL_SECONDS = 15.0
 GIVE_UP_SECONDS = 900.0  # The answer about a job is kept for a limited time only.
 FIRST_WAIT, LONGEST_WAIT = 60.0, 900.0  # After a refusal. It doubles.
+NO_ANSWER_WAIT = 10.0  # One lost connection is no refusal. The second in a row counts as one.
+LOOK_PAUSE = 4.0  # After a look without a submission. The index refuses about one a second.
 MAX_REFUSALS = 6  # Of the service, in a row.
 MAX_HOST_REFUSALS = 5  # Of one website, in a row. Then the others have their turn.
 MAX_TRIES = 3  # In as many runs.
@@ -69,6 +79,8 @@ READ_AGAIN_SECONDS = 600.0
 # started may also need some minutes until it shows.
 QUIET_SECONDS = 900.0
 SERVICE_PAUSE = 3600.0
+PROGRESS_NAME = "progress.json"
+PROGRESS_SECONDS = 15.0  # After 5 minutes without one, the dashboard says it stopped.
 
 SAVED, HAD, FAILED, RETRY = "saved", "already_there", "failed", "try_again"
 SENT = "sent"  # Accepted, without a result yet.
@@ -197,6 +209,41 @@ class Log:
                    if line["status"] == SAVED and str(line.get("at")).startswith(day))
 
 
+def is_final(line: dict[str, Any]) -> bool:
+    """No run asks again, unless the file changes."""
+    tries = line.get("tries")
+    return line.get("status") in _DONE or (type(tries) is int and tries >= MAX_TRIES)
+
+
+class Progress:
+    """How much of the whole list has an answer, over all runs, for the dashboard."""
+
+    def __init__(self, path: Path, items: Callable[[], list[Item]], log: Log) -> None:
+        self._path, self._items, self._log = path, items, log
+        self._open: set[str] = set()
+        self._total = 0
+        self._started = iso()
+        self.collecting = False
+
+    def read(self) -> None:
+        try:
+            self._open = {stable_url(item.url) for item in self._items()}
+        except (OSError, ValueError):  # For example moved a moment ago.
+            return
+        answered = {key for key, line in self._log.last.items() if is_final(line)}
+        self._total = len(self._open | answered)
+
+    def answered(self, item: Item) -> None:
+        self._open.discard(stable_url(item.url))
+
+    def write(self, state: str, until: str | None = None, message: str | None = None) -> None:
+        with contextlib.suppress(OSError):  # Never worth ending a run.
+            atomic_write_json(self._path, {
+                "at": iso(), "started_at": self._started, "state": state, "until": until,
+                "message": message, "total": self._total, "left": len(self._open),
+                "collecting": self.collecting})
+
+
 def _lines(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -301,7 +348,7 @@ class Service:
         query = urlencode({"url": url, "output": "json", "fl": "timestamp", "limit": "1",
                            "filter": "statuscode:200"})
         return await self._request("GET", f"{INDEX}?{query}", {
-            "Accept-Encoding": "identity", "User-Agent": self._agent})
+            "Accept-Encoding": "identity", "User-Agent": self._agent}, timeout=SHORT_TIMEOUT)
 
     async def submit(self, item: Item) -> tuple[int, dict[str, str], Any]:
         return await self._post(SAVE, {
@@ -313,20 +360,23 @@ class Service:
         })
 
     async def results(self, jobs: Iterable[str]) -> tuple[int, dict[str, str], Any]:
-        return await self._post(STATUS, {"job_ids": ",".join(jobs)})
+        return await self._post(STATUS, {"job_ids": ",".join(jobs)}, SHORT_TIMEOUT)
 
-    async def _post(self, url: str, form: dict[str, str]) -> tuple[int, dict[str, str], Any]:
-        return await self._request("POST", url, self._headers, urlencode(form).encode())
+    async def _post(
+        self, url: str, form: dict[str, str], timeout: float = TIMEOUT,
+    ) -> tuple[int, dict[str, str], Any]:
+        return await self._request("POST", url, self._headers, urlencode(form).encode(), timeout)
 
     async def _request(
         self, method: str, url: str, headers: dict[str, str], body: bytes | None = None,
+        timeout: float = TIMEOUT,
     ) -> tuple[int, dict[str, str], Any]:
         """Status 0 means that there was no answer."""
         data = bytearray()
         try:
             async with (
-                asyncio.timeout(TIMEOUT),
-                self._upstream.open(method, url, headers, TIMEOUT, body) as response,
+                asyncio.timeout(timeout),
+                self._upstream.open(method, url, headers, timeout, body) as response,
             ):
                 async for chunk in response.body:
                     data += chunk
@@ -343,7 +393,7 @@ class Service:
 @dataclass
 class _Job:
     item: Item
-    since: float
+    since: float | None
     sent: datetime
 
 
@@ -353,7 +403,11 @@ class Submitter:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        progress: Progress | None = None,
     ) -> None:
+        self._progress, self._told = progress, (-PROGRESS_SECONDS, "")
+        self._pause: tuple[float, str, str] | None = None  # Until when, also as text, and why.
+        self._captured = False  # Whether the latest item needed a submission.
         self._service, self._log, self._rules = service, log, rules
         self._sleep, self._clock, self._now = sleep, clock, now
         self._jobs: dict[str, _Job] = {}
@@ -371,10 +425,15 @@ class Submitter:
         next_read = now + READ_AGAIN_SECONDS
         quiet: float | None = None  # Since when nothing is left and nothing is being collected.
         problem: Stop | None = None
+        if self._progress:
+            self._progress.read()
         while True:
             now = self._clock()
+            self._tell(now, bool(waiting or self._jobs), source)
             if source and problem is None and now >= next_read:
                 waiting = deque(self._new(source, waiting))
+                if self._progress:
+                    self._progress.read()
                 next_read = now + READ_AGAIN_SECONDS
             if not waiting and not self._jobs:
                 if source is None or problem:
@@ -396,7 +455,7 @@ class Submitter:
                     self.counts["skipped"] += 1  # Nothing is noted, so the next run tries again.
                     self._handled.add(item.key)
                     continue
-                pause = 60 / self._rules.captures_per_minute
+                self._captured = False
                 try:
                     self._check_day(item)
                     again = await self._submit(item)
@@ -409,12 +468,13 @@ class Submitter:
                     waiting.appendleft(item)
                 else:
                     self._handled.add(item.key)
-                next_submit = self._clock() + max(pause, again)
+                pause = 60 / self._rules.captures_per_minute if self._captured else LOOK_PAUSE
+                next_submit = max(now + pause, self._clock() + max(1.0, again))
             elif self._jobs and now >= next_poll:
-                pause = POLL_SECONDS
                 try:
-                    await self._poll()
+                    pause = await self._poll() or POLL_SECONDS
                 except Stop as exc:
+                    pause = POLL_SECONDS
                     refused = self._refusals[STATUS] >= MAX_REFUSALS
                     if self._waits(exc, source) and isinstance(exc, Later):
                         if refused:
@@ -434,9 +494,20 @@ class Submitter:
                     times.append(next_submit)
                 if source and problem is None:
                     times.append(next_read)
-                await self._sleep(max(0.05, min(times) - now))
+                await self._sleep(min(60.0, max(0.05, min(times) - now)))
         if problem:
             raise problem
+
+    def _tell(self, now: float, busy: bool, source: Source | None) -> None:
+        if self._progress is None:
+            return
+        if self._pause and now >= self._pause[0]:
+            self._pause = None
+        state = "waiting" if self._pause else "submitting" if busy else "watching"
+        if state != self._told[1] or now - self._told[0] >= PROGRESS_SECONDS:
+            self._told = now, state
+            self._progress.collecting = bool(source and source.collecting())
+            self._progress.write(state, *(self._pause or (0, None, None))[1:])
 
     def _new(self, source: Source, waiting: Iterable[Item]) -> list[Item]:
         """The list as it is now, without what this run has dealt with."""
@@ -455,6 +526,8 @@ class Submitter:
             return False
         print(f"{iso(self._now())} waiting for {problem.seconds / 3600:.1f} hours: {problem}",
               flush=True)
+        until = self._now() + timedelta(seconds=problem.seconds)
+        self._pause = self._clock() + problem.seconds, f"{until:%Y-%m-%dT%H:%M:%SZ}", str(problem)
         return True
 
     def _tomorrow(self, message: str) -> Later:
@@ -475,7 +548,7 @@ class Submitter:
             status, headers, answer = await self._service.first_copy(item.url)
             found = _first(answer) if status == 200 else None
             if found is None:
-                return self._refused(INDEX, headers, f"index_http_{status}")
+                return self._refused(INDEX, headers, f"index_http_{status}", status == 0)
             self._refusals[INDEX] = 0
             item.before, item.checked = found, iso(self._now())
             oldest = self._now() - timedelta(days=self._rules.keep_days)
@@ -483,6 +556,7 @@ class Submitter:
                 self._note(item, HAD, timestamp=found)
                 return 0
         sent = self._now()
+        self._captured = True
         status, headers, answer = await self._service.submit(item)
         if status == 401:
             raise Stop("the Internet Archive refuses the key: "
@@ -506,27 +580,33 @@ class Submitter:
             self._refusals[SAVE] = 0
             self._judge(item, code)
             return 0
-        return self._refused(SAVE, headers, code or f"http_{status}")
+        return self._refused(SAVE, headers, code or f"http_{status}", status == 0)
 
-    def _refused(self, what: str, headers: dict[str, str], code: str) -> float:
+    def _refused(
+        self, what: str, headers: dict[str, str], code: str, no_answer: bool,
+    ) -> float:
         """The service has no room, or gave an answer that is not understood."""
         self._refusals[what] += 1
         self.codes[code] += 1
         if self._refusals[what] >= MAX_REFUSALS:
             raise Later(f"the Internet Archive refused {MAX_REFUSALS} requests in a row ({code}). "
                         "Try again in some hours", SERVICE_PAUSE)
+        if no_answer and self._refusals[what] == 1:
+            return NO_ANSWER_WAIT
         asked = headers.get("retry-after", "")
         wait = min(LONGEST_WAIT, FIRST_WAIT * 2 ** (self._refusals[what] - 1))
         return max(wait, float(asked)) if re.fullmatch(r"\d{1,4}", asked) else wait
 
-    async def _poll(self) -> None:
+    async def _poll(self) -> float:
+        """0, or the seconds after which to ask again. New files are submitted meanwhile."""
         status, headers, answer = await self._service.results(self._jobs)
         if status != 200 or not isinstance(answer, list | dict):
-            await self._sleep(self._refused(STATUS, headers, f"status_http_{status}"))
             for job in self._jobs.values():
-                job.since = self._clock()  # They were not asked about, so they are not late.
-            return
+                job.since = None  # Nothing is known about them, so they are not late.
+            return self._refused(STATUS, headers, f"status_http_{status}", status == 0)
         self._refusals[STATUS] = 0
+        for job in self._jobs.values():
+            job.since = self._clock() if job.since is None else job.since
         for result in answer if isinstance(answer, list) else [answer]:
             if not isinstance(result, dict) or result.get("job_id") not in self._jobs:
                 continue
@@ -535,9 +615,10 @@ class Submitter:
             elif result.get("status") == "error":
                 self._judge(self._jobs.pop(result["job_id"]).item, _code(result) or "unknown")
         for name, job in list(self._jobs.items()):
-            if self._clock() - job.since > GIVE_UP_SECONDS:
+            if job.since is not None and self._clock() - job.since > GIVE_UP_SECONDS:
                 del self._jobs[name]
                 self._judge(job.item, "no-result")
+        return 0
 
     def _success(self, job: _Job, result: dict[str, Any]) -> None:
         stamp = str(result.get("timestamp"))
@@ -565,6 +646,8 @@ class Submitter:
 
     def _note(self, item: Item, status: str, **more: Any) -> None:
         self._log.write(item, status, **more)
+        if self._progress and is_final(self._log.last[stable_url(item.url)]):
+            self._progress.answered(item)
         self.counts["first" if status == SAVED and item.before == NONE else status] += 1
         if sum(self.counts.values()) - self._shown >= SHOW_EVERY:
             self._shown = sum(self.counts.values())
@@ -638,10 +721,14 @@ def main(argv: list[str] | None = None) -> None:
             key = load_key()
         log = Log(Path("/data/wayback") / LOG_NAME)
         kinds = {Classification(name) for name in args.kind or []}
-        if args.category or not args.kind:
-            categories = {Category(name) for name in args.category or rules.categories}
+        usual = {kind for kind in Classification
+                 if kind.category in rules.categories and kind not in rules.leave_out}
+        if args.category:
             kinds |= {kind for kind in Classification
-                      if kind.category in categories and kind not in rules.leave_out}
+                      if kind.category in {Category(name) for name in args.category}
+                      and kind not in rules.leave_out}
+        elif not args.kind:
+            kinds = usual
         archive = Path("/data/archive")
         items = candidates(archive, kinds, log)
         others = candidates(archive, set(Classification) - kinds, log)
@@ -663,16 +750,27 @@ def main(argv: list[str] | None = None) -> None:
         print("nothing was sent. Add --live to submit")
         return
     print(f"Submitting {len(items)}, at the same time: {rules.max_active}", flush=True)
+    # Of the whole list, also if this run is about a part of it.
+    progress = Progress(log.path.with_name(PROGRESS_NAME),
+                        lambda: candidates(archive, kinds | usual, log), log)
     submitter = Submitter(
-        Service(HttpsUpstream(), key, settings.run.user_agent, rules.keep_days), log, rules)
+        Service(HttpsUpstream(), key, settings.run.user_agent, rules.keep_days), log, rules,
+        progress=progress)
+    end: tuple[str, str | None] = "ended", "an error. See: sudo archival logs police --wayback"
     try:
         source = Source(lambda: candidates(archive, kinds, log), lambda: is_collecting(archive))
         asyncio.run(submitter.run(items, source if args.limit is None else None))
+        end = "complete", None
         print("submission complete")
     except Stop as exc:
+        end = "ended", str(exc)
         print(f"submission ended early: {exc}")
     except KeyboardInterrupt:
+        end = "interrupted", None
         print("submission interrupted. The next run goes on")
+    finally:
+        progress.collecting = is_collecting(archive)
+        progress.write(end[0], message=end[1])
     print("\n".join([submitter.summary(), "All runs so far:", *log.totals()]), flush=True)
 
 

@@ -45,6 +45,8 @@ a{color:var(--link)}h1{font-size:22px;margin:14px 0 4px}h2{font-size:16px;margin
 section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin:14px 0;overflow-x:auto}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}.tiles div{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px}
 .hero{text-align:center;padding:30px 16px}.hero strong{display:block;font-size:76px;line-height:1.1;font-weight:650;color:var(--full);font-variant-numeric:tabular-nums}.hero span{font-size:18px}
+.bar{display:block;width:100%;height:18px;border-radius:4px;background:var(--line);margin:10px 0}.bar .new{fill:var(--full)}.bar .had{fill:var(--part)}.bar .not{fill:var(--critical)}
+.key .new{background:var(--full)}.key .had{background:var(--part)}.key .not{background:var(--critical)}
 .tiles span{display:block;color:var(--soft);font-size:13px}.tiles strong{font-size:22px;font-weight:600}
 table{border-collapse:collapse;width:100%;min-width:760px}th,td{text-align:left;padding:7px 12px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--soft);font-weight:500;font-size:13px}
 tr:last-child td{border-bottom:0}.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.d{white-space:nowrap}td{overflow-wrap:anywhere}
@@ -430,12 +432,81 @@ def counted(first, last, key, name):
     return cells
 
 
+def answered(line):
+    """No run asks again. The same rule as is_final in submit.py, which allows three tries."""
+    return line.get("status") in ("saved", "already_there", "failed") or whole(line.get("tries")) >= 3
+
+
+def noted_progress():
+    """What the latest Wayback job noted, and whether it is still running. It notes something at least every minute or so."""
+    note = next(_objects(_read(BASE / "wayback/progress.json", BASE).replace("\n", " ")), {})
+    if not whole(note.get("total")) or whole(note.get("left")) > note["total"]:
+        return {}, False
+    running = note.get("state") in ("submitting", "waiting", "watching") and time.time() - moment(note.get("at")) < 300
+    return note, running
+
+
+def percent(note):
+    """Rounded down, so that 100% means that nothing is left."""
+    return f"{(note['total'] - note['left']) * 1000 // note['total'] / 10:.1f}%"
+
+
+def time_left(note, last):
+    """At the pace of the last hours. Nothing before there is an hour of it, because it would only be a guess."""
+    since = max(moment(note.get("started_at")), time.time() - 6 * 3600)
+    hours = (time.time() - since) / 3600
+    count = sum(answered(line) and moment(line.get("at")) >= since for line in last.values())
+    if hours < 1 or count < 20:
+        return "How long it takes shows after an hour of submitting."
+    left = note["left"] / (count / hours)
+    rest = f"{left / 24:.0f} days" if left >= 48 else f"{left:.0f} hours" if left >= 2 else "2 hours or less"
+    return f"About {rest} of running at the pace of the last {plural(round(hours), 'hour')} ({count / hours / 60:.1f} a minute). This is a rough estimate."
+
+
+def backlog(first, last):
+    """A bar of the whole list over all runs, since one job often ends with the instance."""
+    note, running = noted_progress()
+    if not note:
+        return ""
+    total, left, state = note["total"], note["left"], note.get("state")
+    ended = [line for url, line in last.items() if url not in first and answered(line)]
+    there = sum(line["status"] in ("saved", "already_there") for line in ended)
+    parts = [("new", "new to the Wayback Machine", len(first)), ("had", "already there", there), ("not", "could not be saved", len(ended) - there)]
+    shapes, start = "", 0
+    for name, _, count in parts:
+        width = min(count / total * 100, 100 - start)
+        shapes += f'<rect class="{name}" x="{start:.3f}%" y="0" width="{width:.3f}%" height="18"/>'
+        start += width
+    ago = pace_of(time.time() - moment(note.get("at")))
+    if running and state == "waiting":
+        now = status("warning", f"Waiting until {when(note.get('until'))}: {note.get('message')}")
+    elif running and state == "watching":
+        now = status("good", "Nothing is left. It waits for what the collection finds")
+    elif running:
+        now = status("good", "Submitting")
+    elif state == "complete":
+        now = status("good", f"The latest job was complete {ago} ago") + (" What is left needs another run: a website refused, or it did not work the first time." if left else "")
+    elif state == "ended":
+        now = status("warning", f"The latest job ended early {ago} ago: {note.get('message')}")
+    else:
+        now = status("warning", f"The latest job stopped {ago} ago without finishing") + " To go on: sudo archival wayback police -- --live"
+    body = (f'<section><h2>The whole list, over all runs</h2><p><b>{percent(note)}</b> done: {total - left:,} of {total:,} addresses have an answer</p>'
+            f'<svg class="bar" role="img" aria-label="{percent(note)} done">{shapes}</svg><p class="key">'
+            + "".join(f'<i class="{name}"></i>{count:,} {words}' for name, words, count in parts) + f'<i></i>{left:,} left</p><p>{now}</p>')
+    if running and note.get("collecting") is True:
+        body += "<p>A collection is running and can add more addresses, so the percentage can go down.</p>"
+    if running and state == "submitting":
+        body += f'<p class="soft">{time_left(note, last)}</p>'
+    return body + "</section>"
+
+
 def wayback(archive, _query):
     first, last, latest = submissions()
+    running = noted_progress()[1]
     if not last:
-        return "Wayback Machine", hero(first) + '<section><p class="soft">Nothing was submitted yet: sudo archival wayback police -- --live</p></section>', False
+        return "Wayback Machine", hero(first) + backlog(first, last) + '<section><p class="soft">Nothing was submitted yet: sudo archival wayback police -- --live</p></section>', running
     states = Counter(line.get("status") for url, line in last.items() if url not in first)
-    body = hero(first) + tiles([("Had an older copy, now a new one", f"{states['saved']:,}"), ("Were already there", f"{states['already_there']:,}"),
+    body = hero(first) + backlog(first, last) + tiles([("Had an older copy, now a new one", f"{states['saved']:,}"), ("Were already there", f"{states['already_there']:,}"),
                                 ("Sent or to try again", f"{states['sent'] + states['try_again']:,}"), ("Could not be saved", f"{states['failed']:,}")])
 
     def words(value):
@@ -452,7 +523,7 @@ def wayback(archive, _query):
         rows.append((when(line.get("at")), words(str(line.get("classification"))), esc(line.get("department_id")), copy))
     body += f'<section><h2>The newest of them</h2><p class="soft">A copy can take 12 hours to appear.</p>{table(("Submitted|", "Kind", "Department", "Copy"), rows)}</section>'
     body += f'<p class="soft">From all runs. The latest answer came {pace_of(time.time() - latest)} ago. A document counts once, by its address.</p>'
-    return "Wayback Machine", body, time.time() - latest < QUIET_MINUTES * 60
+    return "Wayback Machine", body, running or time.time() - latest < QUIET_MINUTES * 60
 
 
 def pace_of(seconds):
@@ -464,8 +535,10 @@ def overview(archive, _query):
     found = pulls(archive.root)
     total = sum(entry["size"] for entry in archive.entries if isinstance(entry.get("size"), int))
     body = tiles([("Files saved", len(archive.entries)), ("Their size", size(total)), ("Pulls", len(found)), *host_tiles()])
+    note, _ = noted_progress()
+    progress = f"{percent(note)} of the list is done. " if note else ""
     if added := submissions()[0]:
-        body = hero(added).replace("</section>", f'<p><a href="{archive.link("/wayback")}">By category</a></p></section>') + body
+        body = hero(added).replace("</section>", f'<p>{progress}<a href="{archive.link("/wayback")}">By category</a></p></section>') + body
     body += f"<section><h2>Latest pulls</h2>{pull_rows(archive, found[-5:])}</section>"
     departments = {}
     for entry in archive.entries:

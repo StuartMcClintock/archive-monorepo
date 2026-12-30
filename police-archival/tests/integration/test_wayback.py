@@ -22,7 +22,8 @@ from police_archive.network.connector import UpstreamError, UpstreamResponse
 from police_archive.orchestration.runner import shown_as_collecting
 from police_archive.wayback import submit
 from police_archive.wayback.submit import (
-    INDEX, SAVE, STATUS, Log, Service, Source, Stop, Submitter, candidates, is_collecting,
+    INDEX, SAVE, STATUS, Log, Progress, Service, Source, Stop, Submitter, candidates,
+    is_collecting,
 )
 
 KEY = "Synthetic1234567:Secret1234567890"
@@ -158,8 +159,18 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         kinds = {kind for kind in Classification if kind.category in (categories or MEETINGS)}
         items = candidates(self.archive, kinds, self.log)
         service = Service(self.fake, KEY, "police-archive/0.1", self.rules.keep_days)
+        self.told: list[dict[str, Any]] = []
+        progress = Progress(self.root / "progress.json",
+                            lambda: candidates(self.archive, kinds, self.log), self.log)
+        write = progress.write
+
+        def written(*args: Any, **more: Any) -> None:
+            write(*args, **more)
+            told = json.loads((self.root / "progress.json").read_text())
+            self.told.append(told | {"time": self.time})
+        progress.write = written  # type: ignore[method-assign]
         submitter = Submitter(service, self.log, self.rules, sleep=sleep, now=self.now,
-                              clock=lambda: self.time)
+                              clock=lambda: self.time, progress=progress)
         source = None if until is None else Source(
             lambda: candidates(self.archive, kinds, self.log), lambda: since <= self.time < until)
         await submitter.run(items, source)
@@ -223,6 +234,66 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.time += 86_400
         await self.submit()
         self.assertEqual(len(self.statuses()), 5)
+
+    async def test_the_progress_is_of_the_whole_list(self) -> None:
+        self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(6)))
+        self.fake.answers = {"https://a.example/1": "not-found", "https://a.example/2": "timeout"}
+        self.fake.known = {"https://a.example/3": "20250101000000"}
+        await self.submit(until=5_000, events={3_000: lambda: self.saved(
+            "a-pd", ("https://a.example/new", "meeting_minutes"))})
+        known = [(told["total"], told["left"]) for told in self.told]
+        self.assertEqual((known[0], known[-1]), ((6, 6), (7, 1)))  # One is to be tried again.
+        self.assertIn((6, 1), known)
+        self.assertEqual(min(left for _, left in known), 1)  # Never shown as done.
+        states = [told["state"] for told in self.told]
+        self.assertEqual((states[0], states[-1]), ("submitting", "watching"))
+        self.assertEqual({told["collecting"] for told in self.told if told["time"] < 5_000}, {True})
+        times = [told["time"] for told in self.told]
+        self.assertLess(max(b - a for a, b in zip(times, times[1:], strict=False)), 100)
+        await self.submit(until=0)  # The next run goes on from there.
+        self.assertEqual((self.told[0]["total"], self.told[0]["left"]), (7, 1))
+        await self.submit(until=0)
+        self.assertEqual((self.told[-1]["total"], self.told[-1]["left"]), (7, 0))  # Given up.
+
+    async def test_a_changed_file_is_left_until_it_is_there(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        await self.submit(until=0)
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"), sha256="b" * 64, version=2)
+        await self.submit(until=0)
+        known = [(told["total"], told["left"]) for told in self.told]
+        self.assertEqual((known[0], known[-1]), ((1, 1), (1, 0)))
+
+    async def test_a_wait_shows_its_end_and_reason(self) -> None:
+        self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(4)),
+                   size=1_500_000_000)
+        await self.submit(until=0)
+        waits = [told for told in self.told if told["state"] == "waiting"]
+        self.assertEqual({told["until"] for told in waits}, {"2026-12-31T00:05:00Z"})
+        self.assertIn("share is used up", waits[0]["message"])
+        times = [told["time"] for told in waits]
+        self.assertLess(max(b - a for a, b in zip(times, times[1:], strict=False)), 100)
+        self.assertEqual((self.told[-1]["state"], self.told[-1]["until"]), ("watching", None))
+
+    async def test_a_look_without_a_submission_takes_less_time(self) -> None:
+        names = [f"https://a.example/{n}" for n in range(30)]
+        self.saved("a-pd", *((name, "meeting_minutes") for name in names))
+        self.fake.known = dict.fromkeys(names, "20250101000000")
+        await self.submit()
+        self.assertEqual(self.fake.forms, [])
+        self.assertTrue(29 * 4 <= self.time < 29 * 4 + 5, self.time)
+
+    async def test_one_lost_connection_costs_little_and_more_of_them_more(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.refuse = [(0, {}, b"")] * 3
+        await self.submit()
+        self.assertEqual([round(at) for at in self.fake.at], [0, 10, 130, 370])
+
+    async def test_a_status_without_an_answer_does_not_hold_up_the_others(self) -> None:
+        self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(4)))
+        self.fake.refuse_status = 2  # So there is no result for more than a minute.
+        await self.submit()
+        self.assertEqual([round(at) for at in self.fake.at], [0, 10, 20, 30])
+        self.assertEqual(set(self.statuses().values()), {"saved"})
 
     async def test_what_a_collection_finds_meanwhile_is_submitted_too(self) -> None:
         self.saved("a-pd", ("https://a.example/first", "meeting_minutes"))
@@ -491,14 +562,22 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(SystemExit, "live operation is disabled"):
                 submit.main(["--live"])
 
-        followed = []
+        followed: list[Any] = []
+        ends = [Stop("no key"), KeyboardInterrupt(), RuntimeError("a bug")]
+        (self.root / "wayback").mkdir()
+
+        def noted() -> tuple[str, str | None]:
+            note = json.loads((self.root / "wayback/progress.json").read_text())
+            return note["state"], note["message"]
 
         class Runs:
-            def __init__(self, *_: Any) -> None:
+            def __init__(self, *_: Any, **__: Any) -> None:
                 pass
 
             async def run(self, items: list[Any], source: Source | None) -> None:
                 followed.append((len(items), source and len(source.items())))
+                if len(followed) > 1:
+                    raise ends[len(followed) - 2]
 
             def summary(self) -> str:
                 return "summary"
@@ -509,8 +588,15 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                                     attestation_problems=lambda _: []):
             settings.run.user_agent = "police-archive/0.1"
             submit.main(["--live"])
+            self.assertEqual(noted(), ("complete", None))
             submit.main(["--live", "--limit", "1"])
-        self.assertEqual(followed, [(1, 1), (1, None)])  # A trial stays a trial.
+            self.assertEqual(noted(), ("ended", "no key"))
+            submit.main(["--live"])
+            self.assertEqual(noted(), ("interrupted", None))
+            with self.assertRaises(RuntimeError):
+                submit.main(["--live"])
+            self.assertEqual(noted()[0], "ended")
+        self.assertEqual(followed[:2], [(1, 1), (1, None)])  # A trial stays a trial.
 
 
 if __name__ == "__main__":
