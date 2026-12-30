@@ -60,6 +60,12 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
   the model notes what it does not want. When it wants to finish, or gets stuck, it is first shown the likely records
   that it passed over, each once. Only links shown for the first time count as progress, so an agent still stops as
   `stalled` when three turns in a row brought nothing new.
+- **A memory between runs** (`storage/memory.py`). `memory.json` holds pages and decisions, never page text. Pages with
+  records are opened in every run, without the model. A page without any is opened again after 30 days, and the wait
+  doubles while nothing on it is new. A link skipped as a duplicate or as another town's never comes back, one of
+  an excluded kind only if more is collected than then, and any other once. What is new comes first: known files may
+  use a quarter of the time of a department, known files and pages together half, and second looks a fifth. The memory
+  is saved after each turn. After a run that was cut short, links that the model may not have come to stay open.
 - **Whole series in one call.** `download_series` takes ranges such as `L12-L40`, because the minutes of a town can be
   hundreds of files. Every link still passes the same checks as a single download. The ids are one string, because
   the CLI backends accept only plain values. A page that is itself a record, such as one news release, is kept without a

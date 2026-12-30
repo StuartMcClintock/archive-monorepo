@@ -14,7 +14,7 @@ import yaml
 from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_validator
 
 from police_archive.llm.contract import LlmFileSettings
-from police_archive.models import Category, Strict
+from police_archive.models import Category, Classification, Strict
 from police_archive.network.url_policy import PolicyError, host_of, normalize_host, normalize_url
 
 US_STATES = frozenset(
@@ -182,11 +182,26 @@ class DepartmentsFile(Strict):
         return self
 
 
+class SecondLooks(Strict):
+    """When a later run looks again at what an earlier one decided against."""
+
+    page_days: int = Field(30, ge=1)  # Doubles each time a page has nothing new,
+    page_max_days: int = Field(365, ge=1)  # up to this.
+    link_days: int = Field(180, ge=1)
+    share: float = Field(0.2, gt=0, le=1)  # Of department_minutes, after everything that is new.
+
+
 class RunSettings(Strict):
     workers: int = Field(2, ge=1)
     max_workers: int = Field(8, ge=1, le=64)
     no_limits: bool = False
     categories: list[Category] = Field(default_factory=lambda: list(Category), min_length=1)
+    leave_out: list[Classification] = Field(default_factory=list)  # Within the categories.
+    # Take the agenda of a meeting only if it has no minutes, and none came within this many days.
+    agendas_without_minutes_after_days: int | None = Field(None, ge=0)
+    # For each department in one run, also with no_limits. The next run continues. None: no limit.
+    department_minutes: int | None = Field(None, ge=1)
+    second_looks: SecondLooks = Field(default_factory=SecondLooks)
     # For each department in one run, when no_limits lifts its token_budget. None: no ceiling.
     token_ceiling: int | None = Field(3_000_000, ge=1_000)
     user_agent: str = Field("police-archive/0.1", pattern=r"^[\x20-\x7e]{3,200}$")

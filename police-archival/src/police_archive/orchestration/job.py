@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 from police_archive.agent.state import AgentState
@@ -16,7 +17,13 @@ from police_archive.fetch.client import Fetcher
 from police_archive.fetch.retry import Sleep
 from police_archive.llm.base import LlmError
 from police_archive.llm.session import RunModel
-from police_archive.models import Category, DepartmentResult, JobStatus, OutcomeStatus
+from police_archive.models import (
+    Category,
+    Classification,
+    DepartmentResult,
+    JobStatus,
+    OutcomeStatus,
+)
 from police_archive.orchestration.acquire import Acquirer
 from police_archive.processing.client import Extractor
 from police_archive.storage.archive import DepartmentArchive, uncovered_between
@@ -27,14 +34,18 @@ from police_archive.storage.handoff import (
     write_handoff,
 )
 from police_archive.storage.index import ArchiveIndex
+from police_archive.storage.memory import Memory
 from police_archive.storage.quarantine import ByteBudget, Quarantine
 from police_archive.util import atomic_write_json, atomic_write_text, iso
 
-_STORAGE_LIMITS = {
+_LIMITS = {
     StopReason.DEPARTMENT_STORAGE_LIMIT.value: (
         "this department reached limits.max_department_bytes, which starts again in the next run"
     ),
     StopReason.ARCHIVE_STORAGE_LIMIT.value: "the archive reached storage.max_total_bytes",
+    StopReason.TIME_LIMIT.value: (
+        "this department used up run.department_minutes, and the next run continues"
+    ),
 }
 _SUCCESS = frozenset({OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED})
 
@@ -95,7 +106,19 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
         log=log,
         sleep=dependencies.sleep,
     )
-    state = AgentState(department, limits, context.mode, context.categories)
+    run = context.configuration.settings.run
+    kinds = frozenset(
+        kind for kind in Classification
+        if kind.category in context.categories and kind not in run.leave_out
+    )
+    memory = Memory(archive.directory, run.second_looks, kinds, date.today())
+    if memory.damaged:
+        log.write("memory_unreadable")
+    state = AgentState(
+        department, limits, context.mode, context.categories, kinds=kinds, memory=memory,
+        agendas_after_days=run.agendas_without_minutes_after_days,
+        seconds=run.department_minutes * 60 if run.department_minutes else None,
+    )
     error: str | None = None
     try:
         async with asyncio.timeout(limits.agent_timeout_seconds):
@@ -137,8 +160,19 @@ def _build_result(
     ]
     if missed:
         gaps.append(f"{len(missed)} link(s) that look like wanted records were seen, not collected")
+    unread = [url for url in state.memory.unsupported() if url not in acquirer.outcomes] \
+        if state.memory else []
+    gaps += [f"unsupported (seen in an earlier run): <{url}>" for url in unread]
+    pending_domains = sorted(
+        (
+            pending
+            for pending in archive.sources.pending_domains.values()
+            if pending.host not in archive.department.allowed_hosts
+        ),
+        key=lambda pending: pending.host,
+    )
     if reason not in (StopReason.FINISHED.value,):
-        gaps.append(f"collection stopped early: {_STORAGE_LIMITS.get(reason, reason)}")
+        gaps.append(f"collection stopped early: {_LIMITS.get(reason, reason)}")
     periods = archive.observed_periods()
     gaps += [
         f"no archived call record is dated within {span.start} to {span.end}; "
@@ -153,9 +187,10 @@ def _build_result(
     by_category = archive.coverage_by_category()
     if error:
         status = JobStatus.FAILED
-    elif reason != StopReason.FINISHED.value or missed or counts.keys() - {
-        item.value for item in _SUCCESS
-    }:
+    elif (
+        reason != StopReason.FINISHED.value or missed or unread or pending_domains
+        or counts.keys() - {item.value for item in _SUCCESS}
+    ):
         status = JobStatus.COMPLETED_WITH_GAPS
     else:
         status = JobStatus.COMPLETED
@@ -177,14 +212,7 @@ def _build_result(
         ),
         known_gaps=gaps,
         resources=outcomes,
-        pending_domains=sorted(
-            (
-                pending
-                for pending in archive.sources.pending_domains.values()
-                if pending.host not in archive.department.allowed_hosts
-            ),
-            key=lambda pending: pending.host,
-        ),
+        pending_domains=pending_domains,
         usage={
             "pages": state.pages_used,
             "files": state.files_used,

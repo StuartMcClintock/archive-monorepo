@@ -38,7 +38,7 @@ not produce one, and quarantined files are never inside the archive root.
 Guarantees:
 
 - Paths are relative, contain no `..`, and pass through no symlink. Only regular files are listed.
-- Listed files are never modified afterwards. Mutable files (`sources.json`, `coverage.json`,
+- Listed files are never modified afterwards. Mutable files (`sources.json`, `memory.json`, `coverage.json`,
   `department.json`, year-level `manifest.jsonl`) are not listed. A snapshot of the relevant manifest
   lines is, under `runs/<run-id>/department-results/`.
 - Each handoff lists files that no earlier handoff for that department listed, including valid files

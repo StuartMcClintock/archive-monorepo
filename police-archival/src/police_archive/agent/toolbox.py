@@ -8,8 +8,18 @@ from typing import Any
 from pydantic import BaseModel
 
 from police_archive.agent import tools
-from police_archive.agent.relevance import out_of_scope
-from police_archive.agent.state import ARCHIVED, NEW, SKIPPED, UNAPPROVED, AgentState, LinkRecord
+from police_archive.agent.relevance import meeting_part, out_of_scope
+from police_archive.agent.state import (
+    ARCHIVED,
+    HAS_MINUTES,
+    LEFT_OUT,
+    MINUTES_MAY_FOLLOW,
+    NEW,
+    SKIPPED,
+    UNAPPROVED,
+    AgentState,
+    LinkRecord,
+)
 from police_archive.documents.dates import verify_span
 from police_archive.fetch.client import Fetched, FetchError
 from police_archive.fetch.html import ParsedPage, parse_page
@@ -22,6 +32,7 @@ from police_archive.orchestration.acquire import (
     Acquirer,
     UnopenedPage,
 )
+from police_archive.storage.memory import stable_url
 from police_archive.util import clean_metadata
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
@@ -118,10 +129,11 @@ class Toolbox:
     ) -> tuple[str, ParsedPage]:
         state = self._state
         parsed = parse_page(data, fetched.final_url, fetched.content_type)
-        page = state.add_page(link, fetched.final_url, parsed, self._archive.sources.documents)
+        saved = {stable_url(url): url for url in self._archive.sources.documents}
+        page = state.add_page(link, fetched.final_url, parsed, saved)
         if link.status == NEW:
             link.status = "opened"
-        self._note_archived(page.link_ids)
+        self._note_archived(page.link_ids, saved)
         self._acquirer.log.write("page", url=fetched.final_url, count=len(page.link_ids))
         return page.id, parsed
 
@@ -142,12 +154,12 @@ class Toolbox:
                 data += chunk
         return fetched, bytes(data)
 
-    def _note_archived(self, link_ids: list[str]) -> None:
+    def _note_archived(self, link_ids: list[str], saved: dict[str, str]) -> None:
         """Count resources archived by an earlier run once, without fetching them again."""
         for link_id in link_ids:
             link = self._state.links[link_id]
             if link.status == ARCHIVED and link.url not in self._acquirer.outcomes:
-                known = self._archive.sources.documents[link.url]
+                known = self._archive.sources.documents[saved[stable_url(link.url)]]
                 self._acquirer.add_outcome(
                     ResourceOutcome(
                         status=OutcomeStatus.UNCHANGED,
@@ -169,7 +181,7 @@ class Toolbox:
         skipped = [link for link in known if link.status == NEW]
         for link in skipped:
             self._state.touched(link)
-            link.status = SKIPPED
+            link.status, link.why = SKIPPED, call.why
             self._acquirer.log.write("skipped", url=link.url, reason=call.why)
         return bool(skipped), f"{len(skipped)} skipped:{call.why}"
 
@@ -190,7 +202,7 @@ class Toolbox:
             succeeded = succeeded or ok
             kept = 1 if result.startswith(_PAGE_OPENED) else 2
             counts[":".join(result.split(";", 1)[0].split(":")[:kept])] += 1
-            if self._acquirer.budget.full:
+            if self._acquirer.budget.full or self._state.out_of_time():
                 break  # The workflow stops too.
         return succeeded, ", ".join(f"{count} {result}" for result, count in counts.most_common())
 
@@ -215,6 +227,8 @@ class Toolbox:
         classification = Classification(call.classification)
         if classification.category not in state.categories:
             return False, "category_not_wanted"
+        if refused := self._left_out(link, classification):
+            return False, refused
         if reason := out_of_scope(
             link.link.text, link.filename, link.link.heading, classification.category
         ):
@@ -259,7 +273,26 @@ class Toolbox:
             state.large.append(request)
             return False, "too_large_for_now:tried_again_at_the_end"
         ok = outcome.status in (OutcomeStatus.COLLECTED, OutcomeStatus.UNCHANGED)
+        if ok and link.second_look:  # Shows whether the rules for second looks fit.
+            self._acquirer.log.write("second_look_was_right", url=link.url)
         return ok, ";".join([f"{outcome.status.value}:{outcome.code}", *notes])
+
+    def _left_out(self, link: LinkRecord, classification: Classification) -> str | None:
+        """Kinds that are not collected for now, and agendas of meetings that have minutes."""
+        state = self._state
+        part = meeting_part(link.link.text, link.url)
+        packet = classification is Classification.MEETING_AGENDA and part == "packet"
+        if (Classification.MEETING_PACKET if packet else classification) not in state.kinds:
+            link.status = LEFT_OUT
+            return link.status
+        if classification is Classification.MEETING_AGENDA and state.agendas_after_days is not None:
+            if state.minutes_exist(link):
+                link.status = HAS_MINUTES
+                return link.status
+            if state.minutes_may_follow(link):
+                link.status = MINUTES_MAY_FOLLOW
+                return link.status
+        return None
 
     def _apply_dates(
         self, request: AcquireRequest, link: LinkRecord, call: tools.DownloadDocument
