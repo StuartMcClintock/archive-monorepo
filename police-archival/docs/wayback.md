@@ -41,6 +41,11 @@ It needs the same authorization as a collection and may run beside one. `--categ
 `--then-stop` before the dashes stops the instance when no job is running any more. Run the same command again
 to go on: what has an answer is not sent twice, unless the file has changed since.
 
+**Order.** The list can be longer than what one account can submit in weeks, so the order decides what gets there. Each
+department gets 100 addresses (`wayback.department_round`) before any gets its next 100. Within these, records of
+accountability and the voice of residents come first, then minutes, newsletters, news, and at last agendas and packets
+(`wayback.order`). What was submitted before counts, so a new run goes on with the same round.
+
 The job reads the list again every 10 minutes, so it also submits what a collection finds meanwhile. It ends when nothing
 is left and no collection has been running for 15 minutes. A collection that waits for a plan limit counts as running.
 With `--limit` it submits only what is on the list at the start.

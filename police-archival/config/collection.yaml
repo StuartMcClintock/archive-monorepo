@@ -126,13 +126,19 @@ finder:
   # provider's own limit ends a long run. Set a number if your plan there can charge you for more.
   search_ceiling: null
 
-# Asks the Wayback Machine to keep public files that were found, first those that are not saved here.
+# Asks the Wayback Machine to keep public files that were found.
 # Only addresses are sent. See docs/wayback.md.
 wayback:
   # Call logs and notices can tie private people to an address, a call or a debt. To submit them too, name
   # them for one run: --category calls --category notices --kind unsolved_case
   categories: [meetings, residents, news, accountability, newsletters]
   leave_out: [unsolved_case]
+  # The list takes weeks, so the order decides what gets there. Kinds that are not named come last.
+  order: [critical_incident_review, use_of_force_record, complaint_record, oversight_report, stop_data,
+          surveillance_record, community_input, resident_survey, service_requests, crime_alert,
+          meeting_minutes, meeting_transcript, newsletter, manager_report, news_release,
+          meeting_agenda, meeting_packet]
+  department_round: 100        # Each department gets so many before any gets more.
   captures_per_minute: 5       # The Internet Archive allows 7 for one account,
   max_daily_bytes: 4500000000  # and 5 GB a day. Files of unknown size are not counted here.
   max_active: 6
