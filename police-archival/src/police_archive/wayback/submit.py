@@ -159,6 +159,7 @@ class Log:
     path: Path
     last: dict[str, dict[str, Any]] = field(default_factory=dict)
     first: dict[str, dict[str, Any]] = field(default_factory=dict)  # Were not there before.
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)  # As the submitter.
 
     def __post_init__(self) -> None:
         if self.path.exists() and self.path.stat().st_size:
@@ -180,7 +181,8 @@ class Log:
         known = {"sha256": item.sha256, "size": item.size or None, "tries": item.tries or None,
                  "changed": item.changed or None, "first_copy_before": item.before,
                  "looked_up_at": item.checked}
-        line = {"at": iso(), "status": status, "url": item.url, "department_id": item.department,
+        line = {"at": iso(self.now()), "status": status, "url": item.url,
+                "department_id": item.department,
                 "category": Classification(item.kind).category.value,
                 "classification": item.kind}
         line |= {key: value for key, value in (known | more).items() if value is not None}
@@ -258,9 +260,10 @@ def _lines(path: Path) -> list[dict[str, Any]]:
     return found
 
 
-def candidates(archive: Path, kinds: Iterable[Classification], log: Log) -> list[Item]:
-    """Public files that were not submitted yet. Those that nobody kept come first, and the
-    departments take turns, so that no website gets all requests at once."""
+def candidates(
+    archive: Path, kinds: Iterable[Classification], log: Log, rules: WaybackSettings,
+) -> list[Item]:
+    """Public files that were not submitted yet, in the order in which to submit them."""
     wanted = {kind.value for kind in kinds}
     left_out: dict[str, list[Item]] = defaultdict(list)
     kept: dict[str, dict[str, tuple[int, Item]]] = defaultdict(dict)  # The newest version.
@@ -291,8 +294,9 @@ def candidates(archive: Path, kinds: Iterable[Classification], log: Log) -> list
                     kept[folder.name][stable_url(url)] = version, Item(
                         url, folder.name, entry["classification"], entry.get("sha256"), size)
     found, seen = [], set()
-    saved = [[item for _, item in files.values()] for files in kept.values()]
-    for lists in (list(left_out.values()), saved):
+    departments = [left_out[name] + [item for _, item in kept[name].values()]
+                   for name in sorted(left_out.keys() | kept.keys())]
+    for lists in _rounds(departments, rules):
         for item in _in_turn(lists):
             key = stable_url(item.url)
             before = log.last.get(key, {})
@@ -317,6 +321,23 @@ def candidates(archive: Path, kinds: Iterable[Classification], log: Log) -> list
             item.tries = 0 if new else item.tries
             found.append(item)
     return found
+
+
+def _rounds(departments: list[list[Item]], rules: WaybackSettings) -> list[list[list[Item]]]:
+    """Each department's most valuable files first, but only so many before the next round. What
+    was submitted already counts, so a new run goes on with the same round. Within a round, the
+    kinds follow each other, and of each kind what nobody kept comes first."""
+    place = {kind.value: number for number, kind in enumerate(rules.order)}
+    groups: dict[tuple[int, int], list[list[Item]]] = defaultdict(list)
+    for items in departments:
+        unique = list({stable_url(item.url): item for item in items}.values())
+        unique.sort(key=lambda item: place.get(item.kind, len(place)))
+        own: dict[tuple[int, int], list[Item]] = defaultdict(list)
+        for number, item in enumerate(unique):
+            own[number // rules.department_round, place.get(item.kind, len(place))].append(item)
+        for key, some in own.items():
+            groups[key].append(some)
+    return [groups[key] for key in sorted(groups)]
 
 
 def _in_turn(lists: list[list[Item]]) -> list[Item]:
@@ -730,8 +751,8 @@ def main(argv: list[str] | None = None) -> None:
         elif not args.kind:
             kinds = usual
         archive = Path("/data/archive")
-        items = candidates(archive, kinds, log)
-        others = candidates(archive, set(Classification) - kinds, log)
+        items = candidates(archive, kinds, log, rules)
+        others = candidates(archive, set(Classification) - kinds, log, rules)
     except (ConfigError, SecurityConfigurationError, ValidationError) as exc:
         sys.exit(f"submission refused: {exc}")
     except (OSError, UnsafePathError) as exc:
@@ -752,13 +773,14 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Submitting {len(items)}, at the same time: {rules.max_active}", flush=True)
     # Of the whole list, also if this run is about a part of it.
     progress = Progress(log.path.with_name(PROGRESS_NAME),
-                        lambda: candidates(archive, kinds | usual, log), log)
+                        lambda: candidates(archive, kinds | usual, log, rules), log)
     submitter = Submitter(
         Service(HttpsUpstream(), key, settings.run.user_agent, rules.keep_days), log, rules,
         progress=progress)
     end: tuple[str, str | None] = "ended", "an error. See: sudo archival logs police --wayback"
     try:
-        source = Source(lambda: candidates(archive, kinds, log), lambda: is_collecting(archive))
+        source = Source(
+            lambda: candidates(archive, kinds, log, rules), lambda: is_collecting(archive))
         asyncio.run(submitter.run(items, source if args.limit is None else None))
         end = "complete", None
         print("submission complete")

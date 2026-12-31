@@ -155,13 +155,14 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             self.time += seconds
             for when in [when for when in coming if when <= self.time]:
                 coming.pop(when)()
-        self.log = Log(self.log.path)
+        self.log = Log(self.log.path, now=self.now)
         kinds = {kind for kind in Classification if kind.category in (categories or MEETINGS)}
-        items = candidates(self.archive, kinds, self.log)
+        items = candidates(self.archive, kinds, self.log, self.rules)
         service = Service(self.fake, KEY, "police-archive/0.1", self.rules.keep_days)
         self.told: list[dict[str, Any]] = []
         progress = Progress(self.root / "progress.json",
-                            lambda: candidates(self.archive, kinds, self.log), self.log)
+                            lambda: candidates(self.archive, kinds, self.log, self.rules),
+                            self.log)
         write = progress.write
 
         def written(*args: Any, **more: Any) -> None:
@@ -172,7 +173,8 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         submitter = Submitter(service, self.log, self.rules, sleep=sleep, now=self.now,
                               clock=lambda: self.time, progress=progress)
         source = None if until is None else Source(
-            lambda: candidates(self.archive, kinds, self.log), lambda: since <= self.time < until)
+            lambda: candidates(self.archive, kinds, self.log, self.rules),
+            lambda: since <= self.time < until)
         await submitter.run(items, source)
         return submitter
 
@@ -182,7 +184,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
     def statuses(self) -> dict[str, str]:
         return {url.rsplit("/", 1)[1]: line["status"] for url, line in self.log.last.items()}
 
-    async def test_what_nobody_kept_comes_first_and_departments_take_turns(self) -> None:
+    async def test_departments_take_turns_and_nothing_is_sent_twice(self) -> None:
         for name in ("a-pd", "b-pd"):
             self.saved(name, *((f"https://{name}.example/{name[0]}{n}", "meeting_minutes")
                                for n in range(2)), ("https://x.example/log", "incident_log"))
@@ -194,7 +196,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             "5": {"url": "https://b.example/survey", "why": "address_only",
                   "classification": "resident_survey"}}}))
         done = await self.submit()
-        self.assertEqual(self.sent(), ["packet", "agenda", "a0", "b0", "a1", "b1"])
+        self.assertEqual(self.sent(), ["a0", "b0", "a1", "b1", "agenda", "packet"])
         self.assertEqual(done.counts, {"first": 6})
         self.assertEqual(self.fake.forms[0]["if_not_archived_within"], "3650d")
         self.assertEqual(self.log.last["https://b.example/packet"]["classification"],
@@ -204,6 +206,35 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent(), [])  # Nothing is ever submitted twice.
         await self.submit(Category.CALLS, Category.RESIDENTS)
         self.assertEqual(self.sent(), ["survey", "log"])
+
+    async def test_the_most_valuable_first_and_a_share_for_everyone(self) -> None:
+        self.rules = WaybackSettings(department_round=3)
+        for name, minutes in (("big-pd", 7), ("small-pd", 1)):
+            self.saved(name, (f"https://{name}.example/{name[0]}-agenda", "meeting_agenda"),
+                       *((f"https://{name}.example/{name[0]}{n}", "meeting_minutes")
+                         for n in range(minutes)),
+                       (f"https://{name}.example/{name[0]}-force", "use_of_force_record"))
+        path = self.archive / "US/TX/big-pd/left-out.json"
+        path.write_text(json.dumps({"files": {"1": {
+            "url": "https://big-pd.example/b-only", "why": "address_only",
+            "classification": "meeting_minutes"}, "2": {
+            "url": "https://big-pd.example/b-force", "classification": "use_of_force_record"}}}))
+        kinds = {kind for kind in Classification if kind.category in self.rules.categories}
+
+        def order() -> list[str]:
+            self.log = Log(self.log.path)
+            return [item.url.rsplit("/", 1)[1]
+                    for item in candidates(self.archive, kinds, self.log, self.rules)]
+        whole = ["b-force", "s-force", "b-only", "s0", "b0", "s-agenda",  # Three of each.
+                 "b1", "b2", "b3", "b4", "b5", "b6", "b-agenda"]
+        self.assertEqual(order(), whole)
+        force = candidates(self.archive, kinds, self.log, self.rules)[0]
+        self.assertEqual(force.size, 1000)  # Noted and saved: the saved one says more.
+        for item in candidates(self.archive, kinds, self.log, self.rules)[:3]:
+            self.log.write(item, "already_there")
+        self.assertEqual(order(), whole[3:])  # The big one does not get a new share.
+        self.rules = WaybackSettings(order=[Classification.MEETING_AGENDA], department_round=100)
+        self.assertEqual(order()[:2], ["b-agenda", "s-agenda"])
 
     async def test_the_limits_of_the_service_are_kept(self) -> None:
         self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(30)))

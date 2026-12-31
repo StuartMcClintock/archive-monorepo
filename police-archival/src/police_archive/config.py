@@ -298,6 +298,20 @@ class WaybackSettings(Strict):
     )
     leave_out: list[Classification] = Field(  # Within the categories.
         default_factory=lambda: [Classification.UNSOLVED_CASE])
+    # What comes first. The list is longer than what one account can submit in weeks, so the order
+    # decides what gets there. Kinds that are not named come last.
+    order: list[Classification] = Field(default_factory=lambda: [
+        Classification.CRITICAL_INCIDENT_REVIEW, Classification.USE_OF_FORCE_RECORD,
+        Classification.COMPLAINT_RECORD, Classification.OVERSIGHT_REPORT,
+        Classification.STOP_DATA, Classification.SURVEILLANCE_RECORD,
+        Classification.COMMUNITY_INPUT, Classification.RESIDENT_SURVEY,
+        Classification.SERVICE_REQUESTS, Classification.CRIME_ALERT,
+        Classification.MEETING_MINUTES, Classification.MEETING_TRANSCRIPT,
+        Classification.NEWSLETTER, Classification.MANAGER_REPORT,
+        Classification.NEWS_RELEASE, Classification.MEETING_AGENDA,
+        Classification.MEETING_PACKET])
+    # Each department gets so many before any gets more, because a few have thousands.
+    department_round: int = Field(100, ge=1)
     # The documented limits for one account are 7 captures a minute and 5 GB a day.
     captures_per_minute: float = Field(5, gt=0, le=7)
     max_active: int = Field(6, ge=1, le=12)
