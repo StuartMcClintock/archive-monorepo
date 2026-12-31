@@ -211,14 +211,14 @@ class DashboardTests(unittest.TestCase):
 
         def shown(**more):
             note.write_text(json.dumps({"at": iso(20), "started_at": iso(7200), "state": "submitting", "until": None, "message": None, "total": 1000, "left": 700, "collecting": False} | more, indent=2))
-            text = self.page("/wayback")
-            return text[text.index("<h2>The whole list"):].split("</section>")[0] if "The whole list" in text else ""
-        self.assertNotIn("The whole list", self.page("/wayback"))   # an older job left no note
+            text = self.page("/status")
+            return text[text.index("<h2>Wayback Machine, from AWS"):].split("</section>")[0]
+        self.assertIn("Not started", self.page("/status"))   # an older job left no note
         states = [("saved", "none", None)] * 120 + [("already_there", "2020", None)] * 170 + [("failed", "none", 1)] * 6 + [("try_again", "none", 3)] * 4 + [("try_again", "none", 1), ("sent", "none", None)]
         record.write_text("".join(json.dumps({"at": iso(600), "status": state, "url": f"https://pd.example/{n}", "first_copy_before": before, "tries": tries, "timestamp": "20261230120000"}) + "\n" for n, (state, before, tries) in enumerate(states)))
         text = shown()
-        for part in ("<b>30.0%</b> done: 300 of 1,000", "120 new to", "170 already there", "10 could not be saved", "700 left", 'x="0.000%" y="0" width="12.000%"', 'x="12.000%" y="0" width="17.000%"', 'x="29.000%" y="0" width="1.000%"',
-                     ">Submitting<", "About 5 hours of running at the pace of the last 2 hours (2.5 a minute)"):
+        for part in ("<b>30.0%</b> of the whole list is done, over all runs: 300 of 1,000", "120 new to", "170 already there", "10 could not be saved", "700 left", 'x="0.000%" y="0" width="12.000%"', 'x="12.000%" y="0" width="17.000%"', 'x="29.000%" y="0" width="1.000%"',
+                     "About 5 hours of running at the pace of the last 2 hours (2.5 a minute)"):
             self.assertIn(part, text)
         self.assertNotIn("style=", text)
         self.assertNotIn("can go down", text)
@@ -227,20 +227,78 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("shows after an hour", shown(started_at=iso(1800)))
         self.assertIn("<b>99.9%</b>", shown(total=100_000, left=1))   # 100% only when nothing is left
         self.assertIn("30.0% of the list is done", (shown(), self.page("/"))[1])
+        self.assertIn('<b>30.0%</b> of the list is done, 700 left. <a href="/status">', self.page("/wayback"))
         waiting = shown(state="waiting", until="2026-12-31T00:05:00Z", message=EVIL)
-        self.assertIn("Waiting until 2026-12-31 00:05 UTC", waiting)
+        self.assertIn(">Waiting</span></p><p>Until 2026-12-31 00:05 UTC", waiting)
         os.utime(record, (1, 1))   # no answer for a long time, but it is running
         self.assertIn('http-equiv="refresh"', self.page("/wayback"))
         self.assertNotIn(EVIL, waiting)
         self.assertNotIn("a minute)", waiting)
-        for more, part in (({"at": iso(900)}, "stopped 15 min ago without finishing"), ({"state": "waiting", "at": iso(900)}, "stopped 15 min"), ({"state": "interrupted"}, "without finishing"),
-                           ({"state": "watching", "left": 0}, "Nothing is left"), ({"state": "complete"}, "needs another run"), ({"state": "ended", "message": "no key"}, "ended early 20 s ago: no key")):
+        for more, part in (({"at": iso(900)}, "No sign of it for 15 min"), ({"state": "waiting", "at": iso(900)}, "No sign of it for 15 min"), ({"state": "interrupted"}, "Someone stopped it 20 s ago. 700 addresses are left. To go on: sudo"),
+                           ({"state": "watching", "left": 0}, "Nothing is left"), ({"state": "complete"}, "To go on"), ({"state": "complete", "left": 0}, ">Finished<"), ({"state": "ended", "message": "no key"}, "ended early 20 s ago: no key")):
             self.assertIn(part, shown(**more))
-        self.assertNotIn("another run", shown(state="complete", left=0))
+        self.assertNotIn("To go on", shown(state="complete", left=0))
         for more in ({"total": 0}, {"total": "x"}, {"left": 2000}, {"left": 5, "total": None}):
-            self.assertEqual(shown(**more), "", more)
+            self.assertIn("Not started", shown(**more), more)
         note.write_text("[1")
-        self.assertNotIn("The whole list", self.page("/wayback"))
+        self.assertIn("Not started", self.page("/status"))
+        self.assertNotIn("of the list is done", self.page("/wayback"))
+
+    def test_how_healthy_the_wayback_job_is(self):
+        now = time.time()
+
+        def at(ago):
+            return datetime.fromtimestamp(now - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def health(*groups, started=7200, held=None):
+            """Each group is (status, how many in the last hour)."""
+            states = [state for state, count in groups for _ in range(count)]
+            last = {str(n): {"status": state, "at": at(3500 * n / len(states)), "code": "bad-gateway"} for n, state in enumerate(states)} | {"old": {"status": "saved", "at": at(5000)}}
+            return dashboard.wayback_health(last, {"state": "submitting", "at": at(5), "started_at": at(started), "total": 9, "left": 5, "held": held}, True, "run it")
+        held = {"seconds": 2700, "times": 30, "why": "its index refused the connection"}
+        self.assertEqual(health(("saved", 240)), ("good", "Working", "4.0 addresses a minute."))
+        kind, word, reason = health(("saved", 90), ("sent", 200), held=held)
+        self.assertEqual((kind, word), ("warning", "Slow"))
+        self.assertEqual(reason, "1.5 addresses a minute, and about 4 are normal. The Internet Archive held it up for 45 of the last 60 minutes, mostly because its index refused the connection.")
+        self.assertEqual(health(("saved", 200), held=held)[1], "Slow")
+        self.assertEqual(health(("saved", 200), held=held | {"seconds": 600})[:2], ("good", "Working"))
+        self.assertIn("Time asleep", health(("saved", 90))[2])
+        self.assertEqual(health(("saved", 100), ("try_again", 101))[1:], ("Needs attention", "101 of the last 201 addresses did not work, mostly: bad gateway."))
+        self.assertEqual(health(("saved", 5), ("try_again", 10))[1], "Slow")   # too few to say more
+        self.assertEqual(health(("sent", 3), held=held)[:2], ("critical", "Needs attention"))
+        self.assertEqual(health(started=600)[1:], ("Working", "It started 10 min ago. Its pace shows after 15 minutes"))
+        self.assertEqual(health(("saved", 240), held={"seconds": "x"})[0], "good")
+        self.assertEqual(health(("saved", 240), held=[1])[0], "good")
+
+    def test_how_healthy_a_collection_is(self):
+        now = time.time()
+
+        def at(ago):
+            return datetime.fromtimestamp(now - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def end(reason="finished"):
+            return [{"event": "job_finished", "reason": reason, "at": at(9000)}]
+
+        def health(logs, state="running", kind="good"):
+            ended = [name for name, events in logs.items() if state != "running" or dashboard.ending(events)]
+            return dashboard.collector_health(dashboard.Pull("x", True, {"finished_at": "2026-12-31T06:43:56Z"}, kind, state, logs, list(logs), ended))
+        busy, good = {"busy": [{"event": "page", "at": at(30)}]}, {f"d{n}": end() for n in range(6)}
+        stalled = {f"s{n}": end("stalled") for n in range(2)}
+        self.assertEqual(health(busy | good)[:2], ("good", "Working"))
+        self.assertIn("1 department at work, the latest news 30 s ago", health(busy | good)[2])
+        for logs, reason in ((busy | good | stalled, "2 of 8 ended departments did not finish, mostly: got stuck"), (busy | {"quiet": [{"event": "page", "at": at(1800)}]}, "No news for 25 minutes from quiet"),
+                             ({"busy": [{"event": "llm_error", "at": at(60)}] * 3}, "The model did not answer 3 times")):
+            self.assertEqual(health(logs)[:2], ("warning", "Needs attention"))
+            self.assertIn(reason, health(logs)[2])
+        with mock.patch.object(dashboard.shutil, "disk_usage", return_value=mock.Mock(free=5_000_000_000)):
+            self.assertIn("Only 5.0 GB are free", health(busy)[2])
+        waits = {"w": [{"event": "paused", "count": 5000, "at": at(60)}], "quiet": [{"event": "page", "at": at(1800)}]}
+        self.assertEqual(health(waits)[:2], ("", "Waiting"))
+        self.assertEqual(health({})[2], "It is starting or finishing")
+        self.assertEqual(health(good, "finished"), ("good", "Finished", "2026-12-31 06:43 UTC. Every department finished"))
+        self.assertEqual(health(good | stalled, "finished")[0], "warning")
+        self.assertEqual(health(good, "ended without finishing", "warning")[:2], ("critical", "Stopped"))
+        self.assertEqual(health(good, "failed", "critical")[1], "Failed")
 
     def test_the_page_on_this_mac(self):
         program = """
@@ -266,6 +324,8 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
             self.assertNotIn('href="/live"', text)
             (data / "wayback/submissions.jsonl").write_text((self.base / "wayback/submissions.jsonl").read_text())
             self.assertIn("<strong>4</strong>", shown())
+            program = program.replace("/wayback\")", "/status\")")
+            self.assertIn("Wayback Machine, from this Mac", shown())
 
     def test_dashboard_with_a_continuing_mac_record(self):
         folder = tempfile.TemporaryDirectory()
@@ -309,6 +369,39 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
         self.assertIn("complaint record", text)
         self.assertIn('http-equiv="refresh"', text)
         self.assertIn('href="/files"', text)
+        text = self.page("/status")
+        self.assertEqual(text.count('class="job'), 2)
+        for part in ("Collector, on AWS", ">Finished<", "1 of 1 department", "Wayback Machine, from this Mac", "10.0%", 'href="/live"', 'http-equiv="refresh"'):
+            self.assertIn(part, text)
+        self.assertEqual(Checker(text).active, [])
+        both = self.base / "wayback/progress.json"   # A job on AWS at the same time must not go unnoticed.
+        self.addCleanup(both.unlink, missing_ok=True)
+        both.write_text(note.read_text())
+        self.assertIn("Wayback Machine, from AWS", self.page("/status"))
+        both.unlink()
+        with mock.patch.dict(dashboard.PAGES):
+            del dashboard.PAGES["/status"]   # the instance before its update, as the Mac's own list has it
+            older = self.server
+            with mock.patch.object(dashboard_local.dashboard, "PAGES", dict(dashboard.PAGES, **{"/status": None})), mock.patch.object(older, "RequestHandlerClass", type("Old", (dashboard.Handler,), {
+                    "serve": lambda handler, path, query: handler.answer(404, "text/plain", b"no such page")})):
+                text = self.page("/status")
+        self.assertIn("AWS still has an older dashboard", text)
+        self.assertIn("Wayback Machine, from this Mac", text)
+        tunnel, proxy.tunnel = proxy.tunnel, 1   # nothing listens there
+        text = self.page("/status")
+        self.assertIn("The connection to AWS ended", text)
+        self.assertRegex(text, r"Collector, on AWS, as last seen \d+ s ago</h2>")
+        proxy.tunnel, proxy.off = None, ("", "Off", "The instance is stopped")
+        for path in ("/", "/status"):
+            self.assertIn(">Off<", self.page(path))
+        self.assertIn("<strong>5</strong>", self.page("/wayback"))
+        self.assertIn("./infra start", self.page("/live", 503))
+        self.get("/style.css")
+        self.get("/x", 404)
+        proxy.tunnel, proxy.shared = tunnel, None   # The record does not fit, but the job on this Mac is still its own.
+        self.assertIn("<strong>4</strong>", self.page("/wayback"))
+        self.assertIn("Wayback Machine, from this Mac", self.page("/status"))
+        proxy.shared = shared
         save("another")
         self.assertIn("<strong>6</strong>", self.page("/"))
         self.assertIn("<b>0.200 GB</b>", self.page("/wayback"))
@@ -542,8 +635,8 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
             return ago, "phase", {"phase": name}
 
         def left():
-            text = self.page("/live")
-            return re.sub(r"<[^>]+>", "", text[text.index("<h2>Progress"):].split("</section>")[0])
+            text = self.page("/status")
+            return re.sub(r"<[^>]+>", "", text[text.index("<h2>Collector"):].split("</section>")[0])
 
         def still(department):
             row = re.search(rf"<tr><td[^>]*><a [^>]*>{department}</a></td>.*?</tr>", self.page("/live"))[0]
@@ -571,10 +664,12 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
             pull("20261230T080331Z-4cdd47a3", "running", running, departments_requested=["one", "two", "three", "four"], started_at=at(1800))
             text = left()
             self.assertIn("Roughly 1.5 hours left", text)   # 30 and 40 minutes, then an hour for each of the others
-            self.assertNotIn("The instance stops", text)
+            self.assertNotIn("too early", text)
+            self.assertIn("Working", text)
             (base.parent / "uptime").write_text("13500 1.0")   # of four hours
             with mock.patch.object(dashboard, "UPTIME", base.parent / "uptime"):
-                self.assertIn("The instance stops in 15 min, which may be too early", left())
+                self.assertIn("Needs attentionThe instance stops in 15 min, which may be too early", left())
+                self.assertEqual(left().count("The instance stops"), 1)
             running["two"] = [phase(1300, "decide"), (1200, "paused", {"count": 4800})]
             pull("20261230T080331Z-4cdd47a3", "running", running, departments_requested=["one", "two", "three", "four"], started_at=at(1800))
             text = left()
@@ -584,6 +679,9 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
             pull("20261230T080331Z-4cdd47a3", "finished", {name: ended(600, 20) for name in ("one", "two", "three", "four")}, departments_requested=["one", "two", "three", "four"], started_at=at(4200), finished_at=at(600))
             text = left()
             self.assertIn("4 of 4 departments ended. Time taken: 1 h 0 min", text)
+            self.assertIn("Finished", text)
+            self.assertIn('<b>4 of 4 departments</b> ended. <a href="/status">', self.page("/live"))
+            self.assertIn("12 of 12 departments</b> ended", self.page("/live?pull=20261228T070331Z-4cdd47a3"))   # an earlier one keeps its bar
             self.assertNotIn("Roughly", text)
 
     def test_the_range_of_time_left_holds(self):

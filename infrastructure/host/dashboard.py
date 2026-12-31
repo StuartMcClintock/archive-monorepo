@@ -36,6 +36,9 @@ LOGS = {"calls_for_service_log", "dispatch_log", "cad_records", "calls_for_servi
 PREVIEW = 200_000               # characters of text per page
 SEARCH_BYTES = 300_000_000      # of extracted text read for one search
 QUIET_MINUTES = 10              # a pull without news for this long has probably ended without finishing
+STUCK_MINUTES = 25              # one large scan can take 20 minutes, so a department may be silent for that long
+LOW_SPACE = 10_000_000_000      # bytes for archives
+SLOW_PACE = 2.5                 # addresses a minute. Without refusals it is about 4, and the Internet Archive allows no more than 7 new copies
 START_WAYBACK = "sudo archival wayback police -- --live"   # ./infra wayback show has another one
 CSS = """
 :root{color-scheme:light;--page:#f6f6f5;--card:#fff;--ink:#191919;--soft:#666;--line:#e2e2e0;--link:#1b64be;--full:#2370cd;--on-full:#fff;--part:#b6d5f8;--on-part:#191919;
@@ -64,6 +67,7 @@ form{display:flex;gap:10px;flex-wrap:wrap;align-items:end}label{font-size:13px;c
 input,select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 9px}input[type=search]{width:280px;max-width:80vw}
 button,.button{background:var(--full);color:var(--on-full);border:0;border-radius:6px;padding:8px 14px;text-decoration:none;display:inline-block;cursor:pointer}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px/1.5 ui-monospace,monospace}mark{background:var(--mark);color:inherit}ul{margin:6px 0;padding-left:20px}
+.job .health{font-size:19px;font-weight:600;margin:0 0 4px}
 .tabs{display:flex;gap:18px;flex-wrap:wrap;margin:18px 0 0}details{border-top:1px solid var(--line);padding:8px 0}summary{cursor:pointer}details li{margin:4px 0;overflow-wrap:anywhere}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 """
@@ -516,7 +520,51 @@ def bar(parts, total, label):
     return f'<svg class="bar" role="img" aria-label="{esc(label)}">{shapes}</svg><p class="key">' + "".join(f'<i class="{name}"></i>{count:,} {words}' for name, words, count in parts)
 
 
-def backlog(first, last, note, running, start):
+def ended_wayback(note, start):
+    """(kind, word, reason) of a job that is not running."""
+    ago, left, state = pace_of(time.time() - moment(note.get("at"))), note["left"], note.get("state")
+    more = f"{left:,} addresses are left. To go on: {start}" if left else "Nothing is left."
+    if state == "complete":
+        return ("warning", "Stopped", f"The latest job was complete {ago} ago. {more}") if left else ("good", "Finished", f"{ago} ago. {more}")
+    if state == "ended":
+        return "critical", "Stopped", f"The latest job ended early {ago} ago: {note.get('message')}. {more}"
+    if state == "interrupted":
+        return "warning", "Stopped", f"Someone stopped it {ago} ago. {more}"
+    return "warning", "Stopped", f"No sign of it for {ago}. If its computer was asleep, it goes on by itself within a minute or so. Else: {start}"
+
+
+def wayback_health(last, note, running, start):
+    """(kind, word, reason). Texts are not escaped yet."""
+    if not note:
+        return "", "Not started", f"To start: {start}"
+    if not running:
+        return ended_wayback(note, start)
+    if note.get("state") == "waiting":
+        return "", "Waiting", f"Until {when(note.get('until'))}: {note.get('message')}. It goes on by itself"
+    if note.get("state") == "watching":
+        return "good", "Working", "Nothing is left. It waits for what the collection finds"
+    now = time.time()
+    since = max(moment(note.get("started_at")), now - 3600)
+    lines = [line for line in last.values() if moment(line.get("at")) >= since and line.get("status") != "sent"]
+    minutes = (now - since) / 60
+    if minutes < 15:
+        return "good", "Working", f"It started {pace_of(now - since)} ago. Its pace shows after 15 minutes"
+    held = note.get("held") if isinstance(note.get("held"), dict) else {}
+    lost = round(min(whole(held.get("seconds")) / 60, minutes))
+    why = f" The Internet Archive held it up for {lost} of the last {minutes:.0f} minutes, mostly because {held.get('why')}." if lost >= 2 else ""
+    if not lines:
+        return "critical", "Needs attention", f"No result in the last {minutes:.0f} minutes.{why}"
+    failed = [line for line in lines if line.get("status") in ("failed", "try_again")]
+    pace = f"{len(lines) / minutes:.1f} addresses a minute"
+    if len(lines) >= 20 and len(failed) * 2 >= len(lines):
+        code = Counter(str(line.get("code")).replace("-", " ") for line in failed).most_common(1)[0][0]
+        return "warning", "Needs attention", f"{len(failed)} of the last {len(lines)} addresses did not work, mostly: {code}.{why}"
+    if len(lines) / minutes < SLOW_PACE or lost * 3 > minutes:
+        return "warning", "Slow", f"{pace}, and about 4 are normal.{why or ' It noted no reason. Time asleep also counts.'}"
+    return "good", "Working", f"{pace}.{why}"
+
+
+def backlog(first, last, note, running):
     """A bar of the whole list over all runs, since one job often ends with the instance."""
     if not note:
         return ""
@@ -524,26 +572,13 @@ def backlog(first, last, note, running, start):
     ended = [line for url, line in last.items() if url not in first and answered(line)]
     there = sum(line["status"] in ("saved", "already_there") for line in ended)
     parts = [("new", "new to the Wayback Machine", len(first)), ("had", "already there", there), ("not", "could not be saved", len(ended) - there)]
-    ago = pace_of(time.time() - moment(note.get("at")))
-    if running and state == "waiting":
-        now = status("warning", f"Waiting until {when(note.get('until'))}: {note.get('message')}")
-    elif running and state == "watching":
-        now = status("good", "Nothing is left. It waits for what the collection finds")
-    elif running:
-        now = status("good", "Submitting")
-    elif state == "complete":
-        now = status("good", f"The latest job was complete {ago} ago") + (" What is left needs another run: a website refused, or it did not work the first time." if left else "")
-    elif state == "ended":
-        now = status("warning", f"The latest job ended early {ago} ago: {note.get('message')}")
-    else:
-        now = status("warning", f"The latest job stopped {ago} ago without finishing") + f" To go on: {start}"
-    body = (f'<section><h2>The whole list, over all runs</h2><p><b>{percent(note)}</b> done: {total - left:,} of {total:,} addresses have an answer</p>'
-            + bar(parts, total, f"{percent(note)} done") + f'<i></i>{left:,} left</p><p>{now}</p>')
+    body = (f'<p><b>{percent(note)}</b> of the whole list is done, over all runs: {total - left:,} of {total:,} addresses have an answer</p>'
+            + bar(parts, total, f"{percent(note)} done") + f'<i></i>{left:,} left</p>')
     if running and note.get("collecting") is True:
         body += "<p>A collection is running and can add more addresses, so the percentage can go down.</p>"
     if running and state == "submitting":
         body += f'<p class="soft">{time_left(note, last)}</p>'
-    return body + "</section>"
+    return body
 
 
 def wayback(archive, _query):
@@ -553,7 +588,7 @@ def wayback(archive, _query):
 def wayback_page(record, progress, start):
     first, last, latest = record.first, record.last, record.latest
     note, running = progress
-    body = hero(record) + backlog(first, last, note, running, start)
+    body = hero(record) + (f'<section><p><b>{percent(note)}</b> of the list is done, {note["left"]:,} left. <a href="/status">Progress and health</a></p></section>' if note else "")
     if not last:
         return "Wayback Machine", body + f'<section><p class="soft">Nothing was submitted yet: {start}</p></section>', running
     states = Counter(line.get("status") for url, line in last.items() if url not in first)
@@ -766,17 +801,17 @@ def about(seconds):
 
 
 def progress_of(archive, name, summary, logs, requested, ended, running):
-    """A bar of the departments of a pull, the time that it took, and about how long it still takes."""
-    now, total = time.time(), max(len(requested), len(logs))
+    """(a bar of the departments of a pull, the time that it took, and about how long it still takes; a warning if the instance stops before that)"""
+    now, total, early = time.time(), max(len(requested), len(logs)), ""
     if not total:
-        return ""
+        return "", ""
     working = len(logs) - len(ended)
     waiting = max(0, total - len(logs))
     parts = [("new", "ended", len(ended)), ("had", "working now", working)]
     events = [event for one in logs.values() for event in one]
     start = moment(summary.get("started_at")) or min((moment(event.get("at")) for event in events), default=now)
     until = now if running else moment(summary.get("finished_at")) or max((moment(event.get("at")) for event in events), default=start)
-    body = (f"<section><h2>Progress</h2><p><b>{len(ended)} of {plural(total, 'department')}</b> ended. Time {'so far' if running else 'taken'}: {lasting(until - start)}</p>"
+    body = (f"<p><b>{len(ended)} of {plural(total, 'department')}</b> ended. Time {'so far' if running else 'taken'}: {lasting(until - start)}</p>"
             + bar(parts, total, f"{len(ended)} of {total} ended") + f"<i></i>{waiting} not started</p>")
     if running:
         minutes = whole(summary.get("exploring_minutes"))
@@ -797,28 +832,114 @@ def progress_of(archive, name, summary, logs, requested, ended, running):
                      "Waits for the plan limit that are still to come are not included.</p>")
             stop = until_stop()
             if stop is not None and found[1] + max(0, resumes - now) > stop:
-                body += f"<p>{status('warning', f'The instance stops in {lasting(stop)}, which may be too early. To extend: sudo archival extend 2h')}</p>"
-    return body + "</section>"
+                early = f"The instance stops in {lasting(stop)}, which may be too early. To extend, on the instance: sudo archival extend 2h"
+    return body, early
+
+
+class Pull(NamedTuple):
+    """What the live page and the status page both need to know. It reads the logs only, not the manifests."""
+    name: str
+    latest: bool
+    summary: dict
+    kind: str
+    state: str
+    logs: dict
+    requested: list
+    ended: list
+
+    @property
+    def running(self):
+        return self.state == "running"
+
+    def progress(self, archive):
+        return progress_of(archive, self.name, self.summary, self.logs, self.requested, self.ended, self.running)
+
+
+def pull_now(archive, name=""):
+    """The pull of that name, or the latest one, or None."""
+    found = pulls(archive.root)
+    if not found:
+        return None
+    name = name or found[-1]["id"]
+    summary, _, _ = archive.pull(name)
+    kind, state = archive.state(name, summary)
+    logs, requested = archive.logs(name), summary.get("departments_requested")
+    return Pull(name, name == found[-1]["id"], summary, kind, state, logs, [str(item) for item in requested] if isinstance(requested, list) else [],
+                [department for department, events in logs.items() if ending(events) or state != "running"])
+
+
+def collector_health(pull, early=""):
+    """(kind, word, reason). Texts are not escaped yet."""
+    now, logs = time.time(), pull.logs
+    bad = [str((ending(events) or {}).get("reason")) for department, events in logs.items() if department in pull.ended and (ending(events) or {}).get("reason") != "finished"]
+    unfinished = f"{len(bad)} of {plural(len(pull.ended), 'ended department')} did not finish, mostly: {ENDS.get(top := Counter(bad).most_common(1)[0][0], ('', top))[1]}" if bad else ""
+    if not pull.running:
+        if pull.state == "finished":
+            return ("warning" if len(bad) * 4 >= max(4, len(pull.ended)) else "good"), "Finished", f"{when(pull.summary.get('finished_at'))}. {unfinished or 'Every department finished'}"
+        return ("critical", "Failed", "At least one department failed") if pull.kind == "critical" else ("critical", "Stopped", "It ended without finishing. Start the same collection again to go on")
+    until = max((paused_until(events) for events in logs.values()), default=0)
+    if until > now and not early:
+        return "", "Waiting", f"For the plan limit of the model to reset, until {datetime.fromtimestamp(until, timezone.utc):%H:%M} UTC. It goes on by itself"
+    active = {department: now - moment(events[-1].get("at")) for department, events in logs.items() if events and department not in pull.ended}
+    stuck = [department for department, quiet in active.items() if quiet > STUCK_MINUTES * 60]
+    errors = sum(event.get("event") == "llm_error" and now - moment(event.get("at")) < 1800 for events in logs.values() for event in events)
+    try:
+        free = shutil.disk_usage(BASE).free
+    except OSError:
+        free = LOW_SPACE
+    troubles = [text for test, text in (
+        (early, early), (free < LOW_SPACE, f"Only {size(free)} are free for archives"), (errors >= 3, f"The model did not answer {errors} times in the last 30 minutes"),
+        (stuck, f"No news for {STUCK_MINUTES} minutes from {', '.join(stuck[:3])}{' and others' if len(stuck) > 3 else ''}"), (len(pull.ended) >= 5 and len(bad) * 4 >= len(pull.ended), unfinished)) if test]
+    if troubles:
+        return "warning", "Needs attention", ". ".join(troubles)
+    return "good", "Working", (f"{plural(len(active), 'department')} at work, the latest news {pace_of(max(0, min(active.values())))} ago" if active else "It is starting or finishing") + (f". {unfinished}" if unfinished else "")
+
+
+# ---------------------------------------------------------------- what is running
+def job(title, health, body="", running=False):
+    """One section, without another one in it, so that a Mac can take it out of the page. See dashboard_local.py."""
+    kind, word, reason = health
+    return f'<section class="job{" on" if running else ""}"><h2>{title}</h2><p class="health">{status(kind, word)}</p><p>{esc(reason)}</p>{body}</section>'
+
+
+COLLECTOR, WAYBACK = "Collector, on AWS", "Wayback Machine, from {}"
+
+
+def collector_job(archive):
+    pull = pull_now(archive)
+    if not pull:
+        return job(COLLECTOR, ("", "Not started", "There was no collection yet"))
+    left, (progress, early) = until_stop(), pull.progress(archive)
+    stop = "" if left is None or early else f'<p class="soft">The instance stops in {lasting(left)} at the latest.</p>'
+    return job(COLLECTOR, collector_health(pull, early), progress + stop + f'<p><a href="{archive.link("/live")}">What each department is doing</a></p>', pull.running)
+
+
+def wayback_job(record, progress, start, place):
+    note, running = progress
+    link = '<p><a href="/wayback">What was submitted</a></p>' if record.last else ""
+    return job(WAYBACK.format(place), wayback_health(record.last, note, running, start), backlog(record.first, record.last, note, running) + link, running)
+
+
+def status_page(archive, _query):
+    return "Status", collector_job(archive) + wayback_job(submissions(), noted_progress(), START_WAYBACK, "AWS"), True
 
 
 def live(archive, query):
     """What each department of a pull is doing, by default of the latest. It reads the logs only, not the manifests."""
-    found = pulls(archive.root)
-    if not found:
+    pull = pull_now(archive, query.get("pull"))
+    if not pull:
         return "Live", '<section><p class="soft">No pull yet.</p></section>', False
-    name = query.get("pull") or found[-1]["id"]
-    summary, _, _ = archive.pull(name)
-    kind, state = archive.state(name, summary)
-    running, now, logs = state == "running", time.time(), archive.logs(name)
+    name, latest, summary, kind, state, logs, requested, ended = pull
+    running, now = pull.running, time.time()
     everything = [event for events in logs.values() for event in events]
-    requested = summary.get("departments_requested")
-    requested = [str(item) for item in requested] if isinstance(requested, list) else []
     waiting = [department for department in requested if department not in logs]
-    ended = [department for department, events in logs.items() if ending(events) or not running]
     body = f'<p>{status(kind, state)} <a href="{archive.link("/pull", id=name)}">Pull of {pull_time(name)}</a></p>'
-    if not running and name == found[-1]["id"]:
+    if not running and latest:
         body += '<p class="soft">Nothing is being collected now. This is the latest pull.</p>'
-    body += progress_of(archive, name, summary, logs, requested, ended, running)
+    if latest:
+        body += f'<p><b>{len(ended)} of {plural(max(len(requested), len(logs)), "department")}</b> ended. <a href="{archive.link("/status")}">Progress and health</a></p>'
+    else:
+        body += f"<section><h2>Progress</h2>{pull.progress(archive)[0]}</section>"
     body += tiles([("Files saved", f"{sum(event.get('event') == 'archived' for event in everything):,}"),
                    ("Model tokens used", f"{sum(map(spent, everything)):,}"),
                    ("Tokens in the last 10 minutes", f"{sum(spent(event) for event in everything if spent(event) and now - moment(event.get('at')) < 600):,}"), *host_tiles()])
@@ -1237,7 +1358,7 @@ def highlight(text, words):
     return "".join(f"<mark>{esc(part)}</mark>" if number % 2 else esc(part) for number, part in enumerate(parts))
 
 
-PAGES = {"/": overview, "/live": live, "/department": department_page, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page, "/wayback": wayback}
+PAGES = {"/": overview, "/status": status_page, "/live": live, "/department": department_page, "/pulls": pull_list, "/pull": pull_page, "/files": file_list, "/file": file_page, "/wayback": wayback}
 
 
 def render(path, query):
@@ -1256,7 +1377,7 @@ def render(path, query):
 def layout(path, query, archive, title, body, refresh):
     tag = archive.tag if archive else ""
     link = archive.link if archive else (lambda target: target)
-    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files"), ("/wayback", "Wayback Machine")) if target in PAGES)
+    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/status", "Status"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files"), ("/wayback", "Wayback Machine")) if target in PAGES)
     aside = f"<p>{status('warning', f'You are looking at the archive set aside as {tag}.')} <a href='/'>Go to the current one</a></p>" if tag else ""
     # A page that updates itself closes what was opened in it, so it can be held.
     held_still = bool(query.get("still"))

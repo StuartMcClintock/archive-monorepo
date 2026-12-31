@@ -132,12 +132,9 @@ class HttpsUpstream:
     ) -> AsyncIterator[UpstreamResponse]:
         url = normalize_url(url)
         limits = dict.fromkeys(("connect", "read", "write", "pool"), timeout)
-        backend = PinnedBackend(host_of(url), self._resolver, self._inner)
         try:
             async with (
-                httpcore.AsyncConnectionPool(
-                    ssl_context=self._ssl, max_connections=1, network_backend=backend
-                ) as pool,
+                self._pool(host_of(url)) as pool,
                 pool.stream(
                     method,
                     url,
@@ -155,6 +152,43 @@ class HttpsUpstream:
             raise UpstreamError("timeout", "upstream timed out") from exc
         except (httpcore.NetworkError, httpcore.ProtocolError, ssl.SSLError, OSError) as exc:
             raise UpstreamError("transport_error", type(exc).__name__) from exc
+
+
+    def _new_pool(self, host: str) -> httpcore.AsyncConnectionPool:
+        return httpcore.AsyncConnectionPool(
+            ssl_context=self._ssl, max_connections=1,
+            network_backend=PinnedBackend(host, self._resolver, self._inner))
+
+    @asynccontextmanager
+    async def _pool(self, host: str) -> AsyncIterator[httpcore.AsyncConnectionPool]:
+        async with self._new_pool(host) as pool:
+            yield pool
+
+
+class KeptUpstream(HttpsUpstream):
+    """Keeps its connection for the next request, for a service that limits new connections.
+
+    For one trusted service, never for the websites. A new connection is checked like any other.
+    """
+
+    def __init__(
+        self,
+        resolver: Resolver = system_resolver,
+        inner: httpcore.AsyncNetworkBackend | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(resolver, inner, ssl_context)
+        self._pools: dict[str, httpcore.AsyncConnectionPool] = {}
+
+    @asynccontextmanager
+    async def _pool(self, host: str) -> AsyncIterator[httpcore.AsyncConnectionPool]:
+        if host not in self._pools:
+            self._pools[host] = self._new_pool(host)
+        yield self._pools[host]
+
+    async def aclose(self) -> None:
+        while self._pools:
+            await self._pools.popitem()[1].aclose()
 
 
 def _headers(raw: Iterable[tuple[bytes, bytes]]) -> dict[str, str]:

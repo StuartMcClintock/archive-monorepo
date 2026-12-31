@@ -5,13 +5,15 @@ from __future__ import annotations
 import socket
 import ssl
 import unittest
+from typing import Any
+from unittest import mock
 
 import httpcore
 
 from police_archive.config import Limits
 from police_archive.fetch.client import FetchError, _checked
 from police_archive.gateway.core import FetchRequest, GatewayCore, GatewayError
-from police_archive.network.connector import HttpsUpstream, UpstreamError
+from police_archive.network.connector import HttpsUpstream, KeptUpstream, UpstreamError
 from police_archive.network.ip_policy import is_public_address
 from police_archive.network.throttle import HostThrottle
 from police_archive.network.url_policy import PolicyError, check_allowed, normalize_url
@@ -104,6 +106,10 @@ class RecordingBackend(httpcore.AsyncNetworkBackend):
         return RecordingStream([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"])
 
 
+async def answer_every_time(self: Any, *_: Any, **__: Any) -> bytes:
+    return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+
 class ConnectorTests(unittest.IsolatedAsyncioTestCase):
     async def fetch(self, addresses: list[str]) -> tuple[RecordingBackend, bytes, int]:
         backend = RecordingBackend()
@@ -135,6 +141,27 @@ class ConnectorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.code, "nonpublic_address")
         with self.assertRaises(UpstreamError):
             await self.fetch([])
+
+    async def test_a_kept_connection_is_used_again_and_a_new_one_is_checked(self) -> None:
+        for upstream_class, connections in ((HttpsUpstream, 3), (KeptUpstream, 1)):
+            backend = RecordingBackend()
+            addresses = ["8.8.8.8"]
+
+            async def resolver(host: str, addresses: list[str] = addresses) -> list[str]:
+                return addresses
+
+            upstream = upstream_class(resolver, backend)
+            with mock.patch.object(RecordingStream, "read", answer_every_time):
+                for _ in range(3):
+                    async with upstream.open("GET", "https://pd.example/x", {}, 5) as response:
+                        self.assertEqual(b"".join([c async for c in response.body]), b"ok")
+            self.assertEqual(len(backend.connected), connections)
+            if isinstance(upstream, KeptUpstream):
+                await upstream.aclose()
+                addresses[:] = ["127.0.0.1"]
+                with self.assertRaises(PolicyError):
+                    async with upstream.open("GET", "https://pd.example/x", {}, 5):
+                        pass
 
 
 class GatewayTests(OfflineCase):

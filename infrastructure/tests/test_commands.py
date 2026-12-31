@@ -426,11 +426,20 @@ class DashboardTests(Commands):
                                                                           ssm__start_session=[{}]))
             self.assertIn("http://localhost:18743", text)
             self.assertEqual("Wayback saves on this Mac are included" in text, verified)
+            self.assertEqual("could not verify" in text, not verified)
             self.assertNotIn("pd.example", str(self.sandbox.requests()))
             self.assertIn("submissions.jsonl", self.sent()[0])
             parameter = self.sandbox.requests()[-1]["arguments"][-1]
             self.assertRegex(parameter, r"^portNumber=8700,localPortNumber=\d+$")
-            self.assertEqual(parameter.endswith("=18743"), not verified)
+            self.assertFalse(parameter.endswith("=18743"))   # Either way the page adds the job on this Mac.
+        program = self.sandbox.repository / "infrastructure/scripts/dashboard_local.py"
+        self.addCleanup(program.write_text, program.read_text())
+        program.write_text("import sys\nprint(sys.argv[2:])\n")   # The real one would wait for Ctrl+C.
+        text = self.infra("dashboard", answers=ready(ec2__describe_instances=[instance("stopped")]))
+        self.assertIn("['8700', 'off', 'stopped']", text)
+        self.assertNotIn("ssm send-command", self.sandbox.names())
+        record.write_text("")   # Nothing to show here.
+        self.assertIn("./infra start", self.infra("dashboard", code=1, answers=ready(ec2__describe_instances=[instance("stopped")])))
 
     def test_it_forwards_one_port(self):
         for arguments, port in (((), "8700"), (("--port", "8800"), "8800")):

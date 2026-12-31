@@ -292,7 +292,7 @@ Jobs do not continue after a stop. Start them again: both applications recognize
 ## Look at results safely
 
 `./infra dashboard` shows the police archive in your browser: how many documents the Wayback Machine has because of this project and of which category, how much of that list is done, how far the running collection is and roughly how long it still takes, pulls, what deserves a check, which months are covered, search, extracted text and downloads. It
-is view only, and works while the instance runs. Its page "Live" shows what each department of the running collection is doing, whether that uses credits, and
+is view only. Its page "Live" shows what each department of the running collection is doing, whether that uses credits, and
 how much is queued. It updates itself every 10 seconds. Choose a department to follow its agent step by step, and to see its queue, what it skipped and why, and
 what did not work. The agent's reasons come from a fixed list: free text of a model is never logged. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.
 Pages have no scripts, and show text only. **An original that you download is a file from a website**, so open it with care. Curriculum is not in it yet.
@@ -301,7 +301,21 @@ If you submit to the Wayback Machine from your Mac, use the same `./infra dashbo
 that the Mac's record starts with the entire instance record by comparing the size and SHA-256 of that part. If the Mac has
 continued the record, the overview and Wayback Machine page read it on each refresh. The Mac serves those changes on
 the usual local port and uses a second loopback port for the tunnel. Nothing is uploaded. If the check fails, the command
-reports that it is showing the instance alone. With the instance off, use `./infra wayback show` for the Mac's record.
+reports that those two pages show the instance alone.
+
+The page "Status" shows the collector and the Wayback job side by side, each with a bar, about how long it still takes, and one word about its health:
+
+| | Collector, on AWS | Wayback Machine job, from your Mac |
+|---|---|---|
+| Working | It wrote to its log lately | At least 2.5 addresses a minute in the last hour |
+| Waiting | For the plan limit of the model | For the daily limit, or for the service to come back |
+| Slow | – | Fewer, or a third of the time was lost. It says how long the Internet Archive held it up, and why |
+| Needs attention | Silence, model errors, little space, many departments that got stuck, or a stop that comes too early | No results, or half of the addresses fail |
+| Stopped, Finished | How it ended, and how to go on | The same |
+| Off, Unknown | The instance is off, or there is no connection to it. Neither is a fault | – |
+
+The Mac reads its own files for its job, and asks the instance for the rest, so each job shows its own latest news. The page also opens while the instance
+is off, once this Mac has a record of submissions. If the connection ends, it stays open with what was last seen of the collector.
 
 Archived originals are untrusted, even after a clean virus scan. In a terminal on the instance, look at them as text:
 
