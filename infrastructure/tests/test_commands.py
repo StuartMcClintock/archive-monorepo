@@ -2,6 +2,7 @@
 
 They show how the scripts react to the answers written here. They do not show that AWS gives such answers.
 """
+import hashlib
 import json
 import shutil
 import subprocess
@@ -415,6 +416,22 @@ class DeployTests(Commands):
 
 
 class DashboardTests(Commands):
+    def test_wayback_record_on_this_mac(self):
+        record = self.sandbox.repository / "police-archival/data/wayback/submissions.jsonl"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(record.unlink)
+        record.write_text('{"url":"https://pd.example/local"}\n')
+        for fingerprint, verified in (("0 " + hashlib.sha256(b"").hexdigest(), True), ("3 " + "0" * 64, False)):
+            text = self.infra("dashboard", "--port", "18743", answers=ready(ssm__get_command_invocation=[invocation(out=fingerprint + "\n")],
+                                                                          ssm__start_session=[{}]))
+            self.assertIn("http://localhost:18743", text)
+            self.assertEqual("Wayback saves on this Mac are included" in text, verified)
+            self.assertNotIn("pd.example", str(self.sandbox.requests()))
+            self.assertIn("submissions.jsonl", self.sent()[0])
+            parameter = self.sandbox.requests()[-1]["arguments"][-1]
+            self.assertRegex(parameter, r"^portNumber=8700,localPortNumber=\d+$")
+            self.assertEqual(parameter.endswith("=18743"), not verified)
+
     def test_it_forwards_one_port(self):
         for arguments, port in (((), "8700"), (("--port", "8800"), "8800")):
             text = self.infra("dashboard", *arguments, answers=ready(ssm__start_session=[{}]))

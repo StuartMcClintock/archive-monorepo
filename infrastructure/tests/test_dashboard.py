@@ -21,6 +21,7 @@ from urllib.parse import unquote
 from .support import INFRASTRUCTURE
 
 import dashboard
+import dashboard_local
 
 PULL = "20261224T185746Z-2b85fe26"
 EVIL = "<script>alert(1)</script>\"'><img src=x onerror=y>\x1b[31m"
@@ -181,6 +182,24 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("Nothing was submitted yet", self.page("/wayback"))
         self.assertNotIn("because of this project", self.page("/"))
 
+    def test_wayback_volume_counts_each_saved_version_once(self):
+        record = self.base / "wayback/submissions.jsonl"
+        self.addCleanup(record.write_text, record.read_text())
+        first = {"url": "https://pd.example/file", "status": "saved", "first_copy_before": "none", "size": 250_000_000, "sha256": "a" * 64}
+        newer = first | {"sha256": "b" * 64, "size": 1_000_000_000, "first_copy_before": "20261230120000"}
+        unknown = {"url": "https://pd.example/agenda", "status": "saved", "first_copy_before": "none", "timestamp": "20261231120000"}
+        lines = [first, first, newer, newer | {"size": None}, unknown, unknown]
+        lines += [first | {"url": first["url"] + status, "status": status} for status in ("sent", "try_again", "already_there", "failed")]
+        record.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        for path in ("/", "/wayback"):
+            text = self.page(path)
+            self.assertIn("<strong>2</strong><span>documents", text)
+            self.assertIn("<b>1.250 GB</b> across 2 saved versions with known file sizes · 1 more with unknown size", text)
+        record.write_text(json.dumps(unknown))
+        self.assertIn("No file sizes recorded", self.page("/wayback"))
+        record.write_text(json.dumps(newer | {"size": 12345}))
+        self.assertIn("&lt;0.001 GB</b> across 1 saved version with known file sizes", self.page("/"))
+
     def test_the_progress_of_the_wayback_machine_list(self):
         folder = self.base / "wayback"
         record, note = folder / "submissions.jsonl", folder / "progress.json"
@@ -247,6 +266,63 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
             self.assertNotIn('href="/live"', text)
             (data / "wayback/submissions.jsonl").write_text((self.base / "wayback/submissions.jsonl").read_text())
             self.assertIn("<strong>4</strong>", shown())
+
+    def test_dashboard_with_a_continuing_mac_record(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        data = Path(folder.name)
+        record = data / "wayback/submissions.jsonl"
+        record.parent.mkdir()
+        original = (self.base / "wayback/submissions.jsonl").read_bytes()
+        record.write_bytes(original)
+        fingerprint = f"{len(original)} {hashlib.sha256(original).hexdigest()}"
+        shared = dashboard_local.shared_length(data, fingerprint)
+        self.assertEqual(shared, len(original))
+        self.assertIsNone(dashboard_local.shared_length(data, "1 " + "0" * 64))
+        self.assertIsNone(dashboard_local.shared_length(data, f"{shared + 1} {hashlib.sha256(original).hexdigest()}"))
+        self.assertIsNone(dashboard_local.shared_length(data, "unknown"))
+        proxy = dashboard_local.server(0, self.port, data, shared)
+        threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        download = self.get("/download?id=d3-v001")
+        self.port = proxy.server_address[1]
+        self.assertIn("<strong>4</strong>", self.page("/wayback"))
+        note = record.with_name("progress.json")
+        note.write_text(json.dumps({"total": 100, "left": 90, "state": "submitting", "at": datetime.now(timezone.utc).isoformat()}))
+
+        def save(name):
+            with record.open("a") as stream:
+                stream.write("\n" + json.dumps({"url": f"https://pd.example/{name}", "status": "saved", "first_copy_before": "none",
+                                               "classification": "complaint_record", "category": "complaints", "at": "2026-12-31T12:00:00Z",
+                                               "timestamp": "20261230120000", "size": 100_000_000 if name != "agenda" else None}) + "\n")
+        save("agenda")   # Same address as on the instance.
+        save("mac")
+        for path in ("/", "/wayback"):
+            text = self.page(path)
+            self.assertEqual(text.count('class="hero"'), 1)
+            self.assertIn("<strong>5</strong><span>documents", text)
+            self.assertIn("<b>0.100 GB</b>", text)
+            self.assertIn("10.0%", text)
+            self.assertIn("default-src 'none'", self.headers["Content-Security-Policy"])
+            self.assertFalse(Checker(text).active)
+        self.assertIn("complaint record", text)
+        self.assertIn('http-equiv="refresh"', text)
+        self.assertIn('href="/files"', text)
+        save("another")
+        self.assertIn("<strong>6</strong>", self.page("/"))
+        self.assertIn("<b>0.200 GB</b>", self.page("/wayback"))
+        self.assertNotIn('http-equiv="refresh"', self.page("/wayback?still=1"))
+        self.assertEqual(self.get("/download?id=d3-v001"), download)
+        self.assertIn("attachment", self.headers["Content-Disposition"])
+        self.assertEqual(self.get("/", method="HEAD"), b"")
+        self.get("/", 403, Host="other.example")
+        self.get("/wayback", 501, method="POST")
+        self.get("/?archive=../archive", 404)
+        self.get("/style.css")
+        record.unlink()
+        self.assertIn("<strong>4</strong>", self.page("/wayback"))
+        self.assertEqual((self.base / "wayback/submissions.jsonl").read_bytes(), original)
 
     def test_what_a_person_should_look_at(self):
         text = self.page(f"/pull?id={PULL}")
