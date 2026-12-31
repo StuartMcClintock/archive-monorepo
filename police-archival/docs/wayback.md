@@ -17,14 +17,45 @@ and unsolved cases can tie private people to an address, a call or a debt. Accou
 the owner of a website can ask the Internet Archive to exclude it. News and minutes can name people too, so decide
 whether this is right for you, and read the Internet Archive's [terms](https://archive.org/about/terms) first.
 
-## Set up, once
+## Where it runs
+
+It can run on your Mac or on the instance, but only in **one** place at a time, because the record would split otherwise.
+
+| | On your Mac | On the instance |
+|---|---|---|
+| Costs | nothing | the instance has to be on, for days |
+| Needs | a Mac that is awake, plugged in and online | nothing |
+| Starts | by hand | by itself with a collection, if the key is there |
+| The Internet Archive sees | your own internet address | the one of the instance |
+
+The Mac needs no container for this. The job opens none of the websites: it sends their addresses to `web.archive.org` as text, and
+reads its short answers. The collector does open them, so it stays on the instance.
+
+## On your Mac
+
+Once: `./infra wayback key` puts the key into your Keychain. Get it as described below, in steps 1 and 2. Then remove it from the
+instance, so that no collection starts the job there: `sudo archival set-secret police internet_archive_key`, and leave it empty.
+
+```bash
+./infra wayback list            # after each collection, while the instance is on: the record and the list
+./infra wayback count           # what is left, and the totals of all runs
+./infra wayback run --limit 5   # try it with five
+./infra wayback run             # all. Ctrl+C stops it, and the next run goes on
+./infra wayback show            # the progress in your browser, from a second window
+```
+
+`list` refuses while a job runs on the instance. `run` keeps the Mac awake, but not with its lid closed. If the connection is
+gone, it tries again every 15 minutes. At its end it notes the fingerprint of the record. The record is in
+`police-archival/data/wayback/submissions.jsonl`, which is not in Git: **back it up**. A new list can be fetched during a run.
+
+## Set up the instance, once
 
 1. Create an account at <https://archive.org/account/signup>.
 2. Signed in there, open <https://archive.org/account/s3.php>. It shows an access key and a secret key.
 3. On the instance: `sudo archival set-secret police internet_archive_key`. Type both as `accesskey:secret`.
 4. For tens of thousands of files, first tell the Internet Archive about the plan: `info@archive.org`.
 
-## Run
+## Run on the instance
 
 **A collection starts this job by itself**, once the key is set. `sudo archival collect police --no-wayback -- ...` leaves
 it out. If the job is running already, it goes on and submits what the collection finds. If it cannot start, the
@@ -58,8 +89,8 @@ With `--limit` it submits only what is on the list at the start.
 
 Files that nobody kept have no known size, so the Internet Archive itself can end a day early. After either limit
 the job waits until shortly after midnight UTC and says so in its log. The instance stays on meanwhile, but
-its own time limit still applies: after a stop, start the job again. If the service refuses six requests in a row, the job waits an hour
-while a collection is running, and otherwise ends. These limits are from a
+its own time limit still applies: after a stop, start the job again. If the service refuses six requests in a row, the job waits 15 minutes
+while a collection is running, or always on your Mac, and otherwise ends. These limits are from a
 [draft of its documentation](https://docs.google.com/document/d/1Nsv52MvSjbLb2PCpHlat0gkzw0EvtSgpKHu4mk0MnrA)
 and can change.
 
@@ -130,5 +161,5 @@ After five refusals in a row by one website, the run leaves out the rest of its 
 ## Isolation
 
 It sees that a collection is running by a lock on `.collecting` in the archive, and never contacts it.
-The container has a network of its own, reads the archive without being able to change it, and is the only one
+On the instance, the container has a network of its own, reads the archive without being able to change it, and is the only one
 with this key. It sends requests to `web.archive.org` only, and uses no model.

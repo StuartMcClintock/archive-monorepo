@@ -18,7 +18,7 @@ LIMIT = 64 * 1024 * 1024
 FINGERPRINTS = "wayback-fingerprints.jsonl"   # In police-archival/, and meant to be committed.
 MAP_NAME = r"[a-z0-9][a-z0-9-]{1,62}\.json"   # the department ID
 REMOTE = {"results": "/srv/archival/police/finder/results", "checks": "/srv/archival/police/verifications",
-          "maps": "/srv/archival/police/archive/maps", "submissions": "/srv/archival/police/wayback"}
+          "maps": "/srv/archival/police/archive/maps", "submissions": "/srv/archival/police/wayback", "addresses": "/srv/archival/police/archive"}
 
 # No installation on the instance. Only regular result files, never logs, links or arbitrary paths.
 # Each line is ASCII so the terminal can translate newlines without changing the original bytes.
@@ -43,13 +43,50 @@ print("END-FINDER")
 """
 
 
+# One file for ./infra wayback, with only what a submission needs. The job must not run in two places, because then the record would split.
+EXPORT_ADDRESSES = r"""
+import base64, glob, gzip, hashlib, json, os, subprocess, sys
+os.chdir(sys.argv[1])
+jobs = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, check=True).stdout
+if "archival-wayback-police-" in jobs:
+    print("WAYBACK-RUNNING")
+    sys.exit()
+def read(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8", errors="replace") as f:
+        return f.read()
+def objects(texts):
+    for text in texts:
+        try:
+            value = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            yield value
+found = {}
+for folder in sorted(glob.glob("US/*/*")):
+    try:
+        noted = [e for e in json.loads(read(folder + "/left-out.json"))["files"].values() if isinstance(e, dict)]
+    except (OSError, ValueError, KeyError, AttributeError):
+        noted = []
+    saved = [e for path in sorted(glob.glob(folder + "/*/manifest.jsonl")) for e in objects(read(path).splitlines())]
+    pick = lambda entries, *names: [{n: e[n] for n in names if e.get(n) is not None} for e in entries]
+    found[os.path.basename(folder)] = {"noted": pick(noted, "url", "classification", "why"), "saved": pick(saved, "source_url", "version", "classification", "sha256", "size")}
+data = json.dumps({"schema_version": 1, "departments": found}, separators=(",", ":")).encode()
+print("FINDER 1")
+print("addresses.json", hashlib.sha256(data).hexdigest(), base64.b64encode(gzip.compress(data)).decode())
+print("END-FINDER")
+"""
+
+
 def parameters(what="results"):
+    if what == "addresses":
+        return json.dumps({"command": [shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT_ADDRESSES, REMOTE[what]])]})
     command = shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT, REMOTE[what], _pattern(what), str(LIMIT)])
     return json.dumps({"command": [command]})
 
 
 def _pattern(what):
-    return {"maps": MAP_NAME, "submissions": r"submissions\.jsonl"}.get(what, NAME)
+    return {"maps": MAP_NAME, "submissions": r"submissions\.jsonl", "addresses": r"addresses\.json"}.get(what, NAME)
 
 
 def _verify_map(name, doc):
@@ -101,7 +138,7 @@ def add_fingerprint(record, path):
 
 def _is_newer(what, data, target):
     """The record of submissions only ever grows, so a newer one starts with everything that is here already."""
-    return data.startswith(target.read_bytes()) if what == "submissions" else what == "maps" and _newer_map(data, target)
+    return what == "addresses" or (data.startswith(target.read_bytes()) if what == "submissions" else what == "maps" and _newer_map(data, target))
 
 
 def verify_file(name, digest, payload, what="results"):
@@ -112,6 +149,10 @@ def verify_file(name, digest, payload, what="results"):
     if what == "submissions":
         return data, *_count_submissions(data)
     doc = json.loads(data.decode("utf-8"))
+    if what == "addresses":
+        if not isinstance(doc, dict) or doc.get("schema_version") != 1 or not isinstance(doc.get("departments"), dict) or not doc["departments"]:
+            raise ValueError("this is not a list of addresses")
+        return data, sum(len(files["noted"]) + len(files["saved"]) for files in doc["departments"].values()), len(doc["departments"])
     if what == "maps":
         return data, *_verify_map(name, doc)
     checks = what == "checks"
@@ -137,6 +178,8 @@ def verify_file(name, digest, payload, what="results"):
 def receive(stream, destination, what="results"):
     # Session Manager adds a greeting and a goodbye. Require a complete, counted transfer between them.
     for line in stream:
+        if line.strip() == b"WAYBACK-RUNNING":
+            raise ValueError("a Wayback job is running on the instance, and only one place may submit. There: sudo archival stop-jobs")
         header = re.fullmatch(rb"FINDER ([0-9]+)", line.strip())
         if header:
             break
@@ -164,6 +207,9 @@ def receive(stream, destination, what="results"):
             if target.exists():
                 if target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
                     continue
+                if what == "submissions" and data and target.is_file() and target.read_bytes().startswith(data):
+                    print("Your copy of the record goes further than the one on the instance, so it is kept.")
+                    continue
                 if not target.is_file() or not _is_newer(what, data, target):
                     raise ValueError(f"local copy differs: {name}. Move it aside and retry")
                 (Path(staging) / name).write_bytes(data)
@@ -178,11 +224,14 @@ def receive(stream, destination, what="results"):
             os.link(Path(staging) / name, destination / name)
         for name in replaced:
             os.replace(Path(staging) / name, destination / name)
-    newer = f"{len(replaced)} replaced by a newer {'record' if what == 'submissions' else 'map'}, " if replaced else ""
+    newer = f"{len(replaced)} replaced by a newer { {'submissions': 'record', 'addresses': 'list'}.get(what, 'map')}, " if replaced else ""
     print(f"Verified {count} files ({len(saved)} new, {newer}{count - len(saved) - len(replaced)} unchanged) in {destination}")
     if what == "submissions":
         print(f"{proposals} addresses, {missing} of them not in the Wayback Machine before.")
         return count
+    if what == "addresses":
+        print(f"{proposals} addresses of {missing} departments.")
+        return
     if what == "maps":
         print(f"{proposals} series of records, {missing} notes on outside websites. The registry is unchanged.")
         return
@@ -192,22 +241,30 @@ def receive(stream, destination, what="results"):
     print(f"{proposals} proposals, {missing} not found across all runs. The registry is unchanged.")
 
 
+def publish_fingerprint(folder):
+    path = folder.parents[1] / FINGERPRINTS
+    if not add_fingerprint(folder / "submissions.jsonl", path):
+        return print("The fingerprint of the record is noted already.")
+    branch = f"wayback-fingerprint-{datetime.now(timezone.utc):%Y%m%d-%H%M}"
+    print(f"Added the fingerprint of the record to {path}\nIt proves something from the day it is on GitHub. To publish it:\n"
+          f"  git switch -c {branch}\n  git add police-archival/{FINGERPRINTS}\n  git commit -m 'Add a fingerprint of the Wayback Machine record'\n  git push -u origin {branch}")
+
+
 if __name__ == "__main__":
-    what = sys.argv.pop()[2:] if sys.argv[-1] in ("--checks", "--maps", "--submissions") else "results"
+    what = sys.argv.pop()[2:] if sys.argv[-1] in ("--checks", "--maps", "--submissions", "--addresses") else "results"
     if sys.argv[1:] == ["parameters"]:
         print(parameters(what))
     elif len(sys.argv) == 3 and sys.argv[1] == "verify":
         try:
             folder = Path(sys.argv[2])
             if receive(sys.stdin.buffer, folder, what) and what == "submissions":
-                path = folder.parents[1] / FINGERPRINTS
-                if add_fingerprint(folder / "submissions.jsonl", path):
-                    branch = f"wayback-fingerprint-{datetime.now(timezone.utc):%Y%m%d-%H%M}"
-                    print(f"Added its fingerprint to {path}\nIt proves something from the day it is on GitHub. To publish it:\n"
-                          f"  git switch -c {branch}\n  git add police-archival/{FINGERPRINTS}\n  git commit -m 'Add a fingerprint of the Wayback Machine record'\n  git push -u origin {branch}")
-                else:
-                    print("Its fingerprint is noted already.")
+                publish_fingerprint(folder)
         except (OSError, EOFError, ValueError, RecursionError, zlib.error) as exc:
+            sys.exit(f"error: {exc}")
+    elif len(sys.argv) == 3 and sys.argv[1] == "fingerprint":
+        try:
+            publish_fingerprint(Path(sys.argv[2]))
+        except (OSError, ValueError) as exc:
             sys.exit(f"error: {exc}")
     else:
         sys.exit("usage: ./infra pull-findings police [--checks|--maps|--submissions]")

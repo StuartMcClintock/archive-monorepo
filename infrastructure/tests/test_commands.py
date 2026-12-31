@@ -3,6 +3,7 @@
 They show how the scripts react to the answers written here. They do not show that AWS gives such answers.
 """
 import json
+import shutil
 import subprocess
 import unittest
 
@@ -311,6 +312,9 @@ class RemoteTests(Commands):
         text = self.infra("pull-findings", "police", "--submissions", answers=ready(ssm__start_session=["FINDER 0\nEND-FINDER\n"]))
         self.assertIn("police-archival/data/wayback", text)
         self.assertIn("/srv/archival/police/wayback", self.sandbox.requests()[-1]["arguments"][-1])
+        text = self.infra("wayback", "list", code=1, answers=ready(ssm__start_session=["FINDER 0\nEND-FINDER\n", "WAYBACK-RUNNING\n"]))
+        self.assertIn("only one place may submit", text)
+        self.assertIn("/srv/archival/police/archive", self.sandbox.requests()[-1]["arguments"][-1])
         self.assertIn("no finder output", self.infra("pull-findings", "police", code=1, answers=ready(ssm__start_session=["session ended"])))
 
     def test_arguments(self):
@@ -318,6 +322,27 @@ class RemoteTests(Commands):
                                     (("up", "police", "--profile", "anthropic-api"), "up police --profile anthropic-api")):
             self.infra(*arguments, answers=ready())
             self.assertEqual(self.sent(), [f"/usr/local/sbin/archival {expected}"])
+
+    def test_the_wayback_job_on_this_mac(self):
+        for arguments, code, expected in (((), 2, "usage"), (("list", "x"), 2, "usage"), (("show", "x"), 2, "usage"), (("count",), 1, "Python for this is missing"), (("run",), 1, "Python for this is missing")):
+            self.assertIn(expected, self.infra("wayback", *arguments, code=code))
+        project = self.sandbox.repository / "police-archival"
+        for name in ("data", ".venv"):   # The tests of this class share one repository.
+            self.addCleanup(shutil.rmtree, project / name, ignore_errors=True)
+        python = project / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/bash\necho "ran $* in $PYTHONPATH"\nexit 3\n')
+        python.chmod(0o755)
+        self.assertIn("no list yet", self.infra("wayback", "run", code=1))
+        (project / "data/wayback").mkdir(parents=True, exist_ok=True)
+        (project / "data/wayback/addresses.json").write_text("{}")
+        (project / "data/wayback/submissions.jsonl").write_text('{"url": "https://x.example/", "status": "saved", "first_copy_before": "none"}\n')
+        text = self.infra("wayback", "count", "--category", "news", code=3)
+        self.assertIn(f"ran -m police_archive.wayback.submit --on-mac {project}/data/wayback --category news in {project}/src", text)
+        text = self.infra("wayback", "run", "--limit", "5", code=3)
+        self.assertIn(f"--on-mac {project}/data/wayback --live --limit 5", text)
+        self.assertIn("git add police-archival/wayback-fingerprints.jsonl", text)   # however the job ended
+        self.assertEqual(self.sandbox.requests(), [])   # no AWS
 
     def test_wrong_arguments_are_not_sent(self):
         for arguments in (("extend", "2h;reboot"), ("extend",), ("extend", ""), ("logs", "$(id)"), ("logs", "police", "--lines", "1;id"), ("up", "all"),

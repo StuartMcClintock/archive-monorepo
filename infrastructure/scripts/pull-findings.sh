@@ -7,7 +7,7 @@ if [[ $# -eq 1 && $1 == --checks ]]; then
     folder=verifications
 elif [[ $# -eq 1 && $1 == --maps ]]; then
     folder=maps
-elif [[ $# -eq 1 && $1 == --submissions ]]; then
+elif [[ $# -eq 1 && ( $1 == --submissions || $1 == --addresses ) ]]; then
     folder=wayback
 elif [[ $# -ne 0 ]]; then
     usage_error "pull-findings police [--checks|--maps|--submissions]"

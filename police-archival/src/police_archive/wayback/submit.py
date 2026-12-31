@@ -24,10 +24,11 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -78,8 +79,10 @@ READ_AGAIN_SECONDS = 600.0
 # Longer than that, so the list is read once more after a collection has ended. One that was just
 # started may also need some minutes until it shows.
 QUIET_SECONDS = 900.0
-SERVICE_PAUSE = 3600.0
+SERVICE_PAUSE = 900.0
 PROGRESS_NAME = "progress.json"
+LIST_NAME = "addresses.json"  # On a Mac, instead of the archive. See ./infra wayback.
+KEYCHAIN = "archival-internet-archive-key"
 PROGRESS_SECONDS = 15.0  # After 5 minutes without one, the dashboard says it stopped.
 
 SAVED, HAD, FAILED, RETRY = "saved", "already_there", "failed", "try_again"
@@ -118,6 +121,7 @@ class Source:
 
     items: Callable[[], list[Item]]
     collecting: Callable[[], bool]
+    patient: bool = False  # Waiting costs nothing, as on your own computer.
 
 
 def is_collecting(archive: Path) -> bool:
@@ -260,6 +264,22 @@ def _lines(path: Path) -> list[dict[str, Any]]:
     return found
 
 
+def _departments(archive: Path) -> Iterator[tuple[str, list[Any], list[Any]]]:
+    """(department, files of which only the address is noted, saved files)"""
+    if archive.name == LIST_NAME:
+        for name, files in json.loads(read_regular(archive, MAX_FILE))["departments"].items():
+            yield name, files["noted"], files["saved"]
+        return
+    for folder in sorted(archive.glob("US/*/*")):
+        try:
+            data = json.loads(read_regular(folder / "left-out.json", MAX_FILE))["files"]
+            noted = list(data.values())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, UnsafePathError):
+            noted = []
+        yield folder.name, noted, [
+            entry for path in sorted(folder.glob("*/manifest.jsonl")) for entry in _lines(path)]
+
+
 def candidates(
     archive: Path, kinds: Iterable[Classification], log: Log, rules: WaybackSettings,
 ) -> list[Item]:
@@ -267,13 +287,8 @@ def candidates(
     wanted = {kind.value for kind in kinds}
     left_out: dict[str, list[Item]] = defaultdict(list)
     kept: dict[str, dict[str, tuple[int, Item]]] = defaultdict(dict)  # The newest version.
-    for folder in sorted(archive.glob("US/*/*")):
-        try:
-            data = json.loads(read_regular(folder / "left-out.json", MAX_FILE))["files"]
-            entries = list(data.values())
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, UnsafePathError):
-            entries = []
-        for entry in entries:
+    for department, noted, files in _departments(archive):
+        for entry in noted:
             if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
                 continue
             # The first lists had only packets and agendas, and did not say which.
@@ -281,18 +296,17 @@ def candidates(
                 "meeting_packet" if entry.get("why") == "kind_left_out_for_now"
                 else "meeting_agenda")
             if kind in wanted:
-                left_out[folder.name].append(Item(entry["url"], folder.name, kind))
-        for manifest in sorted(folder.glob("*/manifest.jsonl")):
-            for entry in _lines(manifest):
-                url, version = entry.get("source_url"), entry.get("version")
-                if not isinstance(url, str) or entry.get("classification") not in wanted:
-                    continue
-                version = version if isinstance(version, int) else 1
-                known = kept[folder.name].get(stable_url(url))
-                if known is None or version >= known[0]:
-                    size = entry["size"] if type(entry.get("size")) is int else 0
-                    kept[folder.name][stable_url(url)] = version, Item(
-                        url, folder.name, entry["classification"], entry.get("sha256"), size)
+                left_out[department].append(Item(entry["url"], department, kind))
+        for entry in files:
+            url, version = entry.get("source_url"), entry.get("version")
+            if not isinstance(url, str) or entry.get("classification") not in wanted:
+                continue
+            version = version if isinstance(version, int) else 1
+            known = kept[department].get(stable_url(url))
+            if known is None or version >= known[0]:
+                size = entry["size"] if type(entry.get("size")) is int else 0
+                kept[department][stable_url(url)] = version, Item(
+                    url, department, entry["classification"], entry.get("sha256"), size)
     found, seen = [], set()
     departments = [left_out[name] + [item for _, item in kept[name].values()]
                    for name in sorted(left_out.keys() | kept.keys())]
@@ -540,13 +554,14 @@ class Submitter:
 
     def _waits(self, problem: Stop, source: Source | None) -> bool:
         """A new day always comes. A service that is down is worth the wait only while a collection
-        keeps the server on anyway."""
+        keeps the server on anyway, or if there is no server to pay for."""
         if source is None or not isinstance(problem, Later) or not (
-            problem.whole_day or source.collecting()
+            problem.whole_day or source.patient or source.collecting()
         ):
             return False
-        print(f"{iso(self._now())} waiting for {problem.seconds / 3600:.1f} hours: {problem}",
-              flush=True)
+        minutes = problem.seconds / 60
+        wait = f"{minutes / 60:.1f} hours" if minutes > 90 else f"{minutes:.0f} minutes"
+        print(f"{iso(self._now())} waiting for {wait}: {problem}", flush=True)
         until = self._now() + timedelta(seconds=problem.seconds)
         self._pause = self._clock() + problem.seconds, f"{until:%Y-%m-%dT%H:%M:%SZ}", str(problem)
         return True
@@ -713,6 +728,33 @@ def load_key(path: Path = SECRET) -> str:
         key = read_regular(path, 4096).decode("ascii").strip()
     except (ValueError, OSError, UnsafePathError) as exc:
         raise ConfigError("the secret internet_archive_key is not readable") from exc
+    return _checked(key)
+
+
+def key_of_this_mac() -> str:
+    """From the Keychain. It is never an argument or a file, where other programs could see it."""
+    found = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN, "-w"],
+        capture_output=True, text=True, check=False)
+    if found.returncode:
+        raise ConfigError("no key in the Keychain of this Mac: ./infra wayback key")
+    return _checked(found.stdout.strip())
+
+
+@contextlib.contextmanager
+def only_one(folder: Path) -> Iterator[None]:
+    """Two jobs would ask for the same files twice, and pass the limits of the account."""
+    descriptor = os.open(folder / ".submitting", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    except BlockingIOError:
+        raise ConfigError("it is already running on this computer") from None
+    finally:
+        os.close(descriptor)
+
+
+def _checked(key: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9]{8,64}:[A-Za-z0-9]{8,64}", key):
         raise ConfigError(
             "internet_archive_key must hold both keys of https://archive.org/account/s3.php, "
@@ -729,18 +771,35 @@ def main(argv: list[str] | None = None) -> None:
                         help="instead of wayback.categories. May be repeated")
     parser.add_argument("--kind", action="append", choices=[item.value for item in Classification],
                         help="also this one, such as unsolved_case. May be repeated")
+    parser.add_argument("--on-mac", metavar="folder", help=argparse.SUPPRESS)  # ./infra wayback
     args = parser.parse_args(argv)
+    if not args.on_mac:
+        return _run(args, Path("/config/collection.yaml"), Path("/data/wayback"),
+                    Path("/data/archive"))
+    folder = Path(args.on_mac)
     try:
-        settings = load_settings(Path("/config/collection.yaml"))
+        with only_one(folder) if args.live else contextlib.nullcontext():
+            _run(args, folder.parents[1] / "config/collection.yaml", folder, folder / LIST_NAME)
+    except ConfigError as exc:
+        sys.exit(f"submission refused: {exc}")
+
+
+def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) -> None:
+    on_mac = bool(args.on_mac)
+    try:
+        settings = load_settings(config)
         rules = settings.wayback
-        if args.live:
+        if args.live and on_mac:
+            # No container is needed: this job talks to web.archive.org only, and opens no website.
+            key = key_of_this_mac()
+        elif args.live:
             require_live_opt_in(os.environ)
             problems = container_problems() + forbidden_credentials(os.environ)
             problems += attestation_problems(Path("/config/deployment-attestation.yaml"))
             if problems:
                 raise SecurityConfigurationError(problems)
             key = load_key()
-        log = Log(Path("/data/wayback") / LOG_NAME)
+        log = Log(folder / LOG_NAME)
         kinds = {Classification(name) for name in args.kind or []}
         usual = {kind for kind in Classification
                  if kind.category in rules.categories and kind not in rules.leave_out}
@@ -750,13 +809,13 @@ def main(argv: list[str] | None = None) -> None:
                       and kind not in rules.leave_out}
         elif not args.kind:
             kinds = usual
-        archive = Path("/data/archive")
         items = candidates(archive, kinds, log, rules)
         others = candidates(archive, set(Classification) - kinds, log, rules)
     except (ConfigError, SecurityConfigurationError, ValidationError) as exc:
         sys.exit(f"submission refused: {exc}")
-    except (OSError, UnsafePathError) as exc:
-        sys.exit(f"submission failed: {type(exc).__name__}. Check the archive and its folder")
+    except (OSError, UnsafePathError, ValueError, KeyError) as exc:
+        sys.exit("submission failed: there is no usable list: ./infra wayback list" if on_mac else
+                 f"submission failed: {type(exc).__name__}. Check the archive and its folder")
     print(f"{len(items)} addresses are not submitted yet: " + (", ".join(
         f"{count} {kind}" for kind, count in Counter(i.kind for i in items).most_common())
         or "none"))
@@ -768,7 +827,8 @@ def main(argv: list[str] | None = None) -> None:
     print("\n".join(["All runs so far:", *log.totals()]), flush=True)
     items = items[: args.limit] if args.limit is not None else items
     if not args.live:
-        print("nothing was sent. Add --live to submit")
+        print("nothing was sent. " + ("To submit: ./infra wayback run" if on_mac
+                                      else "Add --live to submit"))
         return
     print(f"Submitting {len(items)}, at the same time: {rules.max_active}", flush=True)
     # Of the whole list, also if this run is about a part of it.
@@ -777,10 +837,11 @@ def main(argv: list[str] | None = None) -> None:
     submitter = Submitter(
         Service(HttpsUpstream(), key, settings.run.user_agent, rules.keep_days), log, rules,
         progress=progress)
-    end: tuple[str, str | None] = "ended", "an error. See: sudo archival logs police --wayback"
+    end: tuple[str, str | None] = "ended", "an error. See its output"
     try:
         source = Source(
-            lambda: candidates(archive, kinds, log, rules), lambda: is_collecting(archive))
+            lambda: candidates(archive, kinds, log, rules), lambda: is_collecting(archive),
+            patient=on_mac)
         asyncio.run(submitter.run(items, source if args.limit is None else None))
         end = "complete", None
         print("submission complete")

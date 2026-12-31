@@ -7,6 +7,8 @@ import os
 import random
 import re
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -220,6 +222,31 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(shown(**more), "", more)
         note.write_text("[1")
         self.assertNotIn("The whole list", self.page("/wayback"))
+
+    def test_the_page_on_this_mac(self):
+        program = """
+import json, sys, threading, urllib.request
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import show_wayback
+server = show_wayback.server(Path(sys.argv[2]), 0)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+host, port = server.server_address[:2]
+print(host)
+print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode())
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder).resolve() / "data"
+            (data / "wayback").mkdir(parents=True)
+
+            def shown():
+                return subprocess.run([sys.executable, "-c", program, str(INFRASTRUCTURE / "scripts"), str(data)], capture_output=True, text=True, check=True, env={"PATH": "", "no_proxy": "*"}).stdout
+            text = shown()
+            self.assertTrue(text.startswith("127.0.0.1\n"))
+            self.assertIn("Nothing was submitted yet: ./infra wayback run", text)
+            self.assertNotIn('href="/live"', text)
+            (data / "wayback/submissions.jsonl").write_text((self.base / "wayback/submissions.jsonl").read_text())
+            self.assertIn("<strong>4</strong>", shown())
 
     def test_what_a_person_should_look_at(self):
         text = self.page(f"/pull?id={PULL}")
