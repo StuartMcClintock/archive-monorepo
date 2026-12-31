@@ -171,9 +171,22 @@ With `--limit` it submits only what is on the list at the start.
 
 | Limit | Here | Allowed for one account |
 |---|---|---|
-| New copies a minute | 5, and at most one look at the index every 4 seconds | 7 |
-| New copies a day | 7,200 at most | 30,000 |
+| New copies a minute | 3, and at most one look at the index every 4 seconds | 7 |
+| New copies a day | 4,320 at most | 30,000 |
 | Bytes a day (UTC) | 4.5 GB, of files whose size is known | 5 GB |
+
+Normally the submitter allows at most two simultaneous captures. When Wayback returns
+`user-session-limit`, new captures and index lookups pause for 15 minutes. The submitter
+can still check jobs Wayback already accepted. If the status endpoint itself reports a session
+limit, those checks pause too. A longer `Retry-After` takes precedence.
+
+For the first hour after the pause, the submitter allows one capture at a time and at most
+one per minute. Another session limit in that period raises the pause to 30 minutes, then
+60 minutes on each further hit. An accepted job does not erase the earlier limits. SQLite
+preserves the deadline and recovery period through restarts. Session limits never cost a URL
+a retry. The dashboard reports **Waiting** during the pause and **Recovering** at reduced speed.
+A bounded run (`--limit`) stops on a session limit. On the instance, a job with no collection
+alongside also stops on a fresh session limit.
 
 Files that nobody kept have no known size, so the Internet Archive itself can end a day early. After either limit
 the job waits until shortly after midnight UTC and says so in its log. The instance stays on meanwhile, but

@@ -540,11 +540,77 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                             (200, {}, b"<html>"), (200, {}, json.dumps(
                                 {"status": "error", "status_ext": "error:user-session-limit"}
                             ).encode())]
-        await self.submit()
+        await self.submit(until=0, patient=True)
         self.assertEqual(self.sent(), ["0"] * 5 + ["1"])
         gaps = [after - before for before, after in zip(self.fake.at, self.fake.at[1:],
                                                         strict=False)]
-        self.assertEqual([round(gap) for gap in gaps[:4]], [300, 120, 240, 480])
+        self.assertEqual([round(gap) for gap in gaps], [300, 120, 240, 900, 60])
+        self.assertEqual(self.statuses(), {"0": "saved", "1": "saved"})
+
+    async def test_session_backoff_survives_a_success_and_a_restart(self) -> None:
+        limited = (429, {}, b'{"status_ext":"error:user-session-limit"}')
+        self.saved("a-pd", ("https://a.example/0", "meeting_minutes"))
+        self.fake.refuse = [limited]
+        with self.assertRaisesRegex(Stop, "user-session-limit"):
+            await self.submit()
+        self.assertEqual(self.statuses(), {})
+        self.time = 300
+        await self.submit(until=0, patient=True)
+        self.assertEqual(self.fake.at, [0, 900])
+        self.assertIn("recovering", {note["state"] for note in self.told})
+        self.assertEqual(self.told[0]["until"], "2026-12-30T12:15:00Z")
+        self.saved("a-pd", ("https://a.example/1", "meeting_minutes"))
+        self.fake.refuse = [limited] * 3
+        await self.submit(until=0, patient=True)
+        rows = self.log.history.db.execute("SELECT raw FROM events ORDER BY id")
+        self.assertEqual([json.loads(row[0])["wait_seconds"] for row in rows],
+                         [900, 1800, 3600, 3600])
+        self.assertEqual(self.statuses(), {"0": "saved", "1": "saved"})
+        self.time += 3601
+        self.saved("a-pd", ("https://a.example/2", "meeting_minutes"))
+        self.fake.refuse = [limited]
+        with self.assertRaisesRegex(Stop, "user-session-limit"):
+            await self.submit()
+        self.assertEqual(self.log.history.last_session_limit()["wait_seconds"], 900)
+
+    async def test_restart_during_recovery_cannot_send_twice_in_a_minute(self) -> None:
+        self.saved("a-pd", ("https://a.example/0", "meeting_minutes"))
+        self.fake.refuse = [(200, {}, b'{"status_ext":"error:user-session-limit"}')]
+        with self.assertRaisesRegex(Stop, "user-session-limit"):
+            await self.submit()
+        self.time = 900
+        await self.submit()
+        self.saved("a-pd", ("https://a.example/1", "meeting_minutes"))
+        await self.submit()
+        self.assertEqual(self.fake.at, [0, 900, 960])
+
+    async def test_longer_session_retry_after_and_single_job_recovery(self) -> None:
+        self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(3)))
+        self.fake.takes = 95
+        self.fake.refuse = [(200, {"retry-after": "Wed, 30 Dec 2026 12:25:00 GMT"},
+                             b'{"status_ext":"error:user-session-limit"}')]
+        await self.submit(until=0, patient=True)
+        self.assertEqual(self.fake.at[:2], [0, 1500])
+        self.assertEqual(self.fake.most_active, 1)
+        self.assertEqual(submit.retry_after({"retry-after": "86400"}, self.now()), 86400)
+        self.assertEqual(submit.retry_after({"retry-after": "nonsense"}, self.now()), 0)
+
+    async def test_session_limit_from_polling_also_pauses_new_submissions(self) -> None:
+        self.saved("a-pd", ("https://a.example/0", "meeting_minutes"),
+                   ("https://a.example/1", "meeting_minutes"))
+        real = Service.results
+        polls = []
+
+        async def results(service, jobs):
+            polls.append(self.time)
+            if len(polls) == 1:
+                return 429, {}, {"status_ext": "error:user-session-limit"}
+            return await real(service, jobs)
+
+        with mock.patch.object(Service, "results", results):
+            await self.submit(until=0, patient=True)
+        self.assertEqual(polls[:2], [0, 900])
+        self.assertGreaterEqual(self.fake.at[1], 900)
         self.assertEqual(self.statuses(), {"0": "saved", "1": "saved"})
 
     async def test_restart_resumes_cooldown_without_another_hit(self) -> None:

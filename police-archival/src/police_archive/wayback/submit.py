@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import subprocess
@@ -31,6 +32,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -57,7 +59,7 @@ from police_archive.util import (
     new_run_id,
     read_regular,
 )
-from police_archive.wayback.history import DAILY, RECORD, History, tomorrow
+from police_archive.wayback.history import DAILY, RECORD, SESSION, History, tomorrow
 
 SAVE = "https://web.archive.org/save"
 STATUS = f"{SAVE}/status"
@@ -82,6 +84,8 @@ READ_AGAIN_SECONDS = 600.0
 # started may also need some minutes until it shows.
 QUIET_SECONDS = 900.0
 SERVICE_PAUSE = 900.0
+SESSION_WAITS = (900, 1800, 3600)
+RECOVERY_SECONDS = 3600  # After the cooldown ends, one capture per minute, one at a time.
 PROGRESS_NAME = "progress.json"
 LIST_NAME = "addresses.json"  # On a Mac, instead of the archive. See ./infra wayback.
 KEYCHAIN = "archival-internet-archive-key"
@@ -122,6 +126,24 @@ class Later(Stop):
     def __init__(self, message: str, seconds: float, whole_day: bool = False) -> None:
         super().__init__(message)
         self.seconds, self.whole_day = seconds, whole_day
+
+
+class SessionLimit(Later):
+    """The account must rest, even if other requests succeeded in between."""
+
+    def __init__(self, seconds: float, pause_polling: bool) -> None:
+        super().__init__(f"{SESSION}: pausing new captures", seconds)
+        self.pause_polling = pause_polling
+
+
+def retry_after(headers: dict[str, str], now: datetime) -> int:
+    asked = headers.get("retry-after", "").strip()
+    if re.fullmatch(r"[0-9]{1,9}", asked):
+        return int(asked)
+    try:
+        return max(0, math.ceil((parsedate_to_datetime(asked) - now).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 @dataclass(frozen=True)
@@ -473,6 +495,8 @@ class Submitter:
         self._shown = 0
         self._blocked_until = 0.0
         self._blocked_seconds = 0.0
+        self._recovery_until = 0.0
+        self._capture_started = 0.0
         self.counts: Counter[str] = Counter()
         self.codes: Counter[str] = Counter()
 
@@ -496,6 +520,17 @@ class Submitter:
         waiting = deque(self._eligible(items))
         next_submit = next_poll = now = self._clock()
         history = self._log.history
+        prior = history.last_session_limit()
+        if prior.get("retry_at"):
+            remaining = (datetime.fromisoformat(prior["retry_at"]) - self._now()).total_seconds()
+            self._recovery_until = now + remaining + RECOVERY_SECONDS
+            if remaining <= 0 and now < self._recovery_until:
+                # A restart just after an accepted capture must not start a second one.
+                latest = max((row.get("at", "") for row in self._log.last.values()
+                              if row.get("status") != HAD), default="")
+                if latest:
+                    age = (self._now() - datetime.fromisoformat(latest)).total_seconds()
+                    next_submit += max(0, 60 - age)
         for scope in ("submit", "poll"):
             event = history.cooldown(scope, self._now())
             if not event:
@@ -507,7 +542,7 @@ class Submitter:
                 delay = Later(f"resuming {event['code']} cooldown", seconds, True)
                 if not self._waits(delay, source):
                     raise delay
-                next_submit += seconds
+                next_submit = max(next_submit, now + seconds)
                 self._blocked_until = next_submit
         next_read = now + READ_AGAIN_SECONDS
         quiet: float | None = None  # Since when nothing is left and nothing is being collected.
@@ -534,9 +569,9 @@ class Submitter:
                 await self._sleep(60)
                 continue
             quiet = None
-            if waiting and problem is None and now >= next_submit and (
-                len(self._jobs) < self._rules.max_active
-            ):
+            recovering = now < self._recovery_until
+            capacity = 1 if recovering else self._rules.max_active
+            if waiting and problem is None and now >= next_submit and len(self._jobs) < capacity:
                 item = waiting.popleft()
                 if self._host_refusals[host_of(item.url)] >= MAX_HOST_REFUSALS:
                     self.counts["skipped"] += 1  # Nothing is noted, so the next run tries again.
@@ -555,29 +590,36 @@ class Submitter:
                     waiting.appendleft(item)
                 elif not self._log.last.get(item.key[0], {}).get("retry_at"):
                     self._handled.add(item.key)
-                pause = 60 / self._rules.captures_per_minute if self._captured else LOOK_PAUSE
-                next_submit = max(now + pause, self._clock() + max(1.0, again))
+                ready = now + LOOK_PAUSE
+                if self._captured:
+                    gap = max(60 if recovering else 0, 60 / self._rules.captures_per_minute)
+                    ready = self._capture_started + gap
+                next_submit = max(ready, self._clock() + max(1.0, again))
             elif self._jobs and now >= next_poll:
                 try:
                     pause = await self._poll() or POLL_SECONDS
                 except Stop as exc:
                     pause = POLL_SECONDS
                     refused = self._refusals[STATUS] >= MAX_REFUSALS
+                    poll_blocked = isinstance(exc, SessionLimit) and exc.pause_polling
                     if self._waits(exc, source) and isinstance(exc, Later):
-                        if refused:
+                        if poll_blocked:
+                            pause = exc.seconds
+                            next_submit = max(next_submit, self._clock() + exc.seconds)
+                        elif refused:
                             pause = exc.seconds
                         else:
                             next_submit = max(next_submit, self._clock() + exc.seconds)
                     else:
                         problem = problem or exc
-                        if refused:
+                        if refused or poll_blocked:
                             raise problem from None  # The next run asks for these files again.
                 next_poll = self._clock() + pause
             elif problem is not None and not self._jobs:
                 break
             else:
                 times = [next_poll] if self._jobs else []
-                if waiting and problem is None and len(self._jobs) < self._rules.max_active:
+                if waiting and problem is None and len(self._jobs) < capacity:
                     times.append(next_submit)
                 if source and problem is None:
                     times.append(next_read)
@@ -597,6 +639,8 @@ class Submitter:
         if self._pause and now >= self._pause[0]:
             self._pause = None
         state = "waiting" if self._pause else "submitting" if busy else "watching"
+        if state == "submitting" and now < self._recovery_until:
+            state = "recovering"
         if state != self._told[1] or now - self._told[0] >= PROGRESS_SECONDS:
             self._told = now, state
             self._progress.collecting = bool(source and source.collecting())
@@ -637,7 +681,9 @@ class Submitter:
         wait = f"{minutes / 60:.1f} hours" if minutes > 90 else f"{minutes:.0f} minutes"
         print(f"{iso(self._now())} waiting for {wait}: {problem}", flush=True)
         until = self._now() + timedelta(seconds=problem.seconds)
-        self._pause = self._clock() + problem.seconds, f"{until:%Y-%m-%dT%H:%M:%SZ}", str(problem)
+        deadline = self._clock() + problem.seconds
+        if not self._pause or deadline >= self._pause[0]:
+            self._pause = deadline, iso(until), str(problem)
         return True
 
     def _tomorrow(self, message: str, code: str, service: str) -> Later:
@@ -670,6 +716,7 @@ class Submitter:
                 return 0
         sent = self._now()
         self._captured = True
+        self._capture_started = self._clock()
         status, headers, answer = await self._service.submit(item)
         if status == 401:
             raise Stop("the Internet Archive refuses the key: "
@@ -677,6 +724,8 @@ class Submitter:
         answer = answer if isinstance(answer, dict) else {}
         code = _code(answer)
         job = answer.get("job_id")
+        if code == SESSION:
+            raise self._session_limit("submit", headers, status)
         if code in _USED_UP:
             raise self._tomorrow("the Internet Archive takes no more from this account today",
                                  code, "submit")
@@ -691,13 +740,34 @@ class Submitter:
             self._log.write(item, SENT, job_id=job)
             return 0
         if status == 429 and code != DAILY:
-            reason = code if code == "user-session-limit" else "http_429"
-            return self._refused(SAVE, headers, reason, False, status)
-        if code and code != "user-session-limit":
+            return self._refused(SAVE, headers, "http_429", False, status)
+        if code:
             self._refusals[SAVE] = 0
             self._judge(item, code, "submit")
             return 0
         return self._refused(SAVE, headers, code or f"http_{status}", status == 0, status)
+
+    def _session_limit(self, service: str, headers: dict[str, str], status: int,
+                       *, pause_polling: bool = False) -> SessionLimit:
+        now = self._now()
+        history = self._log.history
+        level = 0
+        if self._clock() < self._recovery_until:
+            last = history.last_session_limit()
+            level = min(last.get("level", 0) + 1, len(SESSION_WAITS) - 1)
+        wait = max(SESSION_WAITS[level], retry_after(headers, now))
+        # Round the stored deadline up, so a restart cannot shorten the server's delay.
+        deadline = now + timedelta(seconds=wait)
+        if deadline.microsecond:
+            deadline = deadline.replace(microsecond=0) + timedelta(seconds=1)
+        history.note("events", now, scope="submit", service=service, code=SESSION, level=level,
+                     http_status=status, retry_at=iso(deadline), wait_seconds=wait)
+        self.codes[SESSION] += 1
+        clock = self._clock()
+        self._recovery_until = clock + wait + RECOVERY_SECONDS
+        self._blocked_until = max(self._blocked_until, clock + wait)
+        self._held.append((clock, wait, "the Internet Archive session is full"))
+        return SessionLimit(wait, pause_polling)
 
     def _refused(
         self, what: str, headers: dict[str, str], code: str, no_answer: bool,
@@ -720,21 +790,24 @@ class Submitter:
             self._held.append((self._clock(), wait, f"{_ASKED[what]} {reason}"))
         if self._refusals[what] >= MAX_REFUSALS:
             raise Later(f"the Internet Archive refused {MAX_REFUSALS} requests in a row ({code}). "
-                        "Try again in some hours", SERVICE_PAUSE)
+                        "Try again later", wait)
         return wait
 
     def _wait_after(self, what: str, headers: dict[str, str], no_answer: bool) -> float:
         if self._refusals[what] >= MAX_REFUSALS:
-            return SERVICE_PAUSE
+            return max(SERVICE_PAUSE, retry_after(headers, self._now()))
         if no_answer and self._refusals[what] == 1:
             return NO_ANSWER_WAIT
-        asked = headers.get("retry-after", "")
         wait = min(LONGEST_WAIT, FIRST_WAIT * 2 ** (self._refusals[what] - 1))
-        return max(wait, float(asked)) if re.fullmatch(r"\d{1,4}", asked) else wait
+        return max(wait, retry_after(headers, self._now()))
 
     async def _poll(self) -> float:
         """0, or the seconds after which to ask again. New files are submitted meanwhile."""
         status, headers, answer = await self._service.results(self._jobs)
+        if isinstance(answer, dict) and _code(answer) == SESSION and not answer.get("job_id"):
+            for job in self._jobs.values():
+                job.since = None
+            raise self._session_limit("poll", headers, status, pause_polling=True)
         if status != 200 or not isinstance(answer, list | dict):
             for job in self._jobs.values():
                 job.since = None  # Nothing is known about them, so they are not late.
@@ -742,13 +815,21 @@ class Submitter:
         self._refusals[STATUS] = 0
         for job in self._jobs.values():
             job.since = self._clock() if job.since is None else job.since
+        limited = False
         for result in answer if isinstance(answer, list) else [answer]:
             if not isinstance(result, dict) or result.get("job_id") not in self._jobs:
                 continue
             if result.get("status") == "success":
                 self._success(self._jobs.pop(result["job_id"]), result)
             elif result.get("status") == "error":
-                self._judge(self._jobs.pop(result["job_id"]).item, _code(result) or "unknown")
+                item = self._jobs.pop(result["job_id"]).item
+                if _code(result) == SESSION:
+                    self._handled.discard(item.key)
+                    limited = True
+                else:
+                    self._judge(item, _code(result) or "unknown")
+        if limited:
+            raise self._session_limit("poll", headers, status)
         for name, job in list(self._jobs.items()):
             if job.since is not None and self._clock() - job.since > GIVE_UP_SECONDS:
                 del self._jobs[name]
@@ -770,10 +851,6 @@ class Submitter:
                    first_archive=first if isinstance(first, bool) else None)
 
     def _judge(self, item: Item, code: str, service: str = "poll") -> None:
-        if code == "user-session-limit":
-            self._handled.discard(item.key)
-            seconds = self._refused(SAVE, {}, code, False)
-            raise Later("the Internet Archive session is full", seconds)
         self.codes[code] += 1
         if code == DAILY:
             self._handled.discard(item.key)

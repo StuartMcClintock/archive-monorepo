@@ -285,10 +285,13 @@ class DashboardTests(unittest.TestCase):
             last = {str(n): {"status": state, "at": at(3500 * n / len(states)), "code": "bad-gateway"} for n, state in enumerate(states)} | {"old": {"status": "saved", "at": at(5000)}}
             return dashboard.wayback_health(last, {"state": "submitting", "at": at(5), "started_at": at(started), "total": 9, "left": 5, "held": held}, True, "run it")
         held = {"seconds": 2700, "times": 30, "why": "its index refused the connection"}
+        recovering = dashboard.wayback_health({}, {"state": "recovering"}, True, "run it")
+        self.assertEqual(recovering[1], "Recovering")
+        self.assertIn("one new capture per minute", recovering[2])
         self.assertEqual(health(("saved", 240)), ("good", "Working", "4.0 addresses a minute."))
         kind, word, reason = health(("saved", 90), ("sent", 200), held=held)
         self.assertEqual((kind, word), ("warning", "Slow"))
-        self.assertEqual(reason, "1.5 addresses a minute, and about 4 are normal. The Internet Archive held it up for 45 of the last 60 minutes, mostly because its index refused the connection.")
+        self.assertEqual(reason, "1.5 addresses a minute, with a target of 3. The Internet Archive held it up for 45 of the last 60 minutes, mostly because its index refused the connection.")
         self.assertEqual(health(("saved", 200), held=held)[1], "Slow")
         self.assertEqual(health(("saved", 200), held=held | {"seconds": 600})[:2], ("good", "Working"))
         self.assertIn("Time asleep", health(("saved", 90))[2])

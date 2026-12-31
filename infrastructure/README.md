@@ -309,7 +309,8 @@ The page "Status" shows the collector and the Wayback job side by side, each wit
 
 | | Collector, on AWS | Wayback Machine job, from your Mac |
 |---|---|---|
-| Working | It wrote to its log lately | At least 2.5 addresses a minute in the last hour |
+| Working | It wrote to its log lately | At least 2 addresses a minute in the last hour |
+| Recovering | – | For an hour after a session cooldown, one capture at a time and at most one per minute |
 | Waiting | For the plan limit of the model | For the daily limit, or for the service to come back |
 | Slow | – | Fewer, or a third of the time was lost. It says how long the Internet Archive held it up, and why |
 | Needs attention | Silence, model errors, little space, many departments that got stuck, or a stop that comes too early | No results, or half of the addresses fail |

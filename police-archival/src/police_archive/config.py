@@ -313,8 +313,8 @@ class WaybackSettings(Strict):
     # Each department gets so many before any gets more, because a few have thousands.
     department_round: int = Field(100, ge=1)
     # The documented limits for one account are 7 captures a minute and 5 GB a day.
-    captures_per_minute: float = Field(5, gt=0, le=7)
-    max_active: int = Field(6, ge=1, le=12)
+    captures_per_minute: float = Field(3, gt=0, le=7)
+    max_active: int = Field(2, ge=1, le=12)
     max_daily_bytes: int = Field(4_500_000_000, ge=1_000_000, le=5_000_000_000)
     keep_days: int = Field(3650, ge=1)  # A copy that is newer than this is enough.
 

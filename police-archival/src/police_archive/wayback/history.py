@@ -20,6 +20,7 @@ from police_archive.util import iso, open_regular
 DATABASE = "wayback.sqlite3"
 RECORD = "submissions.jsonl"
 DAILY = "too-many-daily-captures"
+SESSION = "user-session-limit"
 STREAMS = ("submissions", "events", "runs")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS checkpoint (
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS events (
     raw BLOB NOT NULL, chain TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS recent ON events(at);
+CREATE INDEX IF NOT EXISTS by_code ON events(code, id);
 CREATE INDEX IF NOT EXISTS cooldown ON events(scope, retry_at);
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY, at TEXT, run_id TEXT, raw BLOB NOT NULL, chain TEXT NOT NULL
@@ -181,6 +183,12 @@ class History:
                 size=coalesce(nullif(versions.size,0),excluded.size)
             """, (line["url"], version, line.get("size")))
         return line
+
+    def last_session_limit(self) -> dict:
+        row = self.db.execute(
+            "SELECT raw FROM events WHERE code=? ORDER BY id DESC LIMIT 1", (SESSION,)
+        ).fetchone()
+        return json.loads(row[0]) if row else {}
 
     def cooldown(self, scope: str, now: datetime) -> dict:
         row = self.db.execute("""

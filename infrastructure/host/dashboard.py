@@ -40,7 +40,7 @@ SEARCH_BYTES = 300_000_000      # of extracted text read for one search
 QUIET_MINUTES = 10              # a pull without news for this long has probably ended without finishing
 STUCK_MINUTES = 25              # one large scan can take 20 minutes, so a department may be silent for that long
 LOW_SPACE = 10_000_000_000      # bytes for archives
-SLOW_PACE = 2.5                 # addresses a minute. Without refusals it is about 4, and the Internet Archive allows no more than 7 new copies
+SLOW_PACE = 2.0                 # addresses per minute outside session recovery
 START_WAYBACK = "sudo archival wayback police -- --live"   # ./infra wayback show has another one
 CSS = """
 :root{color-scheme:light;--page:#f6f6f5;--card:#fff;--ink:#191919;--soft:#666;--line:#e2e2e0;--link:#1b64be;--full:#2370cd;--on-full:#fff;--part:#b6d5f8;--on-part:#191919;
@@ -548,7 +548,7 @@ def noted_progress(base=None):
     note = next(_objects(_read(base / "wayback/progress.json", base).replace("\n", " ")), {})
     if not whole(note.get("total")) or whole(note.get("left")) > note["total"]:
         return {}, False
-    running = note.get("state") in ("submitting", "waiting", "watching") and time.time() - moment(note.get("at")) < 300
+    running = note.get("state") in ("submitting", "waiting", "watching", "recovering") and time.time() - moment(note.get("at")) < 300
     return note, running
 
 
@@ -600,6 +600,8 @@ def wayback_health(last, note, running, start):
         return ended_wayback(note, start)
     if note.get("state") == "waiting":
         return "", "Waiting", f"Until {when(note.get('until'))}: {note.get('message')}. It goes on by itself"
+    if note.get("state") == "recovering":
+        return "", "Recovering", "After a session limit, at most one new capture per minute and one at a time for an hour."
     if note.get("state") == "watching":
         return "good", "Working", "Nothing is left. It waits for what the collection finds"
     now = time.time()
@@ -619,7 +621,7 @@ def wayback_health(last, note, running, start):
         code = Counter(str(line.get("code")).replace("-", " ") for line in failed).most_common(1)[0][0]
         return "warning", "Needs attention", f"{len(failed)} of the last {len(lines)} addresses did not work, mostly: {code}.{why}"
     if len(lines) / minutes < SLOW_PACE or lost * 3 > minutes:
-        return "warning", "Slow", f"{pace}, and about 4 are normal.{why or ' It noted no reason. Time asleep also counts.'}"
+        return "warning", "Slow", f"{pace}, with a target of 3.{why or ' It noted no reason. Time asleep also counts.'}"
     return "good", "Working", f"{pace}.{why}"
 
 
