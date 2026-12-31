@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -142,11 +143,41 @@ class FinderTransfer(unittest.TestCase):
         self.assertIn("1 replaced by a newer record", pull("".join(lines[:2]) + '{"cut o\n' + "".join(lines[2:])))
         self.assertIn("3 addresses, 1 of them not", pull(file.read_text()))
         before = target.read_bytes()
-        for wrong in ("".join(lines[1:]), lines[0], ""):   # something is missing from the start or the end
+        self.assertIn("goes further than the one on the instance", pull(lines[0]))   # This Mac has submitted since.
+        self.assertEqual(target.read_bytes(), before)
+        for wrong in ("".join(lines[1:]), lines[0].replace("sent", "lost"), ""):
             with self.assertRaisesRegex(ValueError, "local copy differs"):
                 pull(wrong)
         self.assertEqual(target.read_bytes(), before)
         self.assertEqual(list(self.destination.iterdir()), [target])
+
+    def test_the_list_for_this_mac(self):
+        docker, folder = self.source / "bin/docker", self.source / "US/TX/x-pd"
+        for path in (docker, folder / "2026/manifest.jsonl"):
+            path.parent.mkdir(parents=True)
+        (folder / "left-out.json").write_text(json.dumps({"files": {"1": {"url": "https://x.example/a", "classification": "news_release", "label": "secret"}, "2": 5}}))
+        (folder / "2026/manifest.jsonl").write_text(json.dumps({"source_url": "https://x.example/b", "version": 1, "classification": "complaint_record", "sha256": "a", "size": 5, "link_label": "secret"}) + "\n[1]\nbroken")
+
+        def pull(running=""):
+            docker.write_text(f"#!/bin/sh\necho '{running}'\n")
+            docker.chmod(0o755)
+            args = shlex.split(json.loads(pull_findings.parameters("addresses"))["command"][0])
+            self.assertEqual(args[-1], "/srv/archival/police/archive")
+            args[-1] = str(self.source)
+            data = subprocess.run([sys.executable, *args[3:]], capture_output=True, check=True, env={"PATH": f"{docker.parent}:{os.environ['PATH']}"}).stdout
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                pull_findings.receive(io.BytesIO(data), self.destination, "addresses")
+            return out.getvalue()
+
+        self.assertIn("2 addresses of 1 departments", pull("archival-job-police-1"))
+        text = (self.destination / "addresses.json").read_text()
+        self.assertEqual(json.loads(text)["departments"], {"x-pd": {
+            "noted": [{"url": "https://x.example/a", "classification": "news_release"}],
+            "saved": [{"source_url": "https://x.example/b", "version": 1, "classification": "complaint_record", "sha256": "a", "size": 5}]}})
+        (folder / "left-out.json").unlink()
+        self.assertIn("1 replaced by a newer list", pull())
+        with self.assertRaisesRegex(ValueError, "only one place may submit"):
+            pull("archival-wayback-police-20261230t202316")
 
     def test_a_fingerprint_of_the_record(self):
         folder = self.destination / "police-archival/data/wayback"
@@ -181,4 +212,6 @@ class FinderTransfer(unittest.TestCase):
         self.assertIn(f"git add police-archival/{pull_findings.FINGERPRINTS}", text)
         self.assertIn("git switch -c wayback-fingerprint-", text)
         self.assertIn("noted already", run())
+        again = subprocess.run([sys.executable, "-I", pull_findings.__file__, "fingerprint", str(folder)], capture_output=True, check=True).stdout.decode()
+        self.assertIn("noted already", again)   # as ./infra wayback run ends
         self.assertEqual(len(path.read_text().splitlines()), 1)

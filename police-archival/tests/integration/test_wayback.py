@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from collections.abc import AsyncIterator, Callable
@@ -147,7 +148,8 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                                          "sha256": "a" * 64, "version": 1} | more) + "\n")
 
     async def submit(self, *categories: Category, since: float = 0, until: float | None = None,
-                     events: dict[float, Callable[[], None]] | None = None) -> Submitter:
+                     events: dict[float, Callable[[], None]] | None = None,
+                     patient: bool = False) -> Submitter:
         """With `until`, a collection runs beside it from `since` up to then."""
         coming = dict(events or {})
 
@@ -174,7 +176,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                               clock=lambda: self.time, progress=progress)
         source = None if until is None else Source(
             lambda: candidates(self.archive, kinds, self.log, self.rules),
-            lambda: since <= self.time < until)
+            lambda: since <= self.time < until, patient=patient)
         await submitter.run(items, source)
         return submitter
 
@@ -394,12 +396,70 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Stop, "refuses the key"):  # Waiting would not help.
             await self.submit(until=self.time + 50_000)
 
+    async def test_your_own_computer_waits_for_the_connection_to_return(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.refuse = [(0, {}, b"")] * 9
+        await self.submit(until=0, patient=True)
+        self.assertEqual(self.statuses(), {"f": "saved"})
+        self.assertIn("waiting for 15 minutes", self.said.getvalue())
+
+    def test_a_mac_uses_a_list_and_its_keychain(self) -> None:
+        folder = self.root / "police-archival/data/wayback"
+        folder.mkdir(parents=True)
+        config = self.root / "police-archival/config/collection.yaml"
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"),
+                   ("https://a.example/l", "incident_log"))
+        (self.archive / "US/TX/a-pd/left-out.json").write_text(json.dumps({"files": {"1": {
+            "url": "https://a.example/noted", "classification": "news_release"}}}))
+        (name, noted, files), = submit._departments(self.archive)
+        listed = folder / "addresses.json"
+        listed.write_text(json.dumps({"departments": {name: {"noted": noted, "saved": files}}}))
+        kinds = set(Classification)
+        self.assertEqual(candidates(listed, kinds, self.log, self.rules),
+                         candidates(self.archive, kinds, self.log, self.rules))
+
+        runs, keys = [], []
+
+        class Runs:
+            def __init__(self, *_: Any, **__: Any) -> None:
+                pass
+
+            async def run(self, items: list[Any], source: Source) -> None:
+                runs.append((len(items), source.patient, source.collecting()))
+                with outer.assertRaisesRegex(SystemExit, "already running"):
+                    submit.main(["--on-mac", str(folder), "--live"])
+
+            def summary(self) -> str:
+                return "summary"
+        outer = self
+        answer = subprocess.CompletedProcess([], 0, KEY + "\n", "")
+
+        def settings(path: Path) -> Any:
+            self.assertEqual(path, config)
+            return mock.Mock(wayback=self.rules)
+        with mock.patch.multiple(submit, load_settings=settings, Submitter=Runs, Service=(
+                lambda upstream, key, *_: keys.append(key))), mock.patch.object(
+                submit.subprocess, "run", lambda *_, **__: answer):
+            submit.main(["--on-mac", str(folder)])
+            self.assertIn("2 addresses", self.said.getvalue())
+            self.assertIn("./infra wayback run", self.said.getvalue())
+            self.assertEqual(runs, [])
+            submit.main(["--on-mac", str(folder), "--live"])
+            self.assertEqual((runs, keys), ([(2, True, False)], [KEY]))
+            self.assertTrue((folder / "progress.json").exists())
+            answer.returncode = 44
+            with self.assertRaisesRegex(SystemExit, "infra wayback key"):
+                submit.main(["--on-mac", str(folder), "--live"])
+            listed.write_text("{")
+            with self.assertRaisesRegex(SystemExit, "infra wayback list"):
+                submit.main(["--on-mac", str(folder)])
+
     async def test_results_that_do_not_come_are_asked_for_later(self) -> None:
         self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
         self.fake.refuse_status = 8
         early: list[dict[str, str]] = []
-        await self.submit(until=50_000, events={3 * 3_600: lambda: early.append(self.statuses())})
-        self.assertEqual(early, [{"f": "sent"}])  # An hour after the 6th, the 7th and the 8th.
+        await self.submit(until=50_000, events={3 * 900: lambda: early.append(self.statuses())})
+        self.assertEqual(early, [{"f": "sent"}])  # A pause after the 6th, the 7th and the 8th.
         self.assertEqual((self.sent(), self.statuses()), (["f"], {"f": "saved"}))
 
     def test_a_running_collection_is_seen_without_disturbing_it(self) -> None:

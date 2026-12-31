@@ -35,6 +35,7 @@ LOGS = {"calls_for_service_log", "dispatch_log", "cad_records", "calls_for_servi
 PREVIEW = 200_000               # characters of text per page
 SEARCH_BYTES = 300_000_000      # of extracted text read for one search
 QUIET_MINUTES = 10              # a pull without news for this long has probably ended without finishing
+START_WAYBACK = "sudo archival wayback police -- --live"   # ./infra wayback show has another one
 CSS = """
 :root{color-scheme:light;--page:#f6f6f5;--card:#fff;--ink:#191919;--soft:#666;--line:#e2e2e0;--link:#1b64be;--full:#2370cd;--on-full:#fff;--part:#b6d5f8;--on-part:#191919;
 --good:#0aac23;--warning:#fbb315;--critical:#dc3c3d;--mark:#ffe9a8}
@@ -501,7 +502,7 @@ def backlog(first, last):
     elif state == "ended":
         now = status("warning", f"The latest job ended early {ago} ago: {note.get('message')}")
     else:
-        now = status("warning", f"The latest job stopped {ago} ago without finishing") + " To go on: sudo archival wayback police -- --live"
+        now = status("warning", f"The latest job stopped {ago} ago without finishing") + f" To go on: {START_WAYBACK}"
     body = (f'<section><h2>The whole list, over all runs</h2><p><b>{percent(note)}</b> done: {total - left:,} of {total:,} addresses have an answer</p>'
             + bar(parts, total, f"{percent(note)} done") + f'<i></i>{left:,} left</p><p>{now}</p>')
     if running and note.get("collecting") is True:
@@ -515,7 +516,7 @@ def wayback(archive, _query):
     first, last, latest = submissions()
     running = noted_progress()[1]
     if not last:
-        return "Wayback Machine", hero(first) + backlog(first, last) + '<section><p class="soft">Nothing was submitted yet: sudo archival wayback police -- --live</p></section>', running
+        return "Wayback Machine", hero(first) + backlog(first, last) + f'<section><p class="soft">Nothing was submitted yet: {START_WAYBACK}</p></section>', running
     states = Counter(line.get("status") for url, line in last.items() if url not in first)
     body = hero(first) + backlog(first, last) + tiles([("Had an older copy, now a new one", f"{states['saved']:,}"), ("Were already there", f"{states['already_there']:,}"),
                                 ("Sent or to try again", f"{states['sent'] + states['try_again']:,}"), ("Could not be saved", f"{states['failed']:,}")])
@@ -1208,7 +1209,7 @@ def render(path, query):
         archive, title, body, refresh, code = None, "Not found", f"<section><p>{esc(problem)}</p></section>", False, 404
     tag = archive.tag if archive else ""
     link = archive.link if archive else (lambda target: target)
-    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files"), ("/wayback", "Wayback Machine")))
+    menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files"), ("/wayback", "Wayback Machine")) if target in PAGES)
     aside = f"<p>{status('warning', f'You are looking at the archive set aside as {tag}.')} <a href='/'>Go to the current one</a></p>" if tag else ""
     # A page that updates itself closes what was opened in it, so it can be held.
     held_still = bool(query.get("still"))
