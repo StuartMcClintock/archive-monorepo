@@ -53,7 +53,9 @@ def shared_length(data, fingerprint):
 def with_wayback(page, path, query, data, shared):
     """Replace just the overview's Wayback section, or render the full Wayback page locally."""
     try:
-        if (data / "wayback/submissions.jsonl").stat().st_size <= shared:
+        size = (data / "wayback/submissions.jsonl").stat().st_size
+        # A session refusal can be the only new information since the shared record.
+        if size < shared or (size == shared and not (data / "wayback/wayback.sqlite3").is_file()):
             return page
         links = dashboard.Links(query.get("archive", ""))
     except (OSError, dashboard.Refused):
@@ -61,7 +63,7 @@ def with_wayback(page, path, query, data, shared):
     record = dashboard.submissions(data)
     # Keep the instance view if it has moved ahead or our log could not be read.
     count = re.search(r'<section class="hero"><strong>([\d,]+)</strong>', page)
-    if not (record.known or record.unknown) or (count and int(count[1].replace(",", "")) > len(record.first)):
+    if not (record.known or record.unknown or record.limits) or (count and int(count[1].replace(",", "")) > len(record.first)):
         return page
     progress = dashboard.noted_progress(data)
     if path == "/wayback":

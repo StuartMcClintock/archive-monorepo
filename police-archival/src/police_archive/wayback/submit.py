@@ -54,14 +54,16 @@ from police_archive.util import (
     UnsafePathError,
     atomic_write_json,
     iso,
+    new_run_id,
     read_regular,
 )
+from police_archive.wayback.history import DAILY, RECORD, History, tomorrow
 
 SAVE = "https://web.archive.org/save"
 STATUS = f"{SAVE}/status"
 INDEX = "https://web.archive.org/cdx/search/cdx"  # Documented, and needs no key.
 SECRET = Path("/run/secrets/internet_archive_key")
-LOG_NAME = "submissions.jsonl"
+LOG_NAME = RECORD
 MAX_FILE = 256 * 1024 * 1024  # Of our own manifests and lists.
 MAX_ANSWER = 16 * 1024 * 1024  # The answer about a page lists everything that it loaded.
 TIMEOUT = 60.0
@@ -172,15 +174,16 @@ class Log:
     first: dict[str, dict[str, Any]] = field(default_factory=dict)  # Were not there before.
     now: Callable[[], datetime] = lambda: datetime.now(UTC)  # As the submitter.
 
+    read_only: bool = False
+    history: History = field(init=False)
+
     def __post_init__(self) -> None:
-        if self.path.exists() and self.path.stat().st_size:
-            with self.path.open("rb+") as handle:
-                handle.seek(-1, os.SEEK_END)
-                if handle.read(1) != b"\n":  # A crash cut the last line off.
-                    handle.write(b"\n")
-        for line in _lines(self.path):
-            if isinstance(line.get("url"), str):
-                self._keep(line)
+        self.history = History(self.path.parent, read_only=self.read_only)
+        self.history.sync()
+        for key, latest, first in self.history.db.execute("SELECT key,latest,first_save FROM urls"):
+            self.last[key] = json.loads(latest)
+            if first:
+                self.first[key] = json.loads(first)
 
     def _keep(self, line: dict[str, Any]) -> None:
         key = stable_url(line["url"])
@@ -189,6 +192,8 @@ class Log:
             self.first[key] = line  # For good, also if a later version is submitted.
 
     def write(self, item: Item, status: str, **more: Any) -> None:
+        if self.read_only:
+            raise ConfigError("cannot submit in a dry run")
         known = {"sha256": item.sha256, "size": item.size or None, "tries": item.tries or None,
                  "changed": item.changed or None, "first_copy_before": item.before,
                  "looked_up_at": item.checked}
@@ -197,10 +202,17 @@ class Log:
                 "category": Classification(item.kind).category.value,
                 "classification": item.kind}
         line |= {key: value for key, value in (known | more).items() if value is not None}
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+        if self.history.run_id:
+            line["run_id"] = self.history.run_id
+        raw = (json.dumps(line, ensure_ascii=False) + "\n").encode()
+        with self.path.open("ab") as handle:
+            if handle.tell() != self.history.offset:
+                raise ConfigError("the submission record changed during this run")
+            handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
+        with self.history.db:
+            self.history.index(raw)
         self._keep(line)
 
     def totals(self) -> list[str]:
@@ -218,8 +230,7 @@ class Log:
                 for key, word in words.items() if groups[key]] or ["  nothing yet"]
 
     def bytes_of(self, day: str) -> int:
-        return sum(line.get("size") or 0 for line in self.last.values()
-                   if line["status"] == SAVED and str(line.get("at")).startswith(day))
+        return self.history.bytes_of(day)
 
 
 def is_final(line: dict[str, Any]) -> bool:
@@ -460,13 +471,44 @@ class Submitter:
         self._host_refusals: Counter[str] = Counter()
         self._handled: set[tuple[str, str | None]] = set()  # In this run.
         self._shown = 0
+        self._blocked_until = 0.0
+        self._blocked_seconds = 0.0
         self.counts: Counter[str] = Counter()
         self.codes: Counter[str] = Counter()
 
     async def run(self, items: list[Item], source: Source | None = None) -> None:
         """Returns when all is done. Raises Stop if the service, or a limit, ends it before."""
-        waiting = deque(items)
+        history = self._log.history
+        history.run_id = new_run_id()
+        history.note("runs", self._now(), state="started")
+        state = "interrupted"
+        try:
+            await self._process(items, source)
+            state = "complete"
+        except Stop:
+            state = "ended"
+            raise
+        finally:
+            history.note("runs", self._now(), state=state, counts=self.counts, codes=self.codes,
+                         waiting_seconds=round(self._blocked_seconds))
+
+    async def _process(self, items: list[Item], source: Source | None) -> None:
+        waiting = deque(self._eligible(items))
         next_submit = next_poll = now = self._clock()
+        history = self._log.history
+        for scope in ("submit", "poll"):
+            event = history.cooldown(scope, self._now())
+            if not event:
+                continue
+            seconds = (datetime.fromisoformat(event["retry_at"]) - self._now()).total_seconds()
+            if scope == "poll":
+                next_poll += seconds
+            else:
+                delay = Later(f"resuming {event['code']} cooldown", seconds, True)
+                if not self._waits(delay, source):
+                    raise delay
+                next_submit += seconds
+                self._blocked_until = next_submit
         next_read = now + READ_AGAIN_SECONDS
         quiet: float | None = None  # Since when nothing is left and nothing is being collected.
         problem: Stop | None = None
@@ -511,7 +553,7 @@ class Submitter:
                     again = exc.seconds if isinstance(exc, Later) else 0
                 if again:
                     waiting.appendleft(item)
-                else:
+                elif not self._log.last.get(item.key[0], {}).get("retry_at"):
                     self._handled.add(item.key)
                 pause = 60 / self._rules.captures_per_minute if self._captured else LOOK_PAUSE
                 next_submit = max(now + pause, self._clock() + max(1.0, again))
@@ -539,7 +581,13 @@ class Submitter:
                     times.append(next_submit)
                 if source and problem is None:
                     times.append(next_read)
-                await self._sleep(min(60.0, max(0.05, min(times) - now)))
+                sleep = min(60.0, max(0.05, min(times) - now))
+                try:
+                    await self._sleep(sleep)
+                finally:
+                    # Count only time asleep in this process. Concurrent pauses count once.
+                    self._blocked_seconds += max(
+                        0, min(self._clock(), now + sleep, self._blocked_until) - now)
         if problem:
             raise problem
 
@@ -564,13 +612,19 @@ class Submitter:
         return {"seconds": whys.total(), "times": len(self._held),
                 "why": whys.most_common(1)[0][0] if whys else None}
 
+    def _eligible(self, items: Iterable[Item]) -> Iterator[Item]:
+        now = iso(self._now())
+        for item in items:
+            if self._log.last.get(item.key[0], {}).get("retry_at", "") <= now:
+                yield item
+
     def _new(self, source: Source, waiting: Iterable[Item]) -> list[Item]:
         """The list as it is now, without what this run has dealt with."""
         try:
             found = source.items()
         except (OSError, ValueError):  # For example moved a moment ago.
             return list(waiting)
-        return [item for item in found if item.key not in self._handled]
+        return [item for item in self._eligible(found) if item.key not in self._handled]
 
     def _waits(self, problem: Stop, source: Source | None) -> bool:
         """A new day always comes. A service that is down is worth the wait only while a collection
@@ -586,9 +640,12 @@ class Submitter:
         self._pause = self._clock() + problem.seconds, f"{until:%Y-%m-%dT%H:%M:%SZ}", str(problem)
         return True
 
-    def _tomorrow(self, message: str) -> Later:
+    def _tomorrow(self, message: str, code: str, service: str) -> Later:
         now = self._now()
-        midnight = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+        midnight = tomorrow(now)
+        self._blocked_until = self._clock() + (midnight - now).total_seconds()
+        self._log.history.note("events", now, scope="submit", service=service,
+                               code=code, retry_at=iso(midnight))
         return Later(message, (midnight - now).total_seconds(), whole_day=True)
 
     def _check_day(self, item: Item) -> None:
@@ -596,7 +653,7 @@ class Submitter:
         used += sum(job.item.size for job in self._jobs.values())
         if used and used + item.size > self._rules.max_daily_bytes:
             raise self._tomorrow("today's share is used up (wayback.max_daily_bytes). "
-                                 "Run it again after midnight UTC")
+                                 "Run it again after midnight UTC", "local-daily-bytes", "local")
 
     async def _submit(self, item: Item) -> float:
         """0 if the item is dealt with, else the seconds after which to try it again."""
@@ -604,7 +661,7 @@ class Submitter:
             status, headers, answer = await self._service.first_copy(item.url)
             found = _first(answer) if status == 200 else None
             if found is None:
-                return self._refused(INDEX, headers, f"index_http_{status}", status == 0)
+                return self._refused(INDEX, headers, f"index_http_{status}", status == 0, status)
             self._refusals[INDEX] = 0
             item.before, item.checked = found, iso(self._now())
             oldest = self._now() - timedelta(days=self._rules.keep_days)
@@ -621,7 +678,8 @@ class Submitter:
         code = _code(answer)
         job = answer.get("job_id")
         if code in _USED_UP:
-            raise self._tomorrow("the Internet Archive takes no more from this account today")
+            raise self._tomorrow("the Internet Archive takes no more from this account today",
+                                 code, "submit")
         if status == 200 and "same snapshot" in str(answer.get("message")).lower():
             self._refusals[SAVE] = 0
             # There was none at the look before, so this one was made since, for an earlier request.
@@ -632,20 +690,31 @@ class Submitter:
             self._jobs[job] = _Job(item, self._clock(), sent)
             self._log.write(item, SENT, job_id=job)
             return 0
+        if status == 429 and code != DAILY:
+            reason = code if code == "user-session-limit" else "http_429"
+            return self._refused(SAVE, headers, reason, False, status)
         if code and code != "user-session-limit":
             self._refusals[SAVE] = 0
-            self._judge(item, code)
+            self._judge(item, code, "submit")
             return 0
-        return self._refused(SAVE, headers, code or f"http_{status}", status == 0)
+        return self._refused(SAVE, headers, code or f"http_{status}", status == 0, status)
 
     def _refused(
         self, what: str, headers: dict[str, str], code: str, no_answer: bool,
+        status: int | None = None,
     ) -> float:
         """The service has no room, or gave an answer that is not understood."""
         self._refusals[what] += 1
         self.codes[code] += 1
         wait = self._wait_after(what, headers, no_answer)
+        now = self._now()
+        self._log.history.note(
+            "events", now, scope="poll" if what == STATUS else "submit",
+            service={INDEX: "index", SAVE: "submit", STATUS: "poll"}[what],
+            code=code, http_status=status, reason=headers.get("no-answer"),
+            retry_at=iso(now + timedelta(seconds=wait)), wait_seconds=wait)
         if what in _ASKED:  # Questions about results hold nothing up.
+            self._blocked_until = max(self._blocked_until, self._clock() + wait)
             reason = headers.get("no-answer") if no_answer else (
                 f"answered with {code.rpartition('http_')[2]}")
             self._held.append((self._clock(), wait, f"{_ASKED[what]} {reason}"))
@@ -669,7 +738,7 @@ class Submitter:
         if status != 200 or not isinstance(answer, list | dict):
             for job in self._jobs.values():
                 job.since = None  # Nothing is known about them, so they are not late.
-            return self._refused(STATUS, headers, f"status_http_{status}", status == 0)
+            return self._refused(STATUS, headers, f"status_http_{status}", status == 0, status)
         self._refusals[STATUS] = 0
         for job in self._jobs.values():
             job.since = self._clock() if job.since is None else job.since
@@ -700,11 +769,21 @@ class Submitter:
         self._note(item, status, timestamp=stamp,
                    first_archive=first if isinstance(first, bool) else None)
 
-    def _judge(self, item: Item, code: str) -> None:
+    def _judge(self, item: Item, code: str, service: str = "poll") -> None:
+        if code == "user-session-limit":
+            self._handled.discard(item.key)
+            seconds = self._refused(SAVE, {}, code, False)
+            raise Later("the Internet Archive session is full", seconds)
         self.codes[code] += 1
+        if code == DAILY:
+            self._handled.discard(item.key)
+            self._note(item, RETRY, code=code, service=service,
+                       retry_at=iso(tomorrow(self._now())))
+            return
         if code in _USED_UP:
             self._handled.discard(item.key)  # Not its fault. It is still on the list.
-            raise self._tomorrow("the Internet Archive takes no more from this account today")
+            raise self._tomorrow("the Internet Archive takes no more from this account today",
+                                 code, service)
         if code in _HOST:
             self._host_refusals[host_of(item.url)] += 1
         item.tries += 1
@@ -838,7 +917,7 @@ def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) ->
             if problems:
                 raise SecurityConfigurationError(problems)
             key = load_key()
-        log = Log(folder / LOG_NAME)
+        log = Log(folder / LOG_NAME, read_only=not args.live)
         kinds = {Classification(name) for name in args.kind or []}
         usual = {kind for kind in Classification
                  if kind.category in rules.categories and kind not in rules.leave_out}
@@ -864,7 +943,10 @@ def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) ->
         print(f"{len(others)} are not chosen (--category, --kind): " + ", ".join(
             f"{count} {kind}" for kind, count in Counter(i.kind for i in others).most_common()))
     print("\n".join(["All runs so far:", *log.totals()]), flush=True)
-    items = items[: args.limit] if args.limit is not None else items
+    if args.limit is not None:
+        now = iso()
+        items = [i for i in items if log.last.get(i.key[0], {}).get("retry_at", "") <= now]
+        items = items[:args.limit]
     if not args.live:
         print("nothing was sent. " + ("To submit: ./infra wayback run" if on_mac
                                       else "Add --live to submit"))

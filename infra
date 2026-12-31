@@ -7,9 +7,12 @@ usage() {
     cat <<'TEXT'
 Usage: ./infra <command>
 
-On this Mac only, without AWS
+Without AWS
   validate                     check the files in infrastructure/
   plan                         show settings, resources and a cost estimate
+  wayback migrate | export | snapshot | restore   manage Wayback history on this Mac
+  wayback backup --github OWNER/REPO   push history to a private GitHub repository
+  wayback restore --github OWNER/REPO  recover from that repository into a fresh folder
   wayback key | count | run | show   submit to the Wayback Machine from this Mac, and see how far it is
 
 Reads from AWS, changes nothing

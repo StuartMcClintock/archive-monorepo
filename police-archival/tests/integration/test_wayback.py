@@ -547,6 +547,47 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([round(gap) for gap in gaps[:4]], [300, 120, 240, 480])
         self.assertEqual(self.statuses(), {"0": "saved", "1": "saved"})
 
+    async def test_restart_resumes_cooldown_without_another_hit(self) -> None:
+        self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
+        self.fake.refuse = [(429, {"retry-after": "300"}, b'{"status":"error"}')]
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            await self.submit(events={30: interrupt})
+        self.time = 120  # Includes 60 seconds offline.
+        with self.assertRaisesRegex(Stop, "resuming http_429"):
+            await self.submit()
+        await self.submit(until=0, patient=True)
+        self.assertEqual(self.fake.at, [0, 300])
+        db = self.log.history.db
+        self.assertEqual(db.execute("SELECT code FROM events").fetchall(), [("http_429",)])
+        history = [json.loads(r[0]) for r in db.execute("SELECT raw FROM runs ORDER BY id")]
+        self.assertEqual([row["waiting_seconds"] for row in history if "waiting_seconds" in row],
+                         [60, 0, 180])
+        self.assertNotIn(KEY, str(history))
+
+    async def test_url_cooldown_does_not_consume_retries_or_block_the_queue(self) -> None:
+        self.saved("a-pd", ("https://a.example/0", "meeting_minutes"),
+                   ("https://a.example/1", "meeting_minutes"),
+                   ("https://a.example/2", "meeting_minutes"))
+        self.fake.answers = {"https://a.example/0": "submit:too-many-daily-captures",
+                             "https://a.example/1": "too-many-daily-captures"}
+        await self.submit()
+        await self.submit()
+        self.assertEqual(self.sent(), ["0", "1", "2"])
+        self.assertEqual(self.statuses()["2"], "saved")
+        for name in ("0", "1"):
+            row = self.log.last[f"https://a.example/{name}"]
+            self.assertEqual(row.get("tries", 0), 0)
+            self.assertEqual(row["retry_at"], "2026-12-31T00:05:00Z")
+        self.fake.answers.clear()
+        self.time = 44_000
+        await self.submit()
+        self.assertEqual(self.sent(), ["0", "1", "2", "0", "1"])
+        self.assertEqual(set(self.statuses().values()), {"saved"})
+
     async def test_what_ends_a_run(self) -> None:
         for refuse, words in (
             ([(503, {}, b"")] * 9, "in a row"), ([(401, {}, b"{}")], "refuses the key"),
@@ -559,6 +600,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                 await self.submit()
             self.assertLessEqual(len(self.fake.forms), 6)
             self.assertEqual(self.statuses(), {})
+            self.time += 86400  # Each independent case starts after any stored cooldown.
         self.fake.refuse, self.fake.refuse_status = [], 99
         with self.assertRaisesRegex(Stop, "in a row"):
             await self.submit()
