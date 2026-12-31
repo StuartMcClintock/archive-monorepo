@@ -346,6 +346,32 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             "a-pd", ("https://a.example/last", "meeting_minutes"))})
         self.assertEqual(self.sent(), ["f", "last"])
 
+    async def test_what_held_it_up_is_noted_for_the_dashboard(self) -> None:
+        self.saved("a-pd", *((f"https://a.example/{n}", "meeting_minutes") for n in range(3)))
+        self.fake.refuse_index = [(429, b""), (429, b"")]
+        self.fake.refuse = [(503, {}, b"")]
+        submitter = await self.submit()
+        held = submitter._held_up(self.time)
+        self.assertEqual((held["times"], held["why"]), (3, "its index answered with 429"))
+        self.assertEqual(held["seconds"], 60 + 120 + 60)
+        note = json.loads((self.root / "progress.json").read_text())
+        self.assertEqual(note["held"]["why"], held["why"])
+        self.assertEqual(submitter._held_up(self.time + 9000), {
+            "seconds": 0, "times": 0, "why": None})
+
+        class Down:
+            @asynccontextmanager
+            async def open(self, *_: Any) -> AsyncIterator[UpstreamResponse]:
+                raise UpstreamError("transport_error", "ConnectError")
+                yield
+        service = submit.Service(Down(), KEY, "police-archive/0.1", 1)
+        status, headers, _ = await service.first_copy("https://a.example/")
+        self.assertEqual((status, headers), (0, {
+            "no-answer": "refused or lost the connection"}))
+        wait = submitter._refused(INDEX, headers, "index_http_0", True)
+        self.assertEqual(wait, 10)
+        self.assertEqual(submitter._held[-1][2], "its index refused or lost the connection")
+
     async def test_a_website_that_refuses_does_not_keep_the_run_alive(self) -> None:
         self.rules = WaybackSettings(captures_per_minute=1, max_active=1)
         names = [f"https://a.example/{n}" for n in range(8)]

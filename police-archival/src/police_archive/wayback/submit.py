@@ -39,7 +39,7 @@ from pydantic import ValidationError
 
 from police_archive.config import ConfigError, WaybackSettings, load_settings
 from police_archive.models import Category, Classification
-from police_archive.network.connector import HttpsUpstream, Upstream, UpstreamError
+from police_archive.network.connector import KeptUpstream, Upstream, UpstreamError
 from police_archive.network.url_policy import PolicyError, host_of, normalize_url
 from police_archive.security.preflight import (
     SecurityConfigurationError,
@@ -83,12 +83,19 @@ SERVICE_PAUSE = 900.0
 PROGRESS_NAME = "progress.json"
 LIST_NAME = "addresses.json"  # On a Mac, instead of the archive. See ./infra wayback.
 KEYCHAIN = "archival-internet-archive-key"
+HELD_SECONDS = 3600.0  # How far back the dashboard is told what held the job up.
 PROGRESS_SECONDS = 15.0  # After 5 minutes without one, the dashboard says it stopped.
 
 SAVED, HAD, FAILED, RETRY = "saved", "already_there", "failed", "try_again"
 SENT = "sent"  # Accepted, without a result yet.
 NONE = "none"  # Instead of the time of the first copy.
 _DONE = frozenset({SAVED, HAD, FAILED})
+# For the operator, after the name of what was asked.
+_ASKED = {INDEX: "its index", SAVE: "its submission service"}
+_NO_ANSWER = {
+    "timeout": "did not answer in time", "transport_error": "refused or lost the connection",
+    "dns_failure": "could not be found, so this computer may be offline",
+}
 # About the account, for today.
 _USED_UP = frozenset({"max-daily-bandwidth"})
 # The website refuses the Internet Archive, or has had enough for now.
@@ -242,12 +249,13 @@ class Progress:
     def answered(self, item: Item) -> None:
         self._open.discard(stable_url(item.url))
 
-    def write(self, state: str, until: str | None = None, message: str | None = None) -> None:
+    def write(self, state: str, until: str | None = None, message: str | None = None,
+              held: dict[str, Any] | None = None) -> None:
         with contextlib.suppress(OSError):  # Never worth ending a run.
             atomic_write_json(self._path, {
                 "at": iso(), "started_at": self._started, "state": state, "until": until,
                 "message": message, "total": self._total, "left": len(self._open),
-                "collecting": self.collecting})
+                "collecting": self.collecting, "held": held})
 
 
 def _lines(path: Path) -> list[dict[str, Any]]:
@@ -406,7 +414,7 @@ class Service:
         self, method: str, url: str, headers: dict[str, str], body: bytes | None = None,
         timeout: float = TIMEOUT,
     ) -> tuple[int, dict[str, str], Any]:
-        """Status 0 means that there was no answer."""
+        """Status 0 means that there was no answer. Then "no-answer" says why."""
         data = bytearray()
         try:
             async with (
@@ -416,9 +424,10 @@ class Service:
                 async for chunk in response.body:
                     data += chunk
                     if len(data) > MAX_ANSWER:
-                        return 0, {}, None
-        except (UpstreamError, TimeoutError):
-            return 0, {}, None
+                        return 0, {"no-answer": "sent too much"}, None
+        except (UpstreamError, TimeoutError) as exc:
+            code = exc.code if isinstance(exc, UpstreamError) else "timeout"
+            return 0, {"no-answer": _NO_ANSWER.get(code, "did not answer properly")}, None
         try:
             return response.status, response.headers, json.loads(data)
         except ValueError:
@@ -442,6 +451,7 @@ class Submitter:
     ) -> None:
         self._progress, self._told = progress, (-PROGRESS_SECONDS, "")
         self._pause: tuple[float, str, str] | None = None  # Until when, also as text, and why.
+        self._held: deque[tuple[float, float, str]] = deque()  # (when, for how long, why)
         self._captured = False  # Whether the latest item needed a submission.
         self._service, self._log, self._rules = service, log, rules
         self._sleep, self._clock, self._now = sleep, clock, now
@@ -542,7 +552,17 @@ class Submitter:
         if state != self._told[1] or now - self._told[0] >= PROGRESS_SECONDS:
             self._told = now, state
             self._progress.collecting = bool(source and source.collecting())
-            self._progress.write(state, *(self._pause or (0, None, None))[1:])
+            self._progress.write(state, *(self._pause or (0, None, None))[1:], self._held_up(now))
+
+    def _held_up(self, now: float) -> dict[str, Any]:
+        """What refusals cost in the last hour. Without it, a slow run looks like a healthy one."""
+        while self._held and sum(self._held[0][:2]) < now - HELD_SECONDS:
+            self._held.popleft()
+        whys = Counter[str]()
+        for at, seconds, why in self._held:
+            whys[why] += round(min(now, at + seconds) - max(at, now - HELD_SECONDS))
+        return {"seconds": whys.total(), "times": len(self._held),
+                "why": whys.most_common(1)[0][0] if whys else None}
 
     def _new(self, source: Source, waiting: Iterable[Item]) -> list[Item]:
         """The list as it is now, without what this run has dealt with."""
@@ -624,9 +644,19 @@ class Submitter:
         """The service has no room, or gave an answer that is not understood."""
         self._refusals[what] += 1
         self.codes[code] += 1
+        wait = self._wait_after(what, headers, no_answer)
+        if what in _ASKED:  # Questions about results hold nothing up.
+            reason = headers.get("no-answer") if no_answer else (
+                f"answered with {code.rpartition('http_')[2]}")
+            self._held.append((self._clock(), wait, f"{_ASKED[what]} {reason}"))
         if self._refusals[what] >= MAX_REFUSALS:
             raise Later(f"the Internet Archive refused {MAX_REFUSALS} requests in a row ({code}). "
                         "Try again in some hours", SERVICE_PAUSE)
+        return wait
+
+    def _wait_after(self, what: str, headers: dict[str, str], no_answer: bool) -> float:
+        if self._refusals[what] >= MAX_REFUSALS:
+            return SERVICE_PAUSE
         if no_answer and self._refusals[what] == 1:
             return NO_ANSWER_WAIT
         asked = headers.get("retry-after", "")
@@ -784,6 +814,15 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"submission refused: {exc}")
 
 
+async def _submit_all(
+    submitter: Submitter, items: list[Item], source: Source | None, upstream: KeptUpstream,
+) -> None:
+    try:
+        await submitter.run(items, source)
+    finally:
+        await upstream.aclose()
+
+
 def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) -> None:
     on_mac = bool(args.on_mac)
     try:
@@ -834,15 +873,16 @@ def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) ->
     # Of the whole list, also if this run is about a part of it.
     progress = Progress(log.path.with_name(PROGRESS_NAME),
                         lambda: candidates(archive, kinds | usual, log, rules), log)
+    upstream = KeptUpstream()
     submitter = Submitter(
-        Service(HttpsUpstream(), key, settings.run.user_agent, rules.keep_days), log, rules,
+        Service(upstream, key, settings.run.user_agent, rules.keep_days), log, rules,
         progress=progress)
     end: tuple[str, str | None] = "ended", "an error. See its output"
     try:
         source = Source(
             lambda: candidates(archive, kinds, log, rules), lambda: is_collecting(archive),
             patient=on_mac)
-        asyncio.run(submitter.run(items, source if args.limit is None else None))
+        asyncio.run(_submit_all(submitter, items, source if args.limit is None else None, upstream))
         end = "complete", None
         print("submission complete")
     except Stop as exc:

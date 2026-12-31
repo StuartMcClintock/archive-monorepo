@@ -44,9 +44,12 @@ instance, so that no collection starts the job there: `sudo archival set-secret 
 ./infra wayback show            # the progress in your browser, from a second window
 ```
 
-With the instance running, `./infra dashboard` also shows saves from this Mac on the overview and Wayback Machine pages.
+`./infra dashboard` also shows saves from this Mac on the overview and Wayback Machine pages.
 It checks that your local record includes the instance's history when you connect. If you first brought the record to your
 Mac while the dashboard was open, reconnect the dashboard. You can leave the submitting job running.
+
+The Internet Archive refuses new connections for a minute or two after about a dozen of them. The job therefore keeps one open.
+If it is still refused, it waits, and the page "Status" says for how long and why.
 
 `list` refuses while a job runs on the instance. `run` keeps the Mac awake, but not with its lid closed. If the connection is
 gone, it tries again every 15 minutes. At its end it notes the fingerprint of the record. The record is in
@@ -125,7 +128,8 @@ it sends nothing. Lines are only added:
 | `saved` | a time | It had an older copy, and now has a new one |
 | `already_there` | a time | It had one, so nothing was sent |
 
-`./infra dashboard` shows them on the page "Wayback Machine", with a bar for the whole list over all runs. "Done" means that an
+`./infra dashboard` shows them on the page "Wayback Machine". Its page "Status" has a bar for the whole list over all runs, and
+says whether the job is healthy. "Done" means that an
 address has an answer, not that it was saved. While a collection runs, the list grows, so the percentage can go down.
 The time left is a rough estimate from the last hours. The job notes the numbers for this in `progress.json` beside the
 record; losing that file does no harm.
