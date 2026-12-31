@@ -44,6 +44,10 @@ instance, so that no collection starts the job there: `sudo archival set-secret 
 ./infra wayback show            # the progress in your browser, from a second window
 ```
 
+With the instance running, `./infra dashboard` also shows saves from this Mac on the overview and Wayback Machine pages.
+It checks that your local record includes the instance's history when you connect. If you first brought the record to your
+Mac while the dashboard was open, reconnect the dashboard. You can leave the submitting job running.
+
 `list` refuses while a job runs on the instance. `run` keeps the Mac awake, but not with its lid closed. If the connection is
 gone, it tries again every 15 minutes. At its end it notes the fingerprint of the record. The record is in
 `police-archival/data/wayback/submissions.jsonl`, which is not in Git: **back it up**. A new list can be fetched during a run.
@@ -125,6 +129,12 @@ it sends nothing. Lines are only added:
 address has an answer, not that it was saved. While a collection runs, the list grows, so the percentage can go down.
 The time left is a rough estimate from the last hours. The job notes the numbers for this in `progress.json` beside the
 record; losing that file does no harm.
+
+The overview and Wayback Machine page also show the total known size of successfully saved files across all runs.
+Each version at an address counts once, including newer copies. Retries, pending submissions and copies already there
+contribute nothing. The total uses the source file sizes recorded by the collector (1 GB = 1,000,000,000 bytes).
+The dashboard lists saves with unknown sizes separately. For those files we usually kept only the address.
+The Internet Archive fetches files itself, so its actual transfer and storage totals may differ.
 
 `sudo archival wayback police` counts these over all runs, by kind. Copy the record to your Mac after each run with
 `./infra pull-findings police --submissions`, because the instance has the only other one. It refuses a record that

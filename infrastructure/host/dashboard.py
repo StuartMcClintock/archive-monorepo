@@ -22,6 +22,7 @@ from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import BaseServer
+from typing import NamedTuple
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 sys.path.insert(0, "/usr/local/lib/archival")
@@ -178,13 +179,24 @@ def clues(entry):
 
 
 # ---------------------------------------------------------------- archive
-class Archive:
-    """The current police archive, or one that was set aside."""
+class Links:
+    """The Wayback record is shared by all archives. Keep the selected archive in its navigation."""
 
     def __init__(self, tag=""):
         if tag and not re.fullmatch(TAG, tag):
             raise Refused("no such archive")
         self.tag = tag
+
+    def link(self, path, **query):
+        query = {key: value for key, value in {"archive": self.tag, **query}.items() if value}
+        return html.escape(path + ("?" + urlencode(query) if query else ""))
+
+
+class Archive(Links):
+    """The current police archive, or one that was set aside."""
+
+    def __init__(self, tag=""):
+        super().__init__(tag)
         self.root = BASE / "previous" / tag / "archive" if tag else BASE / "archive"
         if not self.root.is_dir():
             raise Refused("no such archive")
@@ -194,10 +206,6 @@ class Archive:
         """Read only when a page needs them: they are many megabytes, and the live page is built every 10 seconds."""
         found = [entry for path in sorted(self.root.glob("US/*/*/*/manifest.jsonl")) for entry in _objects(_read(path, self.root))]
         return sorted(found, key=lambda entry: (span(entry) or (date.max, date.max), str(entry.get("link_label"))))
-
-    def link(self, path, **query):
-        query = {key: value for key, value in {"archive": self.tag, **query}.items() if value}
-        return html.escape(path + ("?" + urlencode(query) if query else ""))
 
     def file(self, relative):
         """A path inside this archive. Links that lead out of it are refused."""
@@ -401,27 +409,53 @@ def tiles(items):
 
 
 # ---------------------------------------------------------------- the Wayback Machine
-def submissions():
-    """(first, last, time of the latest line): for each address, the line that shows that it was not there before, and its latest one.
+class Submissions(NamedTuple):
+    first: dict
+    last: dict
+    latest: float
+    saved_bytes: int
+    known: int
+    unknown: int
 
-    police-archival/src/police_archive/wayback/submit.py writes the record and counts it in the same way.
-    """
-    path, first, last = BASE / "wayback/submissions.jsonl", {}, {}
-    for line in _objects(_read(path, BASE)):
+
+def submissions(base=None):
+    """Count first copies by address and known file sizes by successfully saved version."""
+    base = base or BASE
+    path, first, last, sizes = base / "wayback/submissions.jsonl", {}, {}, {}
+    for line in _objects(_read(path, base)):
         if isinstance(url := line.get("url"), str):
             last[url] = line
-            if line.get("status") == "saved" and line.get("first_copy_before") == "none":
+            if line.get("status") != "saved":
+                continue
+            if line.get("first_copy_before") == "none":
                 first[url] = line   # for good, also if a later version is submitted
+            # Address-only submissions have no local checksum. A repeat result for the
+            # same capture must not count again or erase a size we already know.
+            version = line.get("sha256") or line.get("timestamp")
+            key = (url, version if isinstance(version, str) else None)
+            sizes[key] = sizes.get(key) or whole(line.get("size"))
     try:
-        return first, last, path.stat().st_mtime
+        latest = path.stat().st_mtime
     except OSError:
-        return first, last, 0
+        latest = 0
+    known = sum(bool(value) for value in sizes.values())
+    return Submissions(first, last, latest, sum(sizes.values()), known, len(sizes) - known)
 
 
-def hero(first):
-    """The number that shows what this project added."""
-    return (f"<section class=\"hero\"><strong>{len(first):,}</strong><span>{'document is' if len(first) == 1 else 'documents are'} in the Wayback Machine because of this project</span>"
-            '<p class="soft">Its public index had no copy when we looked, right before we asked for one.</p></section>')
+def hero(record):
+    """First copies and the source file sizes of all confirmed saves, including updates."""
+    count = len(record.first)
+    volume = ""
+    if record.known:
+        gb = f"{record.saved_bytes / 1e9:,.3f} GB" if record.saved_bytes >= 1_000_000 else "&lt;0.001 GB"
+        volume = f"<p><b>{gb}</b> across {record.known:,} saved {'version' if record.known == 1 else 'versions'} with known file sizes"
+        if record.unknown:
+            volume += f" · {record.unknown:,} more with unknown size"
+        volume += "</p>"
+    elif record.unknown:
+        volume = '<p class="soft">No file sizes recorded for these saves yet.</p>'
+    return (f"<section class=\"hero\"><strong>{count:,}</strong><span>{'document is' if count == 1 else 'documents are'} in the Wayback Machine because of this project</span>"
+            f'<p class="soft">Its public index had no copy when we looked, right before we asked for one.</p>{volume}</section>')
 
 
 def counted(first, last, key, name):
@@ -445,9 +479,10 @@ def answered(line):
     return line.get("status") in ("saved", "already_there", "failed") or whole(line.get("tries")) >= 3
 
 
-def noted_progress():
+def noted_progress(base=None):
     """What the latest Wayback job noted, and whether it is still running. It notes something at least every minute or so."""
-    note = next(_objects(_read(BASE / "wayback/progress.json", BASE).replace("\n", " ")), {})
+    base = base or BASE
+    note = next(_objects(_read(base / "wayback/progress.json", base).replace("\n", " ")), {})
     if not whole(note.get("total")) or whole(note.get("left")) > note["total"]:
         return {}, False
     running = note.get("state") in ("submitting", "waiting", "watching") and time.time() - moment(note.get("at")) < 300
@@ -481,9 +516,8 @@ def bar(parts, total, label):
     return f'<svg class="bar" role="img" aria-label="{esc(label)}">{shapes}</svg><p class="key">' + "".join(f'<i class="{name}"></i>{count:,} {words}' for name, words, count in parts)
 
 
-def backlog(first, last):
+def backlog(first, last, note, running, start):
     """A bar of the whole list over all runs, since one job often ends with the instance."""
-    note, running = noted_progress()
     if not note:
         return ""
     total, left, state = note["total"], note["left"], note.get("state")
@@ -502,7 +536,7 @@ def backlog(first, last):
     elif state == "ended":
         now = status("warning", f"The latest job ended early {ago} ago: {note.get('message')}")
     else:
-        now = status("warning", f"The latest job stopped {ago} ago without finishing") + f" To go on: {START_WAYBACK}"
+        now = status("warning", f"The latest job stopped {ago} ago without finishing") + f" To go on: {start}"
     body = (f'<section><h2>The whole list, over all runs</h2><p><b>{percent(note)}</b> done: {total - left:,} of {total:,} addresses have an answer</p>'
             + bar(parts, total, f"{percent(note)} done") + f'<i></i>{left:,} left</p><p>{now}</p>')
     if running and note.get("collecting") is True:
@@ -513,12 +547,17 @@ def backlog(first, last):
 
 
 def wayback(archive, _query):
-    first, last, latest = submissions()
-    running = noted_progress()[1]
+    return wayback_page(submissions(), noted_progress(), START_WAYBACK)
+
+
+def wayback_page(record, progress, start):
+    first, last, latest = record.first, record.last, record.latest
+    note, running = progress
+    body = hero(record) + backlog(first, last, note, running, start)
     if not last:
-        return "Wayback Machine", hero(first) + backlog(first, last) + f'<section><p class="soft">Nothing was submitted yet: {START_WAYBACK}</p></section>', running
+        return "Wayback Machine", body + f'<section><p class="soft">Nothing was submitted yet: {start}</p></section>', running
     states = Counter(line.get("status") for url, line in last.items() if url not in first)
-    body = hero(first) + backlog(first, last) + tiles([("Had an older copy, now a new one", f"{states['saved']:,}"), ("Were already there", f"{states['already_there']:,}"),
+    body += tiles([("Had an older copy, now a new one", f"{states['saved']:,}"), ("Were already there", f"{states['already_there']:,}"),
                                 ("Sent or to try again", f"{states['sent'] + states['try_again']:,}"), ("Could not be saved", f"{states['failed']:,}")])
 
     def words(value):
@@ -543,14 +582,18 @@ def pace_of(seconds):
 
 
 # ---------------------------------------------------------------- pages. Each returns (title, HTML, refresh or not)
+def overview_wayback(archive, record, note):
+    progress = f"{percent(note)} of the list is done. " if note else ""
+    return hero(record).replace("</section>", f'<p>{progress}<a href="{archive.link("/wayback")}">By category</a></p></section>')
+
+
 def overview(archive, _query):
     found = pulls(archive.root)
     total = sum(entry["size"] for entry in archive.entries if isinstance(entry.get("size"), int))
     body = tiles([("Files saved", len(archive.entries)), ("Their size", size(total)), ("Pulls", len(found)), *host_tiles()])
-    note, _ = noted_progress()
-    progress = f"{percent(note)} of the list is done. " if note else ""
-    if added := submissions()[0]:
-        body = hero(added).replace("</section>", f'<p>{progress}<a href="{archive.link("/wayback")}">By category</a></p></section>') + body
+    record = submissions()
+    if record.first or record.known or record.unknown:
+        body = overview_wayback(archive, record, noted_progress()[0]) + body
     body += f"<section><h2>Latest pulls</h2>{pull_rows(archive, found[-5:])}</section>"
     departments = {}
     for entry in archive.entries:
@@ -1207,6 +1250,10 @@ def render(path, query):
         code = 200
     except Refused as problem:
         archive, title, body, refresh, code = None, "Not found", f"<section><p>{esc(problem)}</p></section>", False, 404
+    return code, layout(path, query, archive, title, body, refresh)
+
+
+def layout(path, query, archive, title, body, refresh):
     tag = archive.tag if archive else ""
     link = archive.link if archive else (lambda target: target)
     menu = "".join(f'<a href="{link(target)}"{" aria-current=page" if target == path else ""}>{name}</a>' for target, name in (("/", "Overview"), ("/live", "Live"), ("/pulls", "Pulls"), ("/files", "Files"), ("/wayback", "Wayback Machine")) if target in PAGES)
@@ -1217,7 +1264,7 @@ def render(path, query):
     again = '<meta http-equiv="refresh" content="10">' if refresh and not held_still else ""
     live = ("" if not refresh else f'<p class="soft">This page is held still. <a href="{other}">Update it every 10 seconds</a></p>' if held_still
             else f'<p class="soft">This page updates itself every 10 seconds. <a href="{other}">Hold it still</a></p>')
-    return code, (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">{again}<title>{title} · Police archive</title>'
+    return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">{again}<title>{title} · Police archive</title>'
                   f'<link rel="stylesheet" href="/style.css"></head><body><header><div><nav><b>Police archive</b>{menu}</nav></div></header><main>{aside}<h1>{title}</h1>{live}{body}'
                   f'<p class="soft">View only. As of {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC.</p></main></body></html>')
 
@@ -1232,18 +1279,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(403, "text/plain", b"use http://localhost\n")
         address = urlsplit(self.path)
         query = {key: values[-1] for key, values in parse_qs(address.query).items()}
-        if address.path == "/style.css":
-            return self.answer(200, "text/css", CSS.encode())
-        if address.path == "/download":
-            return self.download(query)
-        try:
-            code, page = render(address.path, query)
-        except Exception as problem:   # such as a manifest in an unexpected form. The page says so, and the server goes on.
-            print(f"{address.path}: {type(problem).__name__}", file=sys.stderr, flush=True)
-            code, page = 500, "<!DOCTYPE html><title>Error</title><p>This page could not be built. See: sudo journalctl -u archival-dashboard"
-        self.answer(code, "text/html; charset=utf-8", page.encode("utf-8", "replace"))
+        self.serve(address.path, query)
 
     do_HEAD = do_GET
+
+    def serve(self, path, query):
+        if path == "/style.css":
+            return self.answer(200, "text/css", CSS.encode())
+        if path == "/download":
+            return self.download(query)
+        try:
+            code, page = render(path, query)
+        except Exception as problem:   # such as a manifest in an unexpected form. The page says so, and the server goes on.
+            print(f"{path}: {type(problem).__name__}", file=sys.stderr, flush=True)
+            code, page = 500, "<!DOCTYPE html><title>Error</title><p>This page could not be built. See: sudo journalctl -u archival-dashboard"
+        self.answer(code, "text/html; charset=utf-8", page.encode("utf-8", "replace"))
 
     def head(self, code, kind, length, **more):
         self.send_response(code)
@@ -1278,8 +1328,8 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     """Uses a socket that is open already: archival-dashboard.service may not open any, and the usual constructor would try."""
 
-    def __init__(self, listener):
-        BaseServer.__init__(self, listener.getsockname(), Handler)
+    def __init__(self, listener, handler=Handler):
+        BaseServer.__init__(self, listener.getsockname(), handler)
         self.socket = listener
 
 

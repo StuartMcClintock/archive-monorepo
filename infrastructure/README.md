@@ -297,6 +297,12 @@ how much is queued. It updates itself every 10 seconds. Choose a department to f
 what did not work. The agent's reasons come from a fixed list: free text of a model is never logged. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.
 Pages have no scripts, and show text only. **An original that you download is a file from a website**, so open it with care. Curriculum is not in it yet.
 
+If you submit to the Wayback Machine from your Mac, use the same `./infra dashboard` command. When it connects, it checks
+that the Mac's record starts with the entire instance record by comparing the size and SHA-256 of that part. If the Mac has
+continued the record, the overview and Wayback Machine page read it on each refresh. The Mac serves those changes on
+the usual local port and uses a second loopback port for the tunnel. Nothing is uploaded. If the check fails, the command
+reports that it is showing the instance alone. With the instance off, use `./infra wayback show` for the Mac's record.
+
 Archived originals are untrusted, even after a clean virus scan. In a terminal on the instance, look at them as text:
 
 ```sh
