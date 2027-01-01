@@ -115,6 +115,25 @@ The ceiling is `run.max_workers`.
 
 An organization can also cap effort in Claude Code. The application cannot see that.
 
+## Comparing models and effort levels
+
+To see whether a stronger setting finds more, collect the same few departments once with each:
+
+```sh
+docker compose run --rm collector collect --live --mode backfill --workers 8 \
+  --department <id> --department <id> \
+  --compare <model-id>:medium --compare <model-id>:high --compare <model-id>:medium
+```
+
+- Each setting starts with an empty archive of its own, in `comparisons/<time>/` below the archive, so none profits from what
+  was found before. The real archive, its memory, the dashboard and the Wayback list do not change.
+- The settings run one after another, and cost as much as that many normal runs. Model answers vary, so name one setting twice:
+  the difference between its two runs is chance.
+- `report.md` has the numbers and is printed at the end. It counts what the model chose, **not whether that was right**. Judge
+  that with `differences.jsonl`, which has every address that not all settings chose, or not as the same kind.
+- After a plan limit that ends the run, or a stop of the computer, the report covers the settings that ended. There is no resuming.
+- The folder counts toward `storage.max_total_bytes`. Delete it when you have decided.
+
 ## Isolation
 
 Each combination has its own broker container, which holds one key or login. Provider and backend are
