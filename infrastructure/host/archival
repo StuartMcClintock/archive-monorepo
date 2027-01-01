@@ -6,6 +6,7 @@ Nothing here contacts a source website except "archival collect", "scout", "find
 """
 import argparse
 import getpass
+import gzip
 import hashlib
 import json
 import os
@@ -22,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/usr/local/lib/archival")
 import archive_data  # noqa: E402
-from host_core import (PROJECTS, Refused, check_members, compose_problems, configured_profile, container_problems, current_limit, extend, external_images, parse_duration, parse_models,  # noqa: E402
+from host_core import (PROJECTS, Refused, check_members, compose_problems, configured_profile, container_problems, current_limit, extend, external_images, merge_departments, parse_duration, parse_models,  # noqa: E402
                        parse_settings, printable, readiness)
 
 CONFIG = Path("/etc/archival")
@@ -37,6 +38,7 @@ THEN_STOP = Path("/run/archival/then-stop")   # In /run too, so it is forgotten 
 IDLE_SECONDS = 300   # Without a job before the instance stops, so that you can start another one.
 CLEAN = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8", "COMPOSE_PARALLEL_LIMIT": "1"}
 MIB = 1024 * 1024
+MAX_LIST_BYTES = 50 * MIB   # of departments, unpacked. All of the United States is about 3 MiB.
 LIVE_PHRASE = "I-AM-AUTHORIZED-TO-COLLECT"   # police-archival/src/police_archive/security/preflight.py
 OWNERS = {"curriculum": 10100, "police": 10005}   # who may read the project's secret files
 
@@ -130,22 +132,69 @@ def check_policy(project, release):
 
 
 # ---------------------------------------------------------------- deployment
+def _received(sha256, parts, name):
+    """A file that arrived in parts from the Mac, put together and checked."""
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise Refused("invalid commit or checksum")
+    incoming = INCOMING / sha256
+    found = sorted(incoming.glob("*.part"))
+    if len(found) != parts:
+        raise Refused(f"{len(found)} of {parts} parts arrived. Send it again")
+    with open(incoming / name, "wb") as stream:
+        subprocess.run(["base64", "--decode"], env=CLEAN, input=b"".join(part.read_bytes() for part in found), stdout=stream, check=True)
+    if hashlib.sha256((incoming / name).read_bytes()).hexdigest() != sha256:
+        raise Refused("the checksum does not match. Nothing was installed")
+    return incoming / name
+
+
+def add_departments(args):
+    """Add departments that ./infra send-departments has sent to the approved list. Removes and changes none."""
+    need_volume()
+    if args.project != "police":
+        raise Refused("only police has a list of departments")
+    if read_state("built-police").get("commit") != current_release("police").name:
+        raise Refused("the current release is not built. On your Mac: ./infra update police")
+    if containers("police", jobs=True):
+        raise Refused("a job of police is running. Wait until it ends, or: sudo archival stop-jobs")
+    packed = _received(args.sha256, args.parts, "departments.gz")
+    with gzip.open(packed) as stream:
+        sent = stream.read(MAX_LIST_BYTES + 1)
+    if len(sent) > MAX_LIST_BYTES:
+        raise Refused("the list is too large")
+    target = DATA / "police/config/departments.yaml"
+    old = target.read_text()
+    text, added, known = merge_departments(old, sent.decode())
+    if added:
+        check_policy("police", current_release("police"))
+        candidate = target.with_name("departments.new.yaml")
+        candidate.write_text(text)
+        candidate.chmod(0o644)
+        # The application's own check, in its container without a network to websites: addresses, kinds and doubles.
+        done = compose("police", "--profile", "*", "run", "--rm", "-T", "--no-deps", "--volume", f"{candidate}:/candidate.yaml:ro",
+                       "collector", "validate-config", "--config", "/candidate.yaml", check=False)
+        if done.returncode or f"valid: {added + known} department(s)" not in done.stdout:
+            candidate.unlink()
+            raise Refused(f"the list was not changed, because the application refuses the new one: {printable(done.stdout + done.stderr).strip()[-1500:]}")
+        target.with_name("departments.previous.yaml").write_text(old)
+        candidate.replace(target)
+    shutil.rmtree(packed.parent)
+    if added and _is_running("gateway", [item["Names"] for item in containers("police")]):   # It reads the list only when it starts.
+        compose("police", "restart", "gateway")
+        time.sleep(15)   # It reads thousands of departments in a few seconds, and ends if it cannot.
+        if not any(item["Status"].startswith("Up") for item in containers("police") if _label(item, "service") == "gateway"):
+            raise Refused("the list is in place, but the gateway does not run with it: sudo archival logs police --services")
+    print(f"added {added} departments. The list has {added + known} now" + ("" if not added else ". The one before is departments.previous.yaml, beside it"))
+
+
 def install_release(args):
     """Unpack a release that ./infra deploy has sent, and check it. Runs no application."""
     need_volume()
-    if not re.fullmatch(r"[0-9a-f]{40}", args.commit) or not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise Refused("invalid commit or checksum")
-    project, incoming = args.project, INCOMING / args.sha256
+    project = args.project
     if containers(project):
         raise Refused(f"{project} is running. End it first: ./infra down {project}")
-    parts = sorted(incoming.glob("*.part"))
-    if len(parts) != args.parts:
-        raise Refused(f"{len(parts)} of {args.parts} parts arrived. Deploy again")
-    archive = incoming / "release.tar.gz"
-    with open(archive, "wb") as stream:
-        subprocess.run(["base64", "--decode"], env=CLEAN, input=b"".join(part.read_bytes() for part in parts), stdout=stream, check=True)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != args.sha256:
-        raise Refused("the checksum of the release does not match. Nothing was installed")
+    archive = _received(args.sha256, args.parts, "release.tar.gz")
 
     target = RELEASES / project / args.commit
     with tarfile.open(archive, "r:gz") as tar:
@@ -172,7 +221,7 @@ def install_release(args):
             break
     shutil.rmtree(target, ignore_errors=True)
     unpacked.rename(target)
-    shutil.rmtree(incoming)
+    shutil.rmtree(archive.parent)
 
     if project == "police":
         _police_examples(target)
@@ -974,6 +1023,9 @@ def main():
     for option in ("--commit", "--sha256"):
         install.add_argument(option, required=True)
     install.add_argument("--parts", type=int, required=True)
+    sent = add("add-departments", add_departments)
+    sent.add_argument("--sha256", required=True)
+    sent.add_argument("--parts", type=int, required=True)
     add("build", build).add_argument("service", nargs="*", help="more services, such as a CLI backend")
     add("disk-guard", disk_guard, project=False, help="used by a timer")
     own, separator, passed_on = _split(sys.argv[1:])

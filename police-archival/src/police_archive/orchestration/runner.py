@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from police_archive.config import Configuration, Department, Mode
-from police_archive.models import Category, DepartmentResult, OutcomeStatus
+from police_archive.models import Category, OutcomeStatus
 from police_archive.orchestration.job import Dependencies, JobContext, JobReport, run_department
 from police_archive.orchestration.slots import Place, Slots
 from police_archive.storage.index import ArchiveIndex
@@ -27,6 +27,7 @@ from police_archive.util import (
 )
 
 INDEX_NAME = "archive-index.sqlite"
+MAX_GAPS = 100  # Of one department, in the summary.
 
 
 class RunLockedError(Exception):
@@ -136,48 +137,56 @@ async def run_collection(
 
 async def _run_pool(
     context: JobContext, departments: list[Department], workers: int
-) -> list[tuple[str, JobReport | str]]:
+) -> dict[str, dict[str, Any]]:
+    """What the summary says of each department. The whole result is in its own file, and would fill
+    the memory when thousands of departments wait for the end of a run."""
     slots = Slots(workers)
 
-    async def guarded(department: Department) -> tuple[str, JobReport | str]:
+    async def guarded(department: Department) -> tuple[str, dict[str, Any]]:
         # With work limits, the time limit of a department goes on while it waits to come back.
         async with Place(slots, may_leave=context.no_limits) as place:
             try:
-                return department.id, await run_department(context, department, place)
+                return department.id, _brief(await run_department(context, department, place))
             except Exception as exc:  # Setup or finalization failed, for example a bad manifest.
-                return department.id, type(exc).__name__
+                return department.id, _brief(type(exc).__name__)
 
-    return list(await asyncio.gather(*(guarded(department) for department in departments)))
+    return dict(await asyncio.gather(*(guarded(department) for department in departments)))
 
 
-def _summarize(reports: list[tuple[str, JobReport | str]]) -> dict[str, Any]:
+def _brief(report: JobReport | str) -> dict[str, Any]:
+    if isinstance(report, str):
+        return {
+            "status": "failed",
+            "stop_reason": "finalization_error",
+            "error": report,
+            "counts": {},
+            "observed_periods": [],
+            "coverage_by_category": {},
+            "coverage_status": "unknown",
+            "known_gaps": ["the department job did not finalize"],
+            "pending_domains": [],
+            "handoff": None,
+        }
+    found = report.result.model_dump(
+        mode="json",
+        include={
+            "status", "stop_reason", "error", "counts", "observed_periods",
+            "coverage_by_category",
+            "coverage_status", "known_gaps", "pending_domains", "usage",
+        },
+    )
+    # A few departments have hundreds of gaps, which are also in the result file.
+    gaps = found["known_gaps"]
+    if len(gaps) > MAX_GAPS:  # Single files come first, and what they add up to last.
+        rest = f"and {len(gaps) - MAX_GAPS} more in the department result file"
+        gaps[MAX_GAPS // 2 : -MAX_GAPS // 2] = [rest]
+    return found | {"handoff": report.handoff, "handoff_error": report.handoff_error}
+
+
+def _summarize(departments: dict[str, dict[str, Any]]) -> dict[str, Any]:
     totals: Counter[str] = Counter()
-    departments: dict[str, Any] = {}
-    for department_id, report in reports:
-        if isinstance(report, str):
-            departments[department_id] = {
-                "status": "failed",
-                "stop_reason": "finalization_error",
-                "error": report,
-                "counts": {},
-                "observed_periods": [],
-                "coverage_by_category": {},
-                "coverage_status": "unknown",
-                "known_gaps": ["the department job did not finalize"],
-                "pending_domains": [],
-                "handoff": None,
-            }
-            continue
-        result: DepartmentResult = report.result
-        totals.update(result.counts)
-        departments[department_id] = result.model_dump(
-            mode="json",
-            include={
-                "status", "stop_reason", "error", "counts", "observed_periods",
-                "coverage_by_category",
-                "coverage_status", "known_gaps", "pending_domains", "usage",
-            },
-        ) | {"handoff": report.handoff, "handoff_error": report.handoff_error}
+    for found in departments.values():
+        totals.update(found["counts"])
     return {
         "status": "finished",
         "finished_at": iso(),

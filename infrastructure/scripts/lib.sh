@@ -210,9 +210,24 @@ archival() {   # <time limit> <command> [arguments]: run /usr/local/sbin/archiva
 }
 
 # ---------------------------------------------------------------- releases
+send_parts() {   # <name> <file>. Sends a file in many short commands. The instance checks it with the checksum. Sets SHA256 and PARTS.
+    local file result sent=0 code
+    [[ $POLL == 0 ]] || local POLL=1
+    mkdir -p "$WORK/$1"
+    result=$(core artifact "$InstanceId" "$2" "$WORK/$1")
+    read -r SHA256 PARTS <<<"$result"
+    say "sending $1: ${3:+$3, }SHA-256 $SHA256, $PARTS parts"
+    for file in "$WORK/$1"/part-*.json; do
+        result=$(aws_call ssm send-command --cli-input-json "file://$file")
+        wait_for_command "$(core get Command.CommandId <<<"$result")" "send $1" 60 >/dev/null || { code=$?; [[ ! -t 1 ]] || say ""; return "$code"; }
+        sent=$((sent + 1))
+        [[ ! -t 1 ]] || printf '\r  %s of %s parts sent' "$sent" "$PARTS"   # One line that counts, only in a terminal.
+    done
+    [[ ! -t 1 ]] || say ""
+}
+
 send_artifact() {   # <curriculum|police|host> <commit or branch>. Sets COMMIT, SHA256 and PARTS.
-    local project=$1 files result file paths sent=0 code
-    [[ $POLL == 0 ]] || local POLL=1   # many short commands
+    local project=$1 files paths
     COMMIT=$(git -C "$REPOSITORY" rev-parse --verify --quiet "$2^{commit}") || die "$2 is not a commit in this repository"
     case $project in
         curriculum) paths=(curriculum-archival images infrastructure/compose) ;;
@@ -227,17 +242,7 @@ send_artifact() {   # <curriculum|police|host> <commit or branch>. Sets COMMIT, 
     if [[ -n $(git -C "$REPOSITORY" status --porcelain -- "${paths[@]}") ]]; then
         note "note: uncommitted changes in ${paths[*]} are not included"
     fi
-    mkdir -p "$WORK/$project"
-    result=$(core artifact "$InstanceId" "$WORK/$project.tar.gz" "$WORK/$project")
-    read -r SHA256 PARTS <<<"$result"
-    say "sending $project: commit ${COMMIT:0:12}, $files files, SHA-256 $SHA256, $PARTS parts"
-    for file in "$WORK/$project"/part-*.json; do
-        result=$(aws_call ssm send-command --cli-input-json "file://$file")
-        wait_for_command "$(core get Command.CommandId <<<"$result")" "send $project" 60 >/dev/null || { code=$?; [[ ! -t 1 ]] || say ""; return "$code"; }
-        sent=$((sent + 1))
-        [[ ! -t 1 ]] || printf '\r  %s of %s parts sent' "$sent" "$PARTS"   # One line that counts, only in a terminal.
-    done
-    [[ ! -t 1 ]] || say ""
+    send_parts "$project" "$WORK/$project.tar.gz" "commit ${COMMIT:0:12}, $files files"
 }
 
 check_release() {   # <commit or branch>. Sets RELEASE.

@@ -83,6 +83,25 @@ def extend(extended, minutes, uptime, settings):
     return wanted
 
 
+def merge_departments(old, sent):
+    """The list with the departments of `sent` that it does not have yet behind its own, how many those are, and how many it had."""
+    lists = []
+    for text, where in ((old, "the list on the instance"), (sent, "the list that was sent")):
+        head, found, body = text.partition("\ndepartments:\n")
+        entries = re.split(r"(?m)^(?=  - id: )", body)
+        ids = [match.group(1) for entry in entries[1:] if (match := re.match(r"  - id: [\"']?([a-z0-9-]+)[\"']?\n", entry))]
+        if not found or not re.search(r"(?m)^schema_version: 1$", head) or len(ids) != len(entries) - 1 or not ids:
+            raise Refused(f"{where} does not have the expected form: schema_version 1, then departments as the last part, each from '  - id:'")
+        if re.search(r"(?m)^[^\s#]", body):
+            raise Refused(f"{where} has something after its departments")
+        if len(set(ids)) != len(ids):
+            raise Refused(f"{where} has a department twice")
+        lists.append(dict(zip(ids, entries[1:])))
+    had, new = lists
+    added = [entry.rstrip("\n") + "\n" for name, entry in new.items() if name not in had]
+    return old.rstrip("\n") + "\n" + "".join(added), len(added), len(had)
+
+
 def parse_settings(text):
     """KEY=value lines, as written by bootstrap. Whole numbers become integers."""
     values = {}
