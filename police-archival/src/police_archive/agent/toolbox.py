@@ -147,7 +147,9 @@ class Toolbox:
         if link.status == NEW:
             link.status = "opened"
         self._note_archived(page.link_ids, saved)
-        self._acquirer.log.write("page", url=fetched.final_url, count=len(page.link_ids))
+        self._acquirer.log.write(
+            "page", url=fetched.final_url, count=len(page.link_ids), waited=fetched.waited
+        )
         self._log_noted()
         return page.id, parsed
 

@@ -93,6 +93,7 @@ class GatewayResponse:
     content_length: int | None = None
     etag: str | None = None
     last_modified: str | None = None
+    waited: float = 0.0  # Seconds until the browser had a free tab, redirects included.
     body: AsyncIterator[bytes] = field(default_factory=lambda: _empty())
 
 
@@ -145,6 +146,7 @@ class GatewayCore:
         )
         hosts = department.allowed_hosts
         redirects: list[str] = []
+        waited = 0.0
         try:
             current = check_allowed(request.url, hosts)
             while True:
@@ -162,10 +164,13 @@ class GatewayCore:
                         render=request.kind == "page",
                     ) as response,
                 ):
+                    waited += response.waited
                     if response.status in _REDIRECTS:
                         next_url = self._redirect_target(current, response, hosts)
                     else:
-                        yield self._accept(response, current, redirects, size_limit)
+                        accepted = self._accept(response, current, redirects, size_limit)
+                        accepted.waited = waited
+                        yield accepted
                 if next_url is None:
                     return
                 redirects.append(current)

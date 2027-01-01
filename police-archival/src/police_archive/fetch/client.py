@@ -47,6 +47,7 @@ class Fetched:
     content_length: int | None = None
     etag: str | None = None
     last_modified: str | None = None
+    waited: float = 0.0  # Seconds until the browser had a free tab.
 
 
 class Fetcher(Protocol):

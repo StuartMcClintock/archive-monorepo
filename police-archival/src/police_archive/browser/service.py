@@ -19,12 +19,13 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from police_archive.browser.cdp import BrowserError
-from police_archive.browser.chromium import Chromium
+from police_archive.browser.chromium import TABS, Chromium
 from police_archive.models import Strict
 from police_archive.security.preflight import container_problems, direct_route_problems
 
 META_HEADER = "x-browser-meta"
 PORT = 8083
+MAX_TABS = 12  # As many as the limits in compose.yaml allow for.
 
 
 class OpenRequest(Strict):
@@ -69,7 +70,9 @@ class OpenResponse(Response):
                 timeout=wanted.timeout,
                 conditions=wanted.conditions,
             ) as opened:
-                meta = json.dumps({"status": opened.status, "headers": opened.headers}).encode()
+                meta = json.dumps(
+                    {"status": opened.status, "headers": opened.headers, "waited": opened.waited}
+                ).encode()
                 headers = [(META_HEADER.encode(), base64.b64encode(meta))]
                 await send({"type": "http.response.start", "status": 200, "headers": headers})
                 started = True
@@ -117,10 +120,23 @@ def create_app(chromium: Chromium) -> Starlette:
     )
 
 
+def tabs_from(text: str) -> int:
+    """BROWSER_TABS: how many addresses are open at once."""
+    if not text:
+        return TABS
+    if not (text.isascii() and text.isdigit() and 1 <= int(text) <= MAX_TABS):
+        raise ValueError(f"BROWSER_TABS must be a number from 1 to {MAX_TABS}")
+    return int(text)
+
+
 def main() -> None:
     if problems := container_problems() + direct_route_problems():
         sys.exit(f"browser refused to start: {'; '.join(problems)}")
-    chromium = Chromium(os.environ["CHROMIUM"], os.environ["SITE_PROXY"])
+    try:
+        tabs = tabs_from(os.environ.get("BROWSER_TABS", ""))
+    except ValueError as exc:
+        sys.exit(f"browser refused to start: {exc}")
+    chromium = Chromium(os.environ["CHROMIUM"], os.environ["SITE_PROXY"], tabs=tabs)
     uvicorn.run(
         create_app(chromium), host="0.0.0.0", port=PORT, access_log=False, server_header=False
     )

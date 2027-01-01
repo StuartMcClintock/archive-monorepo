@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import os
 from collections import Counter
 from collections.abc import Collection, Iterator
@@ -125,7 +126,9 @@ async def run_collection(
                 reports = await _run_pool(context, departments, count)
         finally:
             index.close()
-        summary = header | _summarize(reports) | {"llm": dependencies.model.report()}
+        summary = header | _summarize(reports) | {
+            "browser": _browser_waits(run_dir / "logs"), "llm": dependencies.model.report()
+        }
         atomic_write_text(run_dir / "summary.md", render_markdown(summary))
         atomic_write_json(run_dir / "summary.json", summary)
         return summary
@@ -187,6 +190,29 @@ def _summarize(reports: list[tuple[str, JobReport | str]]) -> dict[str, Any]:
     }
 
 
+def _browser_waits(logs: Path) -> dict[str, Any]:
+    """Whether the browser kept up with the workers: how long pages waited for a free tab.
+
+    A page that waited too long fails as a timeout, and then only counts there.
+    """
+    waits: list[float] = []
+    timeouts = 0
+    for path in logs.glob("*.jsonl"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            if event["event"] == "page" and "waited" in event:
+                waits.append(event["waited"])
+            timeouts += event["event"] == "resource" and event.get("code") == "timeout"
+    waits.sort()
+    return {
+        "pages": len(waits),
+        "median_wait_seconds": waits[len(waits) // 2] if waits else None,
+        "wait_seconds_of_19_in_20": waits[len(waits) * 19 // 20] if waits else None,
+        "longest_wait_seconds": waits[-1] if waits else None,
+        "timeouts": timeouts,
+    }
+
+
 def _escape(text: object) -> str:
     """Labels come from websites: keep them from forming links, images or HTML in a viewer."""
     escaped = str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -242,6 +268,15 @@ def render_markdown(summary: dict[str, Any]) -> str:
         "| --- | ---: |",
     ]
     lines += [f"| {name.replace('_', ' ')} | {n} |" for name, n in summary["totals"].items()]
+    browser = summary["browser"]
+    if browser["pages"]:
+        lines += [
+            "",
+            f"- Waiting for a free browser tab, {browser['pages']} pages: half at most "
+            f"{browser['median_wait_seconds']} s, 19 of 20 at most "
+            f"{browser['wait_seconds_of_19_in_20']} s, longest {browser['longest_wait_seconds']} s",
+            f"- Pages and files that failed as a timeout: {browser['timeouts']}",
+        ]
     lines += _render_llm(summary["llm"])
     for department_id, item in summary["departments"].items():
         lines += ["", f"## {department_id}", "", f"- Status: {item['status']}"]

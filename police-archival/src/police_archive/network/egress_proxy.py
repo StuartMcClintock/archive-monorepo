@@ -23,7 +23,7 @@ ALLOWED_HOSTS = {
     "anthropic": frozenset({"api.anthropic.com", "platform.claude.com", "claude.ai"}),
 }
 MAX_HEADER_BYTES = 8_192
-MAX_CONNECTIONS = 32
+MAX_CONNECTIONS = 128  # For all tabs of the browser, or for a model CLI process per worker.
 HEADER_TIMEOUT = 10.0
 IDLE_TIMEOUT = 900.0
 

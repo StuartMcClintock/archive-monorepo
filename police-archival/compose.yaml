@@ -46,7 +46,7 @@ x-llm-api: &llm-api
 x-llm-cli: &llm-cli
   <<: *hardening
   user: "10006:10006"
-  pids_limit: 512  # Counts threads. Each request is a process with about 15, and --workers allows 8.
+  pids_limit: 512  # Counts threads. Each request is a process with about 15, and --workers allows 24.
   mem_limit: 2g
   memswap_limit: 2g
   tmpfs: ["/tmp:size=512m,mode=1777,noexec,nosuid,nodev"]
@@ -77,13 +77,15 @@ services:
     user: "10009:10009"
     # Docker's default profile stops Chromium from building its own sandbox. This one permits that and little else.
     security_opt: ["no-new-privileges:true", "seccomp:./docker/seccomp-chromium.json"]
-    pids_limit: 600
+    pids_limit: 1500  # Counts threads. With 4 tabs, 323 were in use at most.
     mem_limit: 1536m
     memswap_limit: 1536m
     shm_size: 256m
     ulimits: {core: 0, nofile: 8192}
     tmpfs: ["/tmp:size=512m,mode=1777,noexec,nosuid,nodev"]
-    environment: {SITE_PROXY: "http://site-proxy:8082"}
+    environment:
+      SITE_PROXY: http://site-proxy:8082
+      BROWSER_TABS: ${BROWSER_TABS:-4}  # Addresses open at once, up to 12. Each needs processor time and memory.
     networks: [browse_internal]
     healthcheck:  # Runs a script in a page, which fails if Chromium cannot build its sandbox.
       test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/healthz', timeout=25)"]

@@ -40,7 +40,7 @@ FLAGS = (
 )
 SKIPPED = ("Image", "Media", "Font")
 HTML_TYPES = ("text/html", "application/xhtml+xml")
-MAX_TABS = 4
+TABS = 4
 MAX_RELOADS = 3
 MAX_HTML_CHARACTERS = 20_000_000
 SETTLE_SECONDS = 8.0
@@ -56,6 +56,7 @@ class Opened:
     status: int
     headers: dict[str, str]  # Lowercase names; the first value wins for duplicates.
     body: AsyncIterator[bytes]
+    waited: float  # Seconds until a tab was free. Shows whether the browser keeps up.
 
 
 @dataclass
@@ -66,14 +67,16 @@ class _Answer:
 
 
 class Chromium:
-    def __init__(self, program: str, proxy: str, extra_flags: Sequence[str] = ()) -> None:
+    def __init__(
+        self, program: str, proxy: str, extra_flags: Sequence[str] = (), tabs: int = TABS
+    ) -> None:
         self._program = program
         self._flags = (*FLAGS, f"--proxy-server={proxy}", *extra_flags)
         self._connection: Connection | None = None
         self._contexts: dict[str, str] = {}
         self._user_agent = ""
         self._starting = asyncio.Lock()
-        self._tabs = asyncio.Semaphore(MAX_TABS)
+        self._tabs = asyncio.Semaphore(tabs)
 
     async def _running(self) -> Connection:
         """Start Chromium if it is not running, for example after a crash."""
@@ -99,7 +102,7 @@ class Chromium:
     async def check(self) -> str:
         """Run a script in a new tab. This fails if Chromium cannot build its sandbox."""
         connection = await self._running()
-        async with self._tab(connection, "") as (_, session):
+        async with self._tab(connection, "") as (_, session, _):
             result = await connection.send(
                 "Runtime.evaluate", {"expression": "6 * 7", "returnByValue": True}, session
             )
@@ -121,8 +124,13 @@ class Chromium:
         return self._contexts[host]
 
     @asynccontextmanager
-    async def _tab(self, connection: Connection, host: str) -> AsyncIterator[tuple[str, str]]:
+    async def _tab(
+        self, connection: Connection, host: str
+    ) -> AsyncIterator[tuple[str, str, float]]:
+        loop = asyncio.get_running_loop()
+        asked = loop.time()
         async with self._tabs:
+            waited = loop.time() - asked
             context = await self._context(connection, host)
             target = (
                 await connection.send(
@@ -136,7 +144,7 @@ class Chromium:
                         "Target.attachToTarget", {"targetId": target, "flatten": True}
                     )
                 )["sessionId"]
-                yield target, session
+                yield target, session, waited
             finally:
                 connection.forget(session)
                 with contextlib.suppress(BrowserError):
@@ -154,7 +162,8 @@ class Chromium:
     ) -> AsyncIterator[Opened]:
         """`timeout` covers everything up to the first byte of the body."""
         connection = await self._running()
-        async with self._tab(connection, urlsplit(url).hostname or "") as (target, session):
+        host = urlsplit(url).hostname or ""
+        async with self._tab(connection, host) as (target, session, waited):
             visit = _Visit(connection, target, session, url, render, conditions or {})
             try:
                 try:
@@ -162,7 +171,7 @@ class Chromium:
                         answer = await visit.start(f"{self._user_agent} {name}", timeout)
                 except TimeoutError as exc:
                     raise BrowserError("timeout", "the website did not answer in time") from exc
-                yield Opened(answer.status, answer.headers, visit.body(answer))
+                yield Opened(answer.status, answer.headers, visit.body(answer), waited)
             finally:
                 await visit.end()
 

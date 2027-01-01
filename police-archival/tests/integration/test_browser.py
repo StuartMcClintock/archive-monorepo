@@ -21,7 +21,7 @@ import httpcore
 import uvicorn
 
 from police_archive.browser.chromium import Chromium
-from police_archive.browser.service import create_app
+from police_archive.browser.service import create_app, tabs_from
 from police_archive.config import Configuration, Department, Limits, Settings
 from police_archive.gateway.browser import BrowserUpstream
 from police_archive.gateway.core import FetchRequest, GatewayCore, GatewayError
@@ -46,6 +46,7 @@ class Site:
     def __init__(self) -> None:
         self.requests: list[tuple[str, dict[str, str]]] = []
         self.hosts: list[str] = []
+        self.open = self.most = 0  # Slow pages at the same time.
 
     def paths(self) -> list[str]:
         return [path for path, _ in self.requests]
@@ -85,6 +86,10 @@ class Site:
         if path == "/reload":
             script = b"<script>if (!document.cookie) {document.cookie='a=1'; location.reload()}"
             return 200, html, script + b" else document.write('second visit')</script>"
+        if path.startswith("/slow/"):
+            script = b"<p>soon<script>fetch('/wait' + location.pathname).then(() => {"
+            script += b"document.querySelector('p').textContent = 'done'})</script>"
+            return 200, html, script
         if path == "/refused":
             return 403, html, b"<script>fetch('/ran-anyway')</script>"
         return 404, html, b"nothing"
@@ -95,6 +100,11 @@ class Site:
             path = head[0].split(" ")[1]
             headers = {k.lower(): v for k, _, v in (line.partition(": ") for line in head[1:] if line)}
             self.requests.append((path, headers))
+            if path.startswith("/wait/"):
+                self.open += 1
+                self.most = max(self.most, self.open)
+                await asyncio.sleep(1)
+                self.open -= 1
             status, answer, body = self.reply(path, headers)
             answer = {"connection": "close"} | answer
             if "transfer-encoding" not in answer:
@@ -222,6 +232,23 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((error.code, error.upstream_status), ("http_error", 403))
         self.assertEqual(self.site.paths(), ["/robots.txt", "/refused"])
 
+    async def test_pages_wait_for_a_free_tab(self) -> None:
+        async def waits(tabs: int) -> list[float]:
+            self.site.most = 0
+            self.chromium._tabs = asyncio.Semaphore(tabs)
+            found = await asyncio.gather(*(self.get(f"/slow/{n}", "page") for n in range(12)))
+            self.assertTrue(all(b"done" in body for _, body in found))
+            return sorted(response.waited for response, _ in found)
+
+        await self.get("/logs", "page")  # Chromium and robots.txt are ready.
+        few = await waits(4)
+        self.assertEqual(self.site.most, 4)
+        self.assertLess(few[3], 0.5)
+        self.assertGreater(few[4], 1)
+        self.assertGreater(few[-1], 2)
+        # All at once. Chromium itself opens at most six connections to one website.
+        self.assertLess((await waits(12))[-1], 0.5)
+
     async def test_chromium_is_started_again_after_a_crash(self) -> None:
         await self.get("/logs", "page")
         connection = self.chromium._connection
@@ -230,6 +257,14 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.5)
         self.assertIn("Chrome/", await self.chromium.check())
         self.assertIn(b"q1.pdf", (await self.get("/logs", "page"))[1])
+
+
+class TabsTests(unittest.TestCase):
+    def test_the_setting(self) -> None:
+        self.assertEqual([tabs_from(text) for text in ("", "1", "12")], [4, 1, 12])
+        for wrong in ("0", "13", "-1", "many", "1.5", "²"):
+            with self.subTest(wrong), self.assertRaises(ValueError):
+                tabs_from(wrong)
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ class Reply:
     status: int = 200
     headers: dict[str, str] = field(default_factory=dict)
     fail_after: int | None = None  # Break the connection after this many bytes.
+    waited: float = 0.0
 
 
 def html(body: bytes | str) -> Reply:
@@ -104,7 +105,7 @@ class FakeUpstream:
                 yield chunk
 
         response_headers = {"content-length": str(len(reply.body))} | reply.headers
-        yield UpstreamResponse(reply.status, response_headers, stream())
+        yield UpstreamResponse(reply.status, response_headers, stream(), reply.waited)
 
 
 class DroppingTransport(httpx.ASGITransport):

@@ -75,7 +75,8 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(gateway["browse_internal"], {"aliases": [SITE_PROXY_HOST]})
         self.assertEqual(
             SERVICES["browser"]["environment"],
-            {"SITE_PROXY": f"http://{SITE_PROXY_HOST}:{SITE_PROXY_PORT}"},
+            {"SITE_PROXY": f"http://{SITE_PROXY_HOST}:{SITE_PROXY_PORT}",
+             "BROWSER_TABS": "${BROWSER_TABS:-4}"},
         )
         # The gateway shares no network with any LLM service, so neither can relay for the other.
         llm = {name: set(item["networks"]) for name, item in SERVICES.items() if "llm-" in name}

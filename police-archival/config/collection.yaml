@@ -22,7 +22,7 @@ llm:
 
 run:
   workers: 2                   # Departments, or agencies for the finder, at the same time.
-  max_workers: 8               # Ceiling for --workers.
+  max_workers: 24              # Ceiling for --workers. More than 8 need a larger computer and BROWSER_TABS.
   user_agent: "police-archive/0.1"
   # What to collect. Leave some out to collect them in a later run, or name them for one run with
   # --category. See README.md for what belongs to each.
