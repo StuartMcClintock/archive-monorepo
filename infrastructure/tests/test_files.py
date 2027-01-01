@@ -8,6 +8,7 @@ import unittest
 from .support import CAN_READ_YAML, INFRASTRUCTURE, REPOSITORY, Sandbox, load_yaml, merged_compose, synthetic_pins
 
 import host_core
+import infra_core
 import pins
 
 TEMPLATE = INFRASTRUCTURE / "cloudformation/main.yaml"
@@ -223,9 +224,16 @@ class HostTests(unittest.TestCase):
         self.assertIn(f"rm -f {path}", (INFRASTRUCTURE / "host/bootstrap.sh").read_text())
         self.assertIn("InstanceInitiatedShutdownBehavior: stop\n", TEMPLATE.read_text())
 
+    def test_the_runtime_limits_agree(self):
+        """The template, the check on the Mac, and the script that reads five digits of minutes and eight of seconds."""
+        allowed = re.search(r"  MaxExtendedRuntimeMinutes:\n(?:    .*\n)*?    MaxValue: (\d+)", TEMPLATE.read_text()).group(1)
+        self.assertEqual(infra_core.LIMITS["MAX_EXTENDED_RUNTIME_MINUTES"][1], int(allowed))
+        self.assertLessEqual(len(allowed), 5)
+        self.assertLessEqual(len(str(int(allowed) * 60)), 8)
+
     def test_units_installed_by_bootstrap_exist(self):
         bootstrap = (INFRASTRUCTURE / "host/bootstrap.sh").read_text()
-        for unit in ("archival-firewall.service", "archival-police-firewall.service", "archival-disk-guard.timer", "archival-then-stop.timer", "archival-dashboard.service", "archival-dashboard.socket"):
+        for unit in ("archival-firewall.service", "archival-police-firewall.service", "archival-disk-guard.timer", "archival-then-stop.timer", "archival-definitions.timer", "archival-dashboard.service", "archival-dashboard.socket"):
             self.assertIn(unit, bootstrap)
             self.assertTrue((INFRASTRUCTURE / "host/systemd" / unit).exists())
         self.assertNotRegex(bootstrap, r"curl|wget|docker (compose )?(up|run)|\| *(ba)?sh\b")

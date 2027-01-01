@@ -67,7 +67,7 @@ Parameters:
     Type: Number
     Default: 720
     MinValue: 30
-    MaxValue: 1440
+    MaxValue: 10080   # 7 days
   StopGraceMinutes:
     Description: Part of the runtime reserved for ending jobs cleanly.
     Type: Number

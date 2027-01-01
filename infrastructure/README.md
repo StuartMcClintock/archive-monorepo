@@ -155,7 +155,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | M | `./infra status`, `runtime`, `jobs`, `disk-usage`, `logs <project>` | Read only |
 | M | `./infra update <project>` | After a commit: everything from deploying to `verify`, and `bootstrap` if the host tools changed. Refuses while a collection runs. Afterwards only `sudo archival authorize` is left |
 | M | `./infra up <project>` | Starts the services, but no collection. Updates malware definitions first. Police: with the model broker that its settings select |
-| M | `./infra extend 2h` | Moves the automatic stop. **Costs more** |
+| M | `./infra extend 2h` | Moves the automatic stop, by minutes, hours or days: `90m`, `2h`, `6d`. **Costs more** |
 | M | `./infra down <project>` | Ends its jobs and services. Keeps data |
 | M | `./infra stop` | Ends jobs cleanly, then stops the instance |
 | E | `sudo archival collect <project> -- <options>` | **Real collection**, in the background |
@@ -288,6 +288,10 @@ job. The police application's own live switch and attestation still apply. You c
 With `--then-stop`, before the `--`, the instance stops by itself when no job has been running for 5 minutes, also if the job failed or ran out of
 credits. The archive stays on its volume, and `./infra start` brings the instance back. Ending jobs yourself, updating and restarting cancel it. The
 normal time limit still applies as a backup, so extend it for a long run.
+
+A start can last up to 7 days, if `MAX_EXTENDED_RUNTIME_MINUTES=10080` is in `config/local.env`. Each start still begins with the normal limit,
+so a forgotten instance stops after hours and not after days. Malware definitions are updated twice a day while the scanner runs, because
+police refuses files when they are older than three days. `sudo archival status` says so if an update failed.
 
 Jobs do not continue after a stop. Start them again: both applications recognize what they already have. For police, this goes on with every department that
 the latest run did not finish, whatever ended it, with the same mode, workers, categories and work limits:

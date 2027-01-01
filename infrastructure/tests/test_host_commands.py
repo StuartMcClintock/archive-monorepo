@@ -193,6 +193,23 @@ class HostCommandTests(unittest.TestCase):
         self.assertEqual(self.check(5_000), [])   # It counts from here.
         self.assertEqual(self.check(5_300)[-1], ("systemctl", "poweroff"))
 
+    def test_malware_definitions_are_kept_fresh_in_a_long_run(self):
+        running = [{"Labels": "com.docker.compose.project=police-archive,com.docker.compose.service=clamd"}]
+        self.host.containers = lambda project=None, jobs=False: running
+        self.call(self.host.refresh_definitions)
+        self.assertEqual(self.composed, [("run", "--rm", "-T", "clamav-update")])
+        self.host.compose = mock.Mock(side_effect=Refused("no answer"))
+        with self.assertRaisesRegex(Refused, "no answer"):   # So that the timer's service is shown as failed.
+            self.call(self.host.refresh_definitions)
+        self.assertIn("not updated", self.host.read_state("definitions")["problem"])
+        self.host.compose = mock.Mock()
+        self.call(self.host.refresh_definitions)
+        self.assertEqual(self.host.read_state("definitions"), {})
+        self.host.compose.reset_mock()
+        for running in ([], [{"Labels": "com.docker.compose.service=gateway"}]):   # Without a scanner there is nothing to do.
+            self.call(self.host.refresh_definitions)
+        self.host.compose.assert_not_called()
+
     def test_nothing_is_stopped_when_docker_gives_no_answer(self):
         self.job(self.host.collect, then_stop=True)
         self.check(100)

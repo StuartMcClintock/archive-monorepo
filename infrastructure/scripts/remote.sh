@@ -25,7 +25,7 @@ case $command in
                 *) usage_error "logs <project> [--lines <n>] [--services | --wayback]" ;;
             esac
         done ;;
-    extend) [[ $# -eq 1 && $1 =~ ^([0-9]+h)?([0-9]+m)?$ && -n $1 ]] || usage_error "extend <duration, such as 2h or 90m>" ;;
+    extend) [[ $# -eq 1 && $1 =~ ^([0-9]+d)?([0-9]+h)?([0-9]+m)?$ && -n $1 ]] || usage_error "extend <duration, such as 6d, 2h or 90m>" ;;
     jobs|disk-usage|runtime) [[ $# -eq 0 ]] || usage_error "$command" ;;
 esac
 load_settings
