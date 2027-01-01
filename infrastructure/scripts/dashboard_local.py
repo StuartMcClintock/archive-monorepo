@@ -23,7 +23,13 @@ HERO = '<section class="hero">'
 TILES = '<div class="tiles">'
 START = "./infra wayback run"
 WORKED_SECONDS = 30
-LOST = ("", "Unknown", "The connection to AWS ended. With --then-stop, the instance turns itself off after a collection, so this can be normal. To check: ./infra status")
+RETRY_SECONDS = 20
+LOST = ("", "Not connected", "The connection to AWS ended. This page keeps trying to connect again while it is open. What runs on the instance goes on without it.")
+WHY = (   # What the AWS command says when it cannot connect.
+    (r"TargetNotConnected", ("", "Not connected", "The instance is off, or still starting. With --then-stop, it turns itself off after the last collection, so this can be normal. To check: ./infra status")),
+    (r"(?i)expired|credentials|AccessDenied|aws login", ("warning", "Not connected", "AWS wants a new sign-in, which says nothing about the collection. Sign out of the AWS console in your browser. Then: "
+                                                         "aws logout --profile {profile}, aws login --profile {profile}. After that, this page connects by itself")),
+)
 OLDER = ("", "Unknown", "AWS still has an older dashboard, without this page. Once no collection is running: ./infra update police")
 
 
@@ -31,6 +37,22 @@ def section(page, title):
     """One job of the instance's status page, or nothing."""
     match = re.search(rf'<section class="job[^"]*"><h2>{re.escape(title)}</h2>.*?</section>', page, re.S)
     return match[0] if match else ""
+
+
+def before(seen):
+    """One line about the collector before the connection ended. Not its card, which would look like now."""
+    when, card = seen
+    words = [re.sub(r"<[^>]*>", "", match[0]) for match in (re.search(r'<p class="health">.*?</p>', card, re.S), re.search(r"<b>[^<]* departments?</b> ended", card)) if match]
+    return f'<p class="soft">Before that, {dashboard.pace_of(time.time() - when)} ago: {", ".join(words)}.</p>'
+
+
+def reason(said, command):
+    """Why there is no connection, from what the AWS command printed."""
+    profile = command[command.index("--profile") + 1] if "--profile" in command[:-1] else "<name>"
+    for pattern, (kind, word, text) in WHY:
+        if re.search(pattern, said):
+            return kind, word, text.format(profile=profile)
+    return LOST
 
 
 def shared_length(data, fingerprint):
@@ -95,11 +117,10 @@ class Handler(dashboard.Handler):
     def without_aws(self, path, query):
         if path == "/style.css":
             return self.answer(200, "text/css", dashboard.CSS.encode())
+        self.server.wanted.set()
         if path in ("/", "/status"):
-            seen, collector = self.server.seen, dashboard.job(dashboard.COLLECTOR, self.server.off)
-            if seen:   # Often the end of the collection, just before the instance turned itself off.
-                collector += seen[1].replace("</h2>", f", as last seen {dashboard.pace_of(time.time() - seen[0])} ago</h2>", 1)
-            return self.status(query, collector)
+            seen = self.server.seen
+            return self.status(query, dashboard.job(dashboard.COLLECTOR, self.server.off, before(seen) if seen else ""))
         links = dashboard.Links()
         if path == "/wayback":
             code, parts = 200, dashboard.wayback_page(dashboard.submissions(self.server.data), dashboard.noted_progress(self.server.data), START)
@@ -118,6 +139,8 @@ class Handler(dashboard.Handler):
             # Fixed destination. Never forward browser headers, cookies or an absolute URL.
             connection.request("GET", path + ("?" + urlencode(query) if query else ""))
             with connection.getresponse() as response:
+                if self.server.off[1] == LOST[1]:
+                    self.server.off = LOST   # It works, so an earlier reason is over.
                 kind = response.getheader("Content-Type", "application/octet-stream")
                 if path == "/status":
                     page = response.read().decode("utf-8", "replace")
@@ -150,6 +173,7 @@ def server(port, tunnel, data, shared):
     ready = dashboard.Server(socket.create_server(("127.0.0.1", port)), Handler)
     ready.tunnel, ready.data, ready.shared = tunnel, data, shared
     ready.off, ready.seen = LOST, None   # Why there is no connection, and (when, what) was last seen of the collector.
+    ready.wanted = threading.Event()   # Somebody looks at the page while there is no connection.
     return ready
 
 
@@ -158,6 +182,21 @@ def only_this_mac():
         threading.Event().wait()
     except KeyboardInterrupt:
         return 0
+
+
+def reconnect(ready, command):
+    """Connect again whenever somebody looks at the page, but not for a page that nobody has open."""
+    tunnel = ready.tunnel
+    while True:
+        ready.tunnel = None
+        ready.wanted.clear()
+        ready.wanted.wait()
+        ready.tunnel = tunnel
+        began = time.monotonic()
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+        ready.off = reason(done.stderr, command) if time.monotonic() - began < WORKED_SECONDS else LOST
+        ready.tunnel = None
+        time.sleep(RETRY_SECONDS)
 
 
 def main(data, port, fingerprint, command):
@@ -177,12 +216,12 @@ def main(data, port, fingerprint, command):
         threading.Thread(target=ready.serve_forever, daemon=True).start()
         began = time.monotonic()
         try:
-            code = subprocess.call([*command, f"portNumber=8700,localPortNumber={ready.tunnel}"])
+            command = [*command, f"portNumber=8700,localPortNumber={ready.tunnel}"]
+            code = subprocess.call(command)
             if time.monotonic() - began < WORKED_SECONDS:
                 return code   # It never worked.
-            ready.tunnel = None
-            print(f"The connection to AWS ended. http://localhost:{port}/status goes on with what this Mac knows. Ctrl+C ends it", flush=True)
-            return only_this_mac()
+            print(f"The connection to AWS ended. http://localhost:{port}/status connects again when you look at it. Ctrl+C ends the page", flush=True)
+            return reconnect(ready, command)
         finally:
             ready.shutdown()
 
