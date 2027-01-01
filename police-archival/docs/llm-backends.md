@@ -4,7 +4,7 @@ The model decides which links to open and download. You choose how that model is
 option definitions are in [llm-contract.md](llm-contract.md); this page covers this repository.
 
 **Only Codex with a ChatGPT login has run for real.** Claude Code 2.1.358 was run on a Mac with these
-options against a fake local model: it offered no tools and answered all three agents correctly. Its login,
+options against a fake local model: it offered no tools and answered the three agents of that time correctly. Its login,
 billing and Linux binary are unproven until your first run. The API backends have only been tested with
 scripted responses.
 
@@ -163,7 +163,7 @@ Departments differ enormously. With about 600 per setting, expect to recognize a
 
 Each combination has its own broker container, which holds one key or login. Provider and backend are
 fixed when it starts. A caller can send an observation, a model ID, an effort level, a timeout and which of the
-three agents is asking, and the broker supplies the rest. Set `llm.allowed_models` to restrict the model IDs too.
+four agents is asking, and the broker supplies the rest. Set `llm.allowed_models` to restrict the model IDs too.
 
 A CLI is a coding agent, so it gets extra restrictions:
 

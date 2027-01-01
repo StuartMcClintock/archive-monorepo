@@ -22,7 +22,7 @@ from police_archive.llm.session import RunModel
 from police_archive.orchestration.experiment import Experiment, assign, begun, parse_setting
 from police_archive.orchestration.experiment_report import (
     Worked,
-    _csv,
+    csv_text,
     against,
     gather,
     sample,
@@ -358,8 +358,8 @@ class ReportTests(OfflineCase):
         self.assertGreater(sum(a != b for a, b in zip(owners, owners[1:], strict=False)), 5)
         for row, (number, name) in zip(rows[1:], key[1:], strict=True):
             self.assertEqual((row[0], str(row[1])[0]), (number, "s" if name == MEDIUM else "o"))
-        self.assertNotIn("claude", _csv(rows))
-        cells = next(csv.reader(io.StringIO(_csv([["=cmd()", " +1", "a\n=b", None, "ok"]]))))
+        self.assertNotIn("claude", csv_text(rows))
+        cells = next(csv.reader(io.StringIO(csv_text([["=cmd()", " +1", "a\n=b", None, "ok"]]))))
         self.assertEqual(cells, ["'=cmd()", "'+1", "a =b", "", "ok"])
 
     def test_the_interval(self) -> None:

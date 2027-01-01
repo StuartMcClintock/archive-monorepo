@@ -29,6 +29,7 @@ PROJECTS = {
         "job_service": "collector",
         "verifier_service": "verifier",
         "wayback_service": "wayback",   # may run beside a collection
+        "reviewer_service": "reviewer",   # may too
         "finder_service": "finder",   # searches for missing websites, apart from everything that collects
         "build": ["browser", "gateway", "collector", "processor", "test"],   # finder and lookup use the images of collector and gateway
         "pull": ["clamd"],
@@ -45,7 +46,7 @@ VOLUME_LABEL = "archival-data"
 # Police jobs with a route out and no gateway: network, user, and what they may read (True) or write.
 ALONE = {
     "verifier": ("verify_egress", "10011:10011", {"/data/results": ("/srv/archival/police/finder/results", True), "/data/checks": ("/srv/archival/police/verifications", False)}),
-    "wayback": ("wayback_egress", "10005:10005", {"/data/archive": ("/srv/archival/police/archive", True), "/data/wayback": ("/srv/archival/police/wayback", False)}),
+    "wayback": ("wayback_egress", "10005:10005", {"/data/archive": ("/srv/archival/police/archive", True), "/data/reviews": ("/srv/archival/police/reviews", True), "/data/wayback": ("/srv/archival/police/wayback", False)}),
 }
 
 
@@ -269,6 +270,10 @@ def compose_problems(project, config, release, cpus):
             actual = {m["target"]: (m.get("source"), bool(m.get("read_only"))) for m in service.get("volumes", [])}
             if actual != expected or service.get("user") != user:
                 bad("has unexpected mounts or another user")
+        if project == "police" and name == "reviewer":
+            writable = {mount["target"] for mount in service.get("volumes") or [] if not mount.get("read_only")}
+            if joined != ["review_llm_internal"] or writable != {"/data/reviews"}:
+                bad("may reach only the model services, and write only its verdicts")
         exits = [network for network in joined if not (networks.get(network) or {}).get("internal")]
         if exits and name not in rules["internet"]:
             bad(f"has a route out through {', '.join(exits)}")

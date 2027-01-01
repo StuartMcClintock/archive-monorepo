@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fcntl
 import io
@@ -21,9 +22,10 @@ from police_archive.config import ConfigError, WaybackSettings
 from police_archive.models import Category, Classification
 from police_archive.network.connector import UpstreamError, UpstreamResponse
 from police_archive.orchestration.runner import shown_as_collecting
+from police_archive.privacy.verdicts import RULES
 from police_archive.wayback import submit
 from police_archive.wayback.submit import (
-    INDEX, SAVE, STATUS, Log, Progress, Service, Source, Stop, Submitter, candidates,
+    INDEX, SAVE, STATUS, Log, Privacy, Progress, Service, Source, Stop, Submitter, candidates,
     is_collecting,
 )
 
@@ -159,12 +161,14 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
                 coming.pop(when)()
         self.log = Log(self.log.path, now=self.now)
         kinds = {kind for kind in Classification if kind.category in (categories or MEETINGS)}
-        items = candidates(self.archive, kinds, self.log, self.rules)
+        reviewed = Privacy(reviews=self.root / "reviews")
+
+        def listed() -> list[Any]:
+            return candidates(self.archive, kinds, self.log, self.rules, reviewed)
+        items = listed()
         service = Service(self.fake, KEY, "police-archive/0.1", self.rules.keep_days)
         self.told: list[dict[str, Any]] = []
-        progress = Progress(self.root / "progress.json",
-                            lambda: candidates(self.archive, kinds, self.log, self.rules),
-                            self.log)
+        progress = Progress(self.root / "progress.json", listed, self.log)
         write = progress.write
 
         def written(*args: Any, **more: Any) -> None:
@@ -175,8 +179,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         submitter = Submitter(service, self.log, self.rules, sleep=sleep, now=self.now,
                               clock=lambda: self.time, progress=progress)
         source = None if until is None else Source(
-            lambda: candidates(self.archive, kinds, self.log, self.rules),
-            lambda: since <= self.time < until, patient=patient)
+            listed, lambda: since <= self.time < until, patient=patient)
         await submitter.run(items, source)
         return submitter
 
@@ -206,6 +209,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         self.fake.forms.clear()
         await self.submit()
         self.assertEqual(self.sent(), [])  # Nothing is ever submitted twice.
+        self.reviewed(**{"a" * 64: "safe"})
         await self.submit(Category.CALLS, Category.RESIDENTS)
         self.assertEqual(self.sent(), ["survey", "log"])
 
@@ -479,6 +483,125 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             listed.write_text("{")
             with self.assertRaisesRegex(SystemExit, "infra wayback list"):
                 submit.main(["--on-mac", str(folder)])
+
+    def reviewed(self, **verdicts: str) -> None:
+        (self.root / "reviews").mkdir(exist_ok=True)
+        with (self.root / "reviews/verdicts.jsonl").open("a") as handle:
+            for sha, verdict in verdicts.items():
+                handle.write(json.dumps(
+                    {"sha256": sha, "verdict": verdict, "rules": RULES}) + "\n")
+
+    def chosen(self, level: int | None, archive: Path | None = None,
+               *kinds: Classification) -> tuple[set[str], dict[str, int]]:
+        """The last parts of the addresses, and what was held back."""
+        reviews = None if archive else self.root / "reviews"
+        privacy = Privacy(reviews=reviews) if level is None else Privacy(level, reviews)
+        items = candidates(archive or self.archive, kinds or set(Classification), self.log,
+                           self.rules, privacy)
+        return {item.url.rpartition("/")[2] for item in items}, dict(privacy.held_back)
+
+    def test_the_privacy_levels(self) -> None:
+        for name in ("safe", "unclear", "private", "none", "old"):
+            self.saved("a-pd", (f"https://a.example/{name}", "incident_log"), sha256=name)
+        self.saved("a-pd", ("https://a.example/minutes", "meeting_minutes"))
+        self.reviewed(safe="safe", unclear="unclear", private="private", old="safe")
+        with (self.root / "reviews/verdicts.jsonl").open("a") as handle:
+            handle.write(json.dumps({"sha256": "old", "verdict": "safe", "rules": RULES - 1}))
+        other = {"private": 1, "not reviewed": 2}
+        for level, names, held in (
+            (None, {"safe", "minutes"}, {"unclear": 1} | other),
+            (3, {"safe", "minutes"}, {"unclear": 1} | other),
+            (2, {"safe", "unclear", "minutes"}, other),
+            (1, {"safe", "unclear", "private", "none", "old", "minutes"}, {}),
+        ):
+            self.assertEqual(self.chosen(level), (names, held), level)
+        self.assertEqual(
+            {item.url for item in candidates(self.archive, {Classification.INCIDENT_LOG},
+                                             self.log, self.rules)}, set())  # Without any review.
+
+    def test_the_strictest_version_of_an_address_counts(self) -> None:
+        for department, url, sha, version in (
+            ("a-pd", "log", "bad", 1), ("a-pd", "log", "good", 2),  # It had names once.
+            ("a-pd", "both", "good", 1), ("b-pd", "both", "bad", 1),
+            ("a-pd", "fine", "good", 1), ("b-pd", "fine", "good", 2),
+        ):
+            self.saved(department, (f"https://a.example/{url}", "incident_log"),
+                       sha256=sha, version=version)
+        # Somebody else called the same file a notice.
+        self.saved("c-pd", ("https://a.example/log", "property_sale_notice"), sha256="good")
+        (self.archive / "US/TX/b-pd/left-out.json").write_text(json.dumps({"files": {"1": {
+            "url": "https://a.example/unseen", "classification": "incident_log"}}}))
+        self.reviewed(good="safe", bad="private")
+        self.assertEqual(self.chosen(3), ({"fine"}, {"private": 2, "not reviewed": 1}))
+        self.assertEqual(self.chosen(3, None, Classification.PROPERTY_SALE_NOTICE),
+                         (set(), {"private": 1}))
+
+    def test_a_list_for_a_mac_has_the_verdicts(self) -> None:
+        listed = self.root / "addresses.json"
+        entry = {"classification": "incident_log", "sha256": "a", "version": 1}
+        listed.write_text(json.dumps({"departments": {"a-pd": {"noted": [], "saved": [
+            entry | {"source_url": "https://a.example/safe",
+                     "review": {"verdict": "safe", "rules": RULES}},
+            entry | {"source_url": "https://a.example/private",
+                     "review": {"verdict": "private", "rules": RULES}},
+            entry | {"source_url": "https://a.example/none"}]}}}))
+        self.assertEqual(self.chosen(3, listed), ({"safe"}, {"private": 1, "not reviewed": 1}))
+        self.assertEqual(self.chosen(1, listed)[0], {"safe", "private", "none"})
+
+    def test_the_privacy_level_on_the_command_line(self) -> None:
+        for name in ("safe", "unclear", "private"):
+            self.saved("a-pd", (f"https://a.example/{name}", "incident_log"), sha256=name)
+        self.reviewed(safe="safe", unclear="unclear", private="private")
+
+        def count(*arguments: str) -> str:
+            self.said.truncate(0)
+            settings = mock.Mock(wayback=self.rules)
+            with mock.patch.multiple(
+                    submit, load_settings=lambda _: settings,
+                    Path=lambda text: self.root / str(text).removeprefix("/data/")):
+                submit.main([*arguments])
+            return self.said.getvalue()
+        text = count("--category", "calls")
+        self.assertIn("1 addresses are not submitted yet: 1 incident_log", text)
+        self.assertRegex(text, r"2 call logs are held back \(--privacy-level 3\): 1 \w+, 1 \w+")
+        text = count("--category", "calls", "--privacy-level", "2")
+        self.assertIn("2 addresses", text)
+        self.assertIn("1 call logs are held back (--privacy-level 2): 1 private", text)
+        text = count("--category", "calls", "--privacy-level", "1")
+        self.assertIn("3 addresses", text)
+        self.assertNotIn("held back", text)
+        self.assertIn("3 are not chosen", count())  # As before, they are not in an ordinary run.
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            count("--privacy-level", "4")
+
+    async def test_a_run_never_sends_what_is_held_back(self) -> None:
+        self.saved("a-pd", ("https://a.example/safe", "incident_log"), sha256="safe")
+        self.saved("a-pd", ("https://a.example/private", "incident_log"), sha256="private")
+        self.reviewed(safe="safe", private="private")
+        settings = mock.Mock(wayback=self.rules)
+        settings.run.user_agent = "police-archive/0.1"
+        runs: list[list[list[str]]] = []
+
+        class Runs:
+            def __init__(self, *_: Any, **__: Any) -> None:
+                self.progress = __["progress"]
+
+            async def run(self, items: list[Any], source: Source) -> None:
+                runs.append([[i.url for i in some] for some in (
+                    items, source.items(), self.progress._items())])
+
+            def summary(self) -> str:
+                return "summary"
+        (self.root / "wayback").mkdir()
+        args = mock.Mock(live=True, on_mac=None, kind=None, category=["calls"], limit=None,
+                         privacy_level=3)
+        with mock.patch.multiple(
+                submit, load_settings=lambda _: settings, Submitter=Runs, load_key=lambda: KEY,
+                require_live_opt_in=lambda _: None, Service=mock.Mock(), container_problems=list,
+                forbidden_credentials=lambda _: [], attestation_problems=lambda _: []):
+            await asyncio.to_thread(submit._run, args, Path("x"), self.root / "wayback",
+                                    self.archive, self.root / "reviews")
+        self.assertEqual(runs, [[["https://a.example/safe"]] * 3])
 
     async def test_results_that_do_not_come_are_asked_for_later(self) -> None:
         self.saved("a-pd", ("https://a.example/f", "meeting_minutes"))
@@ -781,7 +904,7 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("nothing was sent", self.said.getvalue())
             self.assertIn("2 are not chosen (--category, --kind): 1 incident_log, 1 unsolved_case",
                           self.said.getvalue())
-            submit.main(["--category", "calls", "--kind", "unsolved_case"])
+            submit.main(["--category", "calls", "--kind", "unsolved_case", "--privacy-level", "1"])
             self.assertIn("2 addresses are not submitted yet: 1 incident_log, 1 unsolved_case",
                           self.said.getvalue())
             with self.assertRaisesRegex(SystemExit, "live operation is disabled"):

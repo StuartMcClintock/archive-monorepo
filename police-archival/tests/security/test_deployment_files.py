@@ -54,7 +54,9 @@ class ComposeTests(unittest.TestCase):
                         allowed += (r"|^\$\{FINDER_DIR:-\./data/finder\}/results$"
                                     r"|^\./data/verifications$")
                     if name == "wayback":
-                        allowed += r"|^\./data/wayback$"
+                        allowed += r"|^\./data/(wayback|reviews)$"
+                    if name == "reviewer":
+                        allowed += r"|^\./data/reviews$"
                     self.assertTrue(named or re.match(allowed, source))
 
     def test_network_topology(self) -> None:
@@ -87,7 +89,8 @@ class ComposeTests(unittest.TestCase):
         for provider, other in (("openai", "anthropic"), ("anthropic", "openai")):
             private = f"{provider}_cli_internal"
             self.assertEqual(
-                llm[f"llm-{provider}-cli"], {"llm_internal", "finder_llm_internal", private}
+                llm[f"llm-{provider}-cli"],
+                {"llm_internal", "finder_llm_internal", "review_llm_internal", private}
             )
             self.assertLessEqual(llm[f"llm-{provider}-cli"], internal)
             self.assertEqual(llm[f"llm-{provider}-egress"], {private, "llm_egress"})
@@ -116,6 +119,20 @@ class ComposeTests(unittest.TestCase):
         code = (ROOT / "src/police_archive/lookup/service.py").read_text()
         self.assertIn(f"port={port}", code)
 
+    def test_the_reviewer_reaches_the_model_only(self) -> None:
+        """It reads the texts of call logs, so it can neither send them anywhere nor change them."""
+        service = SERVICES["reviewer"]
+        self.assertEqual(service["networks"], ["review_llm_internal"])
+        self.assertTrue(COMPOSE["networks"]["review_llm_internal"]["internal"])
+        members = {n for n, s in SERVICES.items()
+                   if "review_llm_internal" in s.get("networks", [])}
+        self.assertEqual(members, {"reviewer", "llm-openai-api", "llm-anthropic-api",
+                                   "llm-openai-cli", "llm-anthropic-cli"})
+        self.assertNotIn("secrets", service)
+        self.assertEqual({m.split(":/")[-1] for m in service["volumes"]},
+                         {"config/collection.yaml:ro", "config/deployment-attestation.yaml:ro",
+                          "data/archive:ro", "data/reviews"})
+
     def test_verifier_has_only_results_and_its_own_network(self) -> None:
         service = SERVICES["verifier"]
         self.assertEqual(service["networks"], ["verify_egress"])
@@ -133,7 +150,7 @@ class ComposeTests(unittest.TestCase):
                              for n, s in SERVICES.items() if n != "wayback"))
         self.assertEqual({m.split(":/")[-1] for m in service["volumes"]},
                          {"config/collection.yaml:ro", "config/deployment-attestation.yaml:ro",
-                          "data/archive:ro", "data/wayback"})
+                          "data/archive:ro", "data/reviews:ro", "data/wayback"})
         self.assertIn("/run/secrets/internet_archive_key", _FORBIDDEN_PATHS)
 
     def test_the_firewall_script_covers_every_network(self) -> None:
@@ -204,7 +221,7 @@ class ComposeTests(unittest.TestCase):
     def test_live_mode_is_off_by_default(self) -> None:
         for name in (
             "gateway", "llm-openai-api", "llm-anthropic-cli", "collector", "finder", "lookup",
-            "verifier", "wayback",
+            "verifier", "wayback", "reviewer",
         ):
             value = SERVICES[name]["environment"]["POLICE_ARCHIVE_LIVE"]
             self.assertEqual(value, "${POLICE_ARCHIVE_LIVE:-}")
@@ -243,6 +260,7 @@ class ImageTests(unittest.TestCase):
     def test_contract_variables_are_passed_through(self) -> None:
         environment = SERVICES["collector"]["environment"]
         self.assertEqual(SERVICES["finder"]["environment"], environment)
+        self.assertEqual(SERVICES["reviewer"]["environment"], environment)
         template = (ROOT / ".env.example").read_text()
         for option in OPTIONS:
             self.assertEqual(environment[option.variable], f"${{{option.variable}:-}}")

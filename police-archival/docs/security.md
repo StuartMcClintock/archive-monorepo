@@ -9,14 +9,15 @@ attack on one component gains little. Containers reduce risk; they do not remove
 | --- | --- | --- | --- |
 | browser | gateway only | none | nothing |
 | gateway | internet, browser, collector | none | nothing |
-| LLM broker, API | internet, collector | one API key | nothing |
-| LLM broker, CLI | collector, its egress proxy | one plan login | that login |
+| LLM broker, API | internet, collector, finder, reviewer | one API key | nothing |
+| LLM broker, CLI | collector, finder, reviewer, its egress proxy | one plan login | that login |
 | CLI egress proxy | internet, its CLI broker | none | nothing |
 | collector | gateway and broker only | none | archive, quarantine, jobs |
 | processor | none | none | results only |
 | clamd | none | none | its socket |
 | finder | broker and lookup only | none | its own results |
 | lookup | internet, finder | search keys | nothing |
+| reviewer | broker only | none | verdicts about call logs; reads the archive |
 | verifier | dedicated outbound network | none | verification reports only |
 | wayback | dedicated outbound network | Internet Archive key | its own list of submissions; reads the archive |
 | clamav-update | internet | none | definitions |
@@ -42,7 +43,7 @@ AWS credentials do not belong anywhere in this deployment.
 | Path tricks | Names built only from controlled values; relative paths validated; symlinks refused |
 | A wrong or hostile website is found | Offline import keeps proposals pending. EC2 checks public HTTPS destinations. `--approve-official` requires a matching .gov registration. `approve --all` skips the review and all these checks, if you choose it |
 | Misled finder | No route to the collector, gateway or archive. The lookup service opens only what a search returned, or what that redirects to, at public addresses and without scripts |
-| Key or login theft | Each credential exists only in its broker or the lookup service; callers name one of three known agents, and cannot choose the prompt, tools, executable, arguments or URL |
+| Key or login theft | Each credential exists only in its broker or the lookup service; callers name one of four known agents, and cannot choose the prompt, tools, executable, arguments or URL |
 | A model CLI acting on its own | Tools switched off, event stream watched, process group killed at the first tool event, no route out except the proxy |
 | Billing by the wrong method | Separate brokers, login type verified before a run, conflicting variables refused, no fallback |
 | Sensitive data in prompts or logs | Table bodies removed, contact details masked, log fields from a closed list |
@@ -78,7 +79,8 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
 - **The finder reads unknown websites.** It parses their HTML in its own container. What it leaves is text from
   strangers: the registry strips control characters, but a convincing false website can still convince a reviewer.
 - **Submissions to the Wayback Machine** are public and hard to take back. Only categories that you list are sent, as
-  addresses, by a job that you start yourself. See [wayback](wayback.md).
+  addresses, by a job that you start yourself. Call logs have a [review](wayback.md#call-logs-and-privacy) first,
+  which can be wrong.
 - **Verification reports.** The verifier has read-only access to finder results and no access to the
   registry, archive or search keys. Its public HTTPS client validates DNS answers at each hop.
   A compromised instance could still forge observations. Keep automatic approvals off when in doubt.
@@ -88,6 +90,10 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
   from the start of up to 10 files per department, with the same masking, so names in them reach the provider.
   Files whose link, page or first words are about named people, such as arrest logs, are not sent. The map holds
   the model's description, and never the text.
+- **The review of call logs sends their whole text to the LLM provider**, with the names and addresses in it, because
+  these are what it looks for. Only logs that a pattern already shows to be private are not sent. The answer is a
+  checklist without free text, so neither the verdicts nor the log of the job repeat any of it. A text that
+  tries to talk the model into "safe" can succeed, as far as no pattern objects.
 - **Text recognition.** To read a scan, the processor draws its pages with PDFium and reads them with
   Tesseract. Both are native code that handles hostile files, in the container without network, in a process that
   can start neither programs nor threads. A file that crashes them is parsed

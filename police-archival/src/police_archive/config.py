@@ -244,16 +244,17 @@ class StorageSettings(Strict):
     archive_dir: Path = Path("data/archive")
     quarantine_dir: Path = Path("data/quarantine")
     staging_dir: Path = Path("data/staging")
+    reviews_dir: Path = Path("data/reviews")  # Verdicts about call logs.
     max_total_bytes: int = Field(20_000_000_000, ge=1_000)
 
     @model_validator(mode="after")
     def _separate(self) -> Self:
-        roots = [self.archive_dir, self.quarantine_dir, self.staging_dir]
+        roots = [self.archive_dir, self.quarantine_dir, self.staging_dir, self.reviews_dir]
         resolved = [root.absolute() for root in roots]
         for index, first in enumerate(resolved):
             for second in resolved[index + 1 :]:
                 if first.is_relative_to(second) or second.is_relative_to(first):
-                    raise ValueError("archive, quarantine and staging must not overlap")
+                    raise ValueError("archive, quarantine, staging and reviews must not overlap")
         return self
 
 

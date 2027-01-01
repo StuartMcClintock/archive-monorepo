@@ -46,7 +46,14 @@ services:
     volumes:
       - {type: bind, source: /etc/archival/police/deployment-attestation.yaml, target: /config/deployment-attestation.yaml, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: /srv/archival/police/archive, target: /data/archive, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/reviews, target: /data/reviews, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: /srv/archival/police/wayback, target: /data/wayback, bind: {create_host_path: false}}
+
+  reviewer:
+    volumes:
+      - {type: bind, source: /etc/archival/police/deployment-attestation.yaml, target: /config/deployment-attestation.yaml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/archive, target: /data/archive, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /srv/archival/police/reviews, target: /data/reviews, bind: {create_host_path: false}}
 
   llm-openai-api: {mem_limit: 512m, memswap_limit: 512m}
   llm-anthropic-api: {mem_limit: 512m, memswap_limit: 512m}

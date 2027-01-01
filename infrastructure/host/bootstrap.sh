@@ -125,6 +125,7 @@ install -d -m 0755 -o root -g root $data/police/finder   # holds agencies.json, 
 install -d -m 0755 -o 10010 -g 10010 $data/police/finder/results   # the finder's user
 install -d -m 0700 -o 10011 -g 10011 $data/police/verifications
 install -d -m 0755 -o 10005 -g 10005 $data/police/wayback   # what was submitted to the Wayback Machine
+install -d -m 0755 -o 10012 -g 10012 $data/police/reviews   # which call logs hold private details
 install -d -m 0755 $data/police/previous   # what "archival data" sets aside
 install -d -m 0755 /opt/archival/releases /opt/archival/current
 for project in curriculum police; do

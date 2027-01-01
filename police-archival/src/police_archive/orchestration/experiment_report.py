@@ -193,7 +193,7 @@ def _cell(text: object) -> str:
     return f"'{value}" if value[:1] in "=+-@" and value else value
 
 
-def _csv(rows: list[list[object]]) -> str:
+def csv_text(rows: list[list[object]]) -> str:
     out = io.StringIO()
     csv.writer(out, lineterminator="\n").writerows([[_cell(cell) for cell in row] for row in rows])
     return out.getvalue()
@@ -228,8 +228,8 @@ def write_report(
     rows, key = sample(groups, size, choose or random.Random())
     folder = archive / REPORTS / new_run_id()
     atomic_write_text(folder / "report.md", text)
-    atomic_write_text(folder / "sample.csv", _csv(rows))
-    atomic_write_text(folder / "sample-key.csv", _csv(key))
+    atomic_write_text(folder / "sample.csv", csv_text(rows))
+    atomic_write_text(folder / "sample-key.csv", csv_text(key))
     atomic_write_json(folder / "departments.json", [
         {"department": item.department, "setting": item.setting, "reason": item.reason,
          "records": len(item.records), "usage": dict(item.usage), "cost": item.cost}

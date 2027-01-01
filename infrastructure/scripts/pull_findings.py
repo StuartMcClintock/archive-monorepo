@@ -20,6 +20,8 @@ MAP_NAME = r"[a-z0-9][a-z0-9-]{1,62}\.json"   # the department ID
 REMOTE = {"results": "/srv/archival/police/finder/results", "checks": "/srv/archival/police/verifications",
           "maps": "/srv/archival/police/archive/maps", "submissions": "/srv/archival/police/wayback", "addresses": "/srv/archival/police/archive"}
 
+REVIEWS = "/srv/archival/police/reviews"   # What review-call-logs found out. The list for this Mac takes the verdicts along.
+
 # No installation on the instance. Only regular result files, never logs, links or arbitrary paths.
 # Each line is ASCII so the terminal can translate newlines without changing the original bytes.
 EXPORT = r"""
@@ -62,6 +64,10 @@ def objects(texts):
             continue
         if isinstance(value, dict):
             yield value
+try:
+    verdicts = {r["sha256"]: {n: r[n] for n in ("verdict", "rules")} for r in objects(read(sys.argv[2] + "/verdicts.jsonl").splitlines()) if {"sha256", "verdict", "rules"} <= r.keys()}
+except OSError:
+    verdicts = {}   # no call log was reviewed
 found = {}
 for folder in sorted(glob.glob("US/*/*")):
     try:
@@ -71,6 +77,9 @@ for folder in sorted(glob.glob("US/*/*")):
     saved = [e for path in sorted(glob.glob(folder + "/*/manifest.jsonl")) for e in objects(read(path).splitlines())]
     pick = lambda entries, *names: [{n: e[n] for n in names if e.get(n) is not None} for e in entries]
     found[os.path.basename(folder)] = {"noted": pick(noted, "url", "classification", "why"), "saved": pick(saved, "source_url", "version", "classification", "sha256", "size")}
+    for entry in found[os.path.basename(folder)]["saved"]:
+        if entry.get("sha256") in verdicts:
+            entry["review"] = verdicts[entry["sha256"]]
 data = json.dumps({"schema_version": 1, "departments": found}, separators=(",", ":")).encode()
 print("FINDER 1")
 print("addresses.json", hashlib.sha256(data).hexdigest(), base64.b64encode(gzip.compress(data)).decode())
@@ -80,7 +89,7 @@ print("END-FINDER")
 
 def parameters(what="results"):
     if what == "addresses":
-        return json.dumps({"command": [shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT_ADDRESSES, REMOTE[what]])]})
+        return json.dumps({"command": [shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT_ADDRESSES, REMOTE[what], REVIEWS])]})
     command = shlex.join(["sudo", "-n", "/usr/bin/python3", "-I", "-c", EXPORT, REMOTE[what], _pattern(what), str(LIMIT)])
     return json.dumps({"command": [command]})
 

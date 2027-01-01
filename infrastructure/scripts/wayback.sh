@@ -1,6 +1,6 @@
 # Submits to the Wayback Machine from this Mac, so that no server has to be on for it. See police-archival/docs/wayback.md.
 . "$(dirname "$0")/lib.sh"
-usage="wayback list | key | count | run [--limit <n>] [--category <name>] [--kind <name>] | show | migrate | export | snapshot | backup --github OWNER/REPO | restore [--github OWNER/REPO]"
+usage="wayback list | key | count | run [--limit <n>] [--category <name>] [--kind <name>] [--privacy-level 1|2|3] | show | migrate | export | snapshot | backup --github OWNER/REPO | restore [--github OWNER/REPO]"
 folder=$REPOSITORY/police-archival/data/wayback
 python=$REPOSITORY/police-archival/.venv/bin/python
 task=${1:-}
