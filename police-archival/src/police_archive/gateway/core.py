@@ -27,6 +27,7 @@ from police_archive.network.robots import (
 )
 from police_archive.network.throttle import HostThrottle, parse_retry_after
 from police_archive.network.url_policy import (
+    HostsAndDomains,
     PolicyError,
     check_allowed,
     host_of,
@@ -281,9 +282,13 @@ class GatewayCore:
         Server errors and network failures also stop the request, but as a retryable error that is
         not cached, so one bad moment does not close a host for the whole cache lifetime.
         """
+        known = hosts
+        hosts = HostsAndDomains(hosts, self._configuration.settings.robots_domains)
         url = f"https://{host}/robots.txt"
         headers = {"User-Agent": self._user_agent}
         for _ in range(limits.max_redirects + 1):
+            if host_of(url) not in known and not url.endswith("/robots.txt"):
+                return DENY_ALL  # Nothing else is read there.
             await self._throttle.wait(host_of(url), limits.min_request_interval_seconds)
             try:
                 async with (

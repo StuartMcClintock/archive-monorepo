@@ -27,6 +27,7 @@ from police_archive.llm.contract import LlmConfig, LlmFileSettings
 from police_archive.llm.roles import ROLES
 from police_archive.llm.structured import decision_schema, decode_calls, structured_prompt
 from police_archive.network.egress_proxy import ALLOWED_HOSTS, EgressProxy
+from police_archive.network.url_policy import HostsAndDomains
 from police_archive.security.preflight import SecurityConfigurationError
 from tests.support.clis import (
     ANSWER,
@@ -702,6 +703,19 @@ class EgressProxyTests(unittest.IsolatedAsyncioTestCase):
                 reply, opened = await self.request(line)
                 self.assertIn(b"403", reply)
                 self.assertEqual(opened, [])
+
+    async def test_hosts_below_a_domain_are_reachable_when_they_are_named(self) -> None:
+        named = HostsAndDomains({"pd.example"}, ["websites.example"])
+        with mock.patch.dict(ALLOWED_HOSTS, {"openai": named}):
+            for host, code in (("pd.example", b" 200 "), ("cms2.websites.example", b" 200 "),
+                               ("evilwebsites.example", b"403"), ("x.pd.example", b"403")):
+                with self.subTest(host):
+                    reply, _ = await self.request(f"CONNECT {host}:443 HTTP/1.1")
+                    self.assertIn(code, reply)
+            reply, opened = await self.request(
+                "CONNECT a.websites.example:443 HTTP/1.1", "10.0.0.1")
+            self.assertIn(b"403", reply)
+            self.assertEqual(opened, [])
 
     async def test_private_addresses_are_refused(self) -> None:
         reply, opened = await self.request("CONNECT chatgpt.com:443 HTTP/1.1", "169.254.169.254")

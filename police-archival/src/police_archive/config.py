@@ -319,8 +319,18 @@ class WaybackSettings(Strict):
     keep_days: int = Field(3650, ge=1)  # A copy that is newer than this is enough.
 
 
+def _domain(value: str) -> str:
+    try:
+        return normalize_host(value)  # At least two labels, so never a whole ending such as "com".
+    except PolicyError as exc:
+        raise ValueError(exc.detail) from exc
+
+
 class Settings(Strict):
     schema_version: Literal[1]
+    # Companies that keep the robots.txt of their customers' websites on their own hosts. Only for
+    # that file, a redirect to a host below these domains is followed.
+    robots_domains: list[Annotated[str, AfterValidator(_domain)]] = Field(default_factory=list)
     llm: LlmFileSettings = Field(default_factory=LlmFileSettings)
     run: RunSettings = Field(default_factory=RunSettings)
     limits: Limits = Field(default_factory=Limits)
@@ -349,12 +359,15 @@ class Configuration(BaseModel):
 
     def policy_fingerprint(self) -> str:
         """Hash of everything the gateway enforces, to detect gateway/collector drift."""
-        policy = {
+        departments = {
             d.id: {
                 "hosts": sorted(d.allowed_hosts),
                 "limits": self.limits_for(d).model_dump(mode="json"),
             }
             for d in self.departments
+        }
+        policy = {
+            "departments": departments, "robots_domains": sorted(self.settings.robots_domains)
         }
         encoded = json.dumps(policy, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()

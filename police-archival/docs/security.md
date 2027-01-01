@@ -58,7 +58,8 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
 - **Self-checks are not proof.** Preflight reads what the kernel reports inside the collector. It
   cannot see host firewall rules or a misconfigured network. The attestation is a person's statement.
 - **The browser is exposed.** Chromium runs scripts from websites, and is the largest target here. If it
-  is taken over, it can still only reach approved hosts, but without pacing or robots.txt, and it can
+  is taken over, it can still only reach approved hosts and
+  those below `robots_domains`, but without pacing or robots.txt, and it can
   falsify what later pages contain. To allow its sandbox, its container may create user namespaces,
   which exposes more of the kernel. Rebuild its image often: `docker compose build --no-cache browser`.
 - **The gateway has internet access** and handles messages from the browser. If compromised it could reach

@@ -100,6 +100,16 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(base, self.load(name="Renamed Department").policy_fingerprint())
         changed = self.load(approved_hosts=["police.alphaville.example", "new.example"])
         self.assertNotEqual(base, changed.policy_fingerprint())
+        changed = self.load(SETTINGS | {"robots_domains": ["websites.example"]})
+        self.assertNotEqual(base, changed.policy_fingerprint())
+
+    def test_the_domains_for_robots_files(self) -> None:
+        found = self.load(SETTINGS | {"robots_domains": ["Websites.example"]}).settings
+        self.assertEqual(found.robots_domains, ["websites.example"])
+        self.assertEqual(self.load().settings.robots_domains, [])
+        for wrong in ("com", "", "10.0.0.1", "*.websites.example", "https://websites.example"):
+            with self.subTest(wrong):
+                self.refuses("robots_domains", SETTINGS | {"robots_domains": [wrong]})
 
 
 if __name__ == "__main__":

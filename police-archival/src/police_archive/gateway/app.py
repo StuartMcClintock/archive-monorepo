@@ -27,6 +27,7 @@ from police_archive.config import ConfigError, Configuration, load_configuration
 from police_archive.gateway.browser import BrowserUpstream
 from police_archive.gateway.core import FetchRequest, GatewayCore, GatewayError, GatewayResponse
 from police_archive.network.egress_proxy import MAX_HEADER_BYTES, EgressProxy
+from police_archive.network.url_policy import HostsAndDomains
 from police_archive.security.preflight import (
     SecurityConfigurationError,
     container_problems,
@@ -109,8 +110,9 @@ class FetchResponse(Response):
 @asynccontextmanager
 async def site_proxy(configuration: Configuration) -> AsyncIterator[None]:
     hosts = frozenset[str]().union(*(d.allowed_hosts for d in configuration.departments))
+    allowed = HostsAndDomains(hosts, configuration.settings.robots_domains)
     server = await asyncio.start_server(
-        EgressProxy(hosts).handle, SITE_PROXY_HOST, SITE_PROXY_PORT, limit=MAX_HEADER_BYTES
+        EgressProxy(allowed).handle, SITE_PROXY_HOST, SITE_PROXY_PORT, limit=MAX_HEADER_BYTES
     )
     try:
         yield
