@@ -92,6 +92,18 @@ def resolve_reference(base: str, reference: str) -> str:
         raise PolicyError("malformed_url", "reference could not be resolved") from exc
 
 
+def over_https(base: str, reference: str) -> str:
+    """Agencies often link and redirect to themselves with http://. Only HTTPS is ever requested."""
+    try:
+        parts = urlsplit(urljoin(base, reference.strip()))
+        if parts.scheme.lower() != "http":
+            return reference
+        # The port of HTTP, if it is named. Any other one is refused later.
+        return urlunsplit(parts._replace(scheme="https", netloc=parts.netloc.removesuffix(":80")))
+    except ValueError:
+        return reference  # Refused later, as malformed.
+
+
 def check_allowed(url: str, allowed_hosts: frozenset[str]) -> str:
     """Normalize a URL and require an exact hostname match."""
     normalized = normalize_url(url)

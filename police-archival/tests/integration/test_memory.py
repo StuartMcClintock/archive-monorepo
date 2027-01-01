@@ -138,6 +138,26 @@ class RememberTests(MemoryCase):
             await self.play(explorer(skip=links))
             self.assertEqual(self.seen(), expected)
 
+    async def test_a_page_that_an_older_version_could_not_open_is_tried_once_more(self) -> None:
+        self.site()
+        self.upstream.replies[f"{SITE}/b"] = Reply(status=404)
+        await self.play(explorer())
+        self.assertEqual(self.memory()["links"][f"{SITE}/b"]["why"], "page_not_available")
+        await self.play(explorer())
+        self.assertNotIn("Page B", self.seen())
+
+        path = next(self.archive.glob("US/**/memory.json"))
+        older = self.memory()
+        del older["links"][f"{SITE}/b"]["fetching"]  # As the version before wrote it.
+        path.write_text(json.dumps(older))
+        for expected in (True, False):
+            await self.play(explorer())
+            self.assertEqual("Page B" in self.seen(), expected)
+        self.assertEqual(self.memory()["links"][f"{SITE}/b"].get("times", 1), 1)
+        self.today += timedelta(days=180)  # The second look that every such link gets is left.
+        await self.play(explorer())
+        self.assertIn("Page B", self.seen())
+
     async def test_more_categories_open_old_decisions_again_and_fewer_do_not(self) -> None:
         links = {"Notes one": "category_not_wanted", "Notes two": "of_another_place"}
         self.upstream.replies |= {SEED: html("".join(
