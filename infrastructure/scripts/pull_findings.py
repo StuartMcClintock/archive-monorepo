@@ -15,6 +15,7 @@ from pathlib import Path
 
 NAME = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json"
 LIMIT = 64 * 1024 * 1024
+LIST_LIMIT = 1024 * 1024 * 1024   # The list of addresses. Of all departments it will have millions, with about 180 bytes each.
 FINGERPRINTS = "wayback-fingerprints.jsonl"   # In police-archival/, and meant to be committed.
 MAP_NAME = r"[a-z0-9][a-z0-9-]{1,62}\.json"   # the department ID
 REMOTE = {"results": "/srv/archival/police/finder/results", "checks": "/srv/archival/police/verifications",
@@ -142,9 +143,10 @@ def _is_newer(what, data, target):
 
 
 def verify_file(name, digest, payload, what="results"):
+    limit = LIST_LIMIT if what == "addresses" else LIMIT
     with gzip.GzipFile(fileobj=io.BytesIO(base64.b64decode(payload, validate=True))) as stream:
-        data = stream.read(LIMIT + 1)
-    if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != digest:
+        data = stream.read(limit + 1)
+    if len(data) > limit or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{name} failed checksum or size verification")
     if what == "submissions":
         return data, *_count_submissions(data)
@@ -191,7 +193,7 @@ def receive(stream, destination, what="results"):
     seen = set()
     with tempfile.TemporaryDirectory(dir=destination) as staging:
         for _ in range(count):
-            parts = stream.readline(2 * LIMIT).strip().split()
+            parts = stream.readline(2 * (LIST_LIMIT if what == "addresses" else LIMIT)).strip().split()
             if len(parts) != 3 or not re.fullmatch(_pattern(what).encode(), parts[0]):
                 raise ValueError("invalid or incomplete finder transfer")
             name = parts[0].decode()

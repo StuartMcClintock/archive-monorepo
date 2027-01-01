@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from . import support  # adds scripts/ to the import path
 import pull_findings
@@ -169,6 +170,13 @@ class FinderTransfer(unittest.TestCase):
                 pull_findings.receive(io.BytesIO(data), self.destination, "addresses")
             return out.getvalue()
 
+        with mock.patch.multiple(pull_findings, LIMIT=100):   # The list may be larger than every other file.
+            few = (folder / "left-out.json").read_text()
+            (folder / "left-out.json").write_text(json.dumps({"files": {str(n): {"url": f"https://x.example/{n}", "classification": "news_release"} for n in range(50)}}))
+            self.assertIn("51 addresses", pull())
+            with mock.patch.multiple(pull_findings, LIST_LIMIT=2000), self.assertRaisesRegex(ValueError, "checksum or size"):
+                pull()
+            (folder / "left-out.json").write_text(few)
         self.assertIn("2 addresses of 1 departments", pull("archival-job-police-1"))
         text = (self.destination / "addresses.json").read_text()
         self.assertEqual(json.loads(text)["departments"], {"x-pd": {

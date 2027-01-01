@@ -67,6 +67,7 @@ INDEX = "https://web.archive.org/cdx/search/cdx"  # Documented, and needs no key
 SECRET = Path("/run/secrets/internet_archive_key")
 LOG_NAME = RECORD
 MAX_FILE = 256 * 1024 * 1024  # Of our own manifests and lists.
+MAX_LIST = 1024 * 1024 * 1024  # Of the list for a Mac, which is about all departments.
 MAX_ANSWER = 16 * 1024 * 1024  # The answer about a page lists everything that it loaded.
 TIMEOUT = 60.0
 SHORT_TIMEOUT = 20.0  # For questions. They take a second or two, and can be asked again.
@@ -308,7 +309,7 @@ def _lines(path: Path) -> list[dict[str, Any]]:
 def _departments(archive: Path) -> Iterator[tuple[str, list[Any], list[Any]]]:
     """(department, files of which only the address is noted, saved files)"""
     if archive.name == LIST_NAME:
-        for name, files in json.loads(read_regular(archive, MAX_FILE))["departments"].items():
+        for name, files in json.loads(read_regular(archive, MAX_LIST))["departments"].items():
             yield name, files["noted"], files["saved"]
         return
     for folder in sorted(archive.glob("US/*/*")):
