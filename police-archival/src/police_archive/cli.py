@@ -42,6 +42,7 @@ from police_archive.llm.contract import (
 from police_archive.llm.roles import AgentName
 from police_archive.llm.session import RunModel
 from police_archive.models import Category, Certainty, DepartmentSources
+from police_archive.orchestration.compare import parse_settings, run_comparison
 from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.periods import redo_periods
 from police_archive.orchestration.runner import RunLockedError, run_collection
@@ -110,6 +111,13 @@ def build_parser() -> argparse.ArgumentParser:
         "department. The default is run.no_limits in the settings file.",
     )
     collect.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
+    collect.add_argument(
+        "--compare",
+        action="append",
+        metavar="MODEL:EFFORT",
+        help="Repeat it to collect the named departments once with each setting, each time into "
+        "an empty archive of its own, and compare. The real archive stays as it is.",
+    )
     add_llm_arguments(collect)
 
     scout = add("scout", "Map where departments publish records (live). Files are read, not kept.")
@@ -339,6 +347,65 @@ async def _collect(args: argparse.Namespace) -> int:
     return 1 if any(d["status"] == "failed" for d in summary["departments"].values()) else 0
 
 
+async def _compare(args: argparse.Namespace) -> int:
+    if not args.live:
+        raise SecurityConfigurationError(["a live comparison requires the --live flag"])
+    require_live_opt_in(os.environ)
+    if not args.department:
+        raise ConfigError("--compare needs each department named with --department")
+    configuration = load_configuration(args.settings, args.config)
+    departments = _selected(configuration, args.department)
+    run = configuration.settings.run
+    workers, base = _parallel(args, configuration.settings)
+    settings = parse_settings(args.compare, base)
+    services = await _preflight(configuration, args.attestation, settings[0])
+    brokers = [
+        BrokerClient.connect(configuration.settings.services.llm_broker_url, llm)
+        for llm in settings
+    ]
+    try:
+        for llm, broker in zip(settings, brokers, strict=True):
+            try:  # All of them now, not hours later.
+                await broker.check()
+            except LlmError as exc:
+                raise SecurityConfigurationError([f"{llm.model}, {llm.effort}: {exc}"]) from exc
+        print(f"  departments at the same time: {workers}", flush=True)
+        models = [
+            RunModel(
+                broker,
+                llm,
+                authentication=services.authentication,
+                max_retry_after=configuration.settings.limits.max_retry_after_seconds,
+                max_pause=60 * run.max_pause_minutes,
+                say=lambda text: print(text, flush=True),
+            )
+            for llm, broker in zip(settings, brokers, strict=True)
+        ]
+        folder, halted = await run_comparison(
+            configuration,
+            departments,
+            args.mode or Mode.BACKFILL,
+            [
+                (llm, Dependencies(services.gateway, model, services.scanner, services.extractor))
+                for llm, model in zip(settings, models, strict=True)
+            ],
+            workers,
+            no_limits=run.no_limits if args.limits is None else not args.limits,
+            categories=args.category,
+            say=lambda text: print(text, flush=True),
+        )
+    finally:
+        for broker in brokers:
+            await broker.aclose()
+        await services.aclose()
+    print((folder / "report.md").read_text(encoding="utf-8"))
+    print(f"the report and the differences are in {folder}")
+    if halted:
+        print(f"model access stopped the comparison early: {halted}", file=sys.stderr)
+        return 4
+    return 0
+
+
 async def _scout(args: argparse.Namespace) -> int:
     if not args.live:
         raise SecurityConfigurationError(["a live survey requires the --live flag"])
@@ -520,7 +587,7 @@ def main(argv: list[str] | None = None) -> int:
             case "find-websites":
                 return asyncio.run(_find_websites(args))
             case "collect":
-                return asyncio.run(_collect(args))
+                return asyncio.run(_compare(args) if args.compare else _collect(args))
             case "preflight":
                 return asyncio.run(_check(args))
             case "validate-config":
