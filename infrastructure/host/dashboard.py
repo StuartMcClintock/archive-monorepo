@@ -22,6 +22,7 @@ from contextlib import closing
 from datetime import date, datetime, timezone
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 from pathlib import Path
 from socketserver import BaseServer
 from typing import NamedTuple
@@ -34,6 +35,7 @@ from host_core import Refused, current_limit, parse_settings, printable  # noqa:
 BASE = Path("/srv/archival/police")
 SETTINGS, DEADLINE, UPTIME = Path("/etc/archival/host.env"), Path("/run/archival/deadline"), Path("/proc/uptime")
 ROWS = 200                      # files per page
+MANIFEST_BYTES = PULL_BYTES = 70 << 20   # Read, they take about five times as much of the 512 MiB that this service may use.
 LOGS = {"calls_for_service_log", "dispatch_log", "cad_records", "calls_for_service_dataset", "combined_incident_call_log", "incident_log", "citation_log"}   # the police application's "calls"
 PREVIEW = 200_000               # characters of text per page
 SEARCH_BYTES = 300_000_000      # of extracted text read for one search
@@ -210,8 +212,23 @@ class Archive(Links):
     @cached_property
     def entries(self):
         """Read only when a page needs them: they are many megabytes, and the live page is built every 10 seconds."""
+        if self.is_large:
+            raise Refused("there are too many files to list them all here. The files of one department are under Live, department, Saved files")
         found = [entry for path in sorted(self.root.glob("US/*/*/*/manifest.jsonl")) for entry in _objects(_read(path, self.root))]
         return sorted(found, key=lambda entry: (span(entry) or (date.max, date.max), str(entry.get("link_label"))))
+
+    @cached_property
+    def is_large(self):
+        """Whether all manifests together would fill the memory of this service."""
+        return sum(path.stat().st_size for path in self.root.glob("US/*/*/*/manifest.jsonl")) > MANIFEST_BYTES
+
+    @cached_property
+    def folders(self):
+        """The folders of each department. Looked up once for a page, because there are thousands."""
+        found = {}
+        for path in sorted(self.root.glob("US/*/*")):
+            found.setdefault(path.name, []).append(path)
+        return found
 
     def file(self, relative):
         """A path inside this archive. Links that lead out of it are refused."""
@@ -223,8 +240,14 @@ class Archive(Links):
             raise Refused("the file is missing from the archive")
         return path
 
+    def _holding(self, version):
+        """The entries among which this version is, without keeping those of every department."""
+        if not self.is_large:
+            return self.entries
+        return (entry for path in self.root.glob("US/*/*/*/manifest.jsonl") if version in (text := _read(path, self.root)) for entry in _objects(text))
+
     def entry(self, version):
-        for entry in self.entries:
+        for entry in self._holding(version):
             if entry.get("version_id") == version:
                 return entry
         raise Refused("no such file")
@@ -236,20 +259,26 @@ class Archive(Links):
             found = [str(entry.get("original_path"))]
         return [(path.rsplit("/", 1)[-1], path) for path in found]
 
-    def pull(self, name):
+    def _load(self, path):
+        try:
+            value = json.loads(_read(path, self.root))
+        except ValueError:
+            value = None
+        return value if isinstance(value, dict) else {}
+
+    def summary(self, name):
         if not re.fullmatch(PULL, name) or not (self.root / "runs" / name).is_dir():
             raise Refused("no such pull")
-        folder = self.root / "runs" / name
+        return self._load(self.root / "runs" / name / "summary.json")
 
-        def load(path):
-            try:
-                value = json.loads(_read(path, self.root))
-            except ValueError:
-                value = None
-            return value if isinstance(value, dict) else {}
-        results = [load(path) for path in sorted((folder / "department-results").glob("*.json"))]
+    def pull(self, name):
+        """(summary, results, events) with everything in them, which is a lot for a pull of many departments."""
+        summary, folder = self.summary(name), self.root / "runs" / name
+        if sum(path.stat().st_size for part in ("logs", "department-results") for path in (folder / part).glob("*.json*")) > PULL_BYTES:
+            raise Refused("this pull is too large for one page. Its departments are under Live")
+        results = [self._load(path) for path in sorted((folder / "department-results").glob("*.json"))]
         events = [(path.stem, event) for path in sorted((folder / "logs").glob("*.jsonl")) for event in _objects(_read(path, self.root)) if event.get("event") != "phase"]
-        return load(folder / "summary.json"), results, sorted(events, key=lambda item: str(item[1].get("at")))
+        return summary, results, sorted(events, key=lambda item: str(item[1].get("at")))
 
     def state(self, name, summary):
         """(kind, text) for a pull."""
@@ -257,7 +286,8 @@ class Archive(Links):
             failed = [item for item in (summary.get("departments") or {}).values() if isinstance(item, dict) and item.get("status") == "failed"]
             return ("critical", "failed") if failed else ("good", "finished")
         try:
-            latest = max(path.stat().st_mtime for path in (self.root / "runs" / name).rglob("*"))
+            folder = self.root / "runs" / name
+            latest = max(path.stat().st_mtime for pattern in ("*", "logs/*") for path in folder.glob(pattern))
         except (OSError, ValueError):
             latest = 0
         if time.time() - latest < QUIET_MINUTES * 60:
@@ -267,13 +297,25 @@ class Archive(Links):
         return ("good", "running") if waits else ("warning", "ended without finishing")
 
     def logs(self, name, only=None):
-        """The events of each department that has started, by its ID."""
-        return {path.stem: list(_objects(_read(path, self.root))) for path in sorted((self.root / "runs" / name / "logs").glob("*.jsonl")) if only in (None, path.stem)}
+        """The events of each department that has started, by its ID. Of one department all of them, else shortened for those that ended a while ago."""
+        paths = [path for path in sorted((self.root / "runs" / name / "logs").glob("*.jsonl")) if only in (None, path.stem)]
+        return {path.stem: list(_objects(_read(path, self.root))) if only else self._short_log(path) for path in paths}
+
+    def _short_log(self, path):
+        stat = path.stat()
+        version = stat.st_size, stat.st_mtime_ns
+        if path in SHORT and SHORT[path][0] == version:
+            return SHORT[path][1]
+        events = list(_objects(_read(path, self.root)))
+        if time.time() - stat.st_mtime < SHORTEN_MINUTES * 60 or not ending(events):
+            return events
+        SHORT[path] = version, shortened(events)
+        return SHORT[path][1]
 
     def beside(self, department, name, key):
         """One list or table from a file that the collector keeps for a department, such as its queue."""
-        for path in self.root.glob(f"US/*/*/{name}"):
-            if path.parent.name == department:
+        for path in (folder / name for folder in self.folders.get(department, ())):
+            if path.is_file():
                 try:
                     value = json.loads(_read(path, self.root))[key]
                 except (ValueError, KeyError, TypeError):
@@ -286,7 +328,32 @@ class Archive(Links):
 
     def of(self, department):
         """The files of one department, without reading the manifests of all others."""
-        return [entry for path in sorted(self.root.glob("US/*/*/*/manifest.jsonl")) if path.parent.parent.name == department for entry in _objects(_read(path, self.root))]
+        return [entry for folder in self.folders.get(department, ()) for path in sorted(folder.glob("*/manifest.jsonl")) for entry in _objects(_read(path, self.root))]
+
+
+SHORT = {}   # Logs of departments that ended, by path: (size and time of the file, shortened events). The page of a big pull would read gigabytes again and again.
+SHORTEN_MINUTES = 35   # After the last event. Until then the pages that look at the last 30 minutes need every event.
+
+
+def shortened(events):
+    """What the pages of a whole pull need from the log of a department that has ended: one event for all alike in 10 minutes, with the number of `times`."""
+    kept = {}
+    for number, event in enumerate(events):
+        name, text = str(event.get("event")), trouble(event)
+        if name in ("job_finished", "paused"):
+            key = number
+        elif text or name in ("decision", "page", "archived"):
+            key = name, text, int(moment(event.get("at")) // 600)
+        else:
+            continue
+        before = kept.pop(key, None)   # Put at the end again, so that the order is that of the newest of each.
+        short = {field: event[field] for field in ("event", "at", "status", "code", "category", "reason", "count", "url") if field in event and (field != "url" or text)}
+        kept[key] = {**short, "tokens_in": spent(event) + (spent(before) if before else 0), "times": 1 + (times(before) if before else 0)}
+    return [{"event": "first", "at": events[0].get("at")}, *kept.values(), {"event": "last", "at": events[-1].get("at")}]
+
+
+def times(event):
+    return event.get("times", 1)
 
 
 def paused_until(events):
@@ -366,7 +433,7 @@ def file_rows(archive, entries, words=""):
 def pull_rows(archive, found):
     rows = []
     for pull in reversed(found):
-        summary, _, _ = archive.pull(pull["id"])
+        summary = archive.summary(pull["id"])
         shown = ", ".join(f"{count} {OUTCOMES[name]}" for name, count in pull["totals"].items() if name in OUTCOMES and isinstance(count, int) and count)
         rows.append((f'<a href="{archive.link("/pull", id=pull["id"])}">{pull_time(pull["id"])}</a>', status(*archive.state(pull["id"], summary)), esc(shown or "nothing recorded yet"), esc(summary.get("mode"))))
     return table(("Pull|", "State|", "Result", "Mode"), rows, "No pull yet.")
@@ -686,14 +753,17 @@ def overview_wayback(archive, record, note):
 
 def overview(archive, _query):
     found = pulls(archive.root)
-    total = sum(entry["size"] for entry in archive.entries if isinstance(entry.get("size"), int))
-    body = tiles([("Files saved", len(archive.entries)), ("Their size", size(total)), ("Pulls", len(found)), *host_tiles()])
+    entries = [] if archive.is_large else archive.entries
+    total = sum(entry["size"] for entry in entries if isinstance(entry.get("size"), int))
+    body = tiles([*([] if archive.is_large else [("Files saved", len(entries)), ("Their size", size(total))]), ("Pulls", len(found)), *host_tiles()])
     record = submissions()
     if record.first or record.known or record.unknown:
         body = overview_wayback(archive, record, noted_progress()[0]) + body
     body += f"<section><h2>Latest pulls</h2>{pull_rows(archive, found[-5:])}</section>"
+    if archive.is_large:
+        body += '<section><h2>Departments</h2><p>There are too many files to show them all here. <a href="/live">Live</a> has the departments of the latest pull, each with its saved files.</p></section>'
     departments = {}
-    for entry in archive.entries:
+    for entry in entries:
         departments.setdefault((str(entry.get("department_id")), str(entry.get("publishing_agency"))), []).append(entry)
     for (department, agency), entries in sorted(departments.items()):
         body += (f'<section><h2>{esc(agency)}</h2><p><a href="{archive.link("/files", department=department)}">{plural(len(entries), "file")}</a></p>'
@@ -722,7 +792,7 @@ def doing(archive, department, events):
         return "Finishing", False, left
     if events and events[-1].get("event") == "waits_for_slot":
         return "Done with its files. Waiting for a free agent, to go on exploring", False, left
-    if phase == "seed" and any(path.parent.name == department for path in archive.root.glob("US/*/*/memory.json")):
+    if phase == "seed" and any((folder / "memory.json").exists() for folder in archive.folders.get(department, ())):
         return "Reopening pages it knows, to look for new links", False, left
     return *PHASES.get(phase, ("Starting", False)), left
 
@@ -787,7 +857,8 @@ def time_range(lengths, running, waiting, workers, aside=0):
     for age, _, _ in running:
         longer = [(length - age, weight) for length, weight in known if length > age]
         later.append(tuple(zip(*longer)) if longer else ((600, 1800, 3600), (1, 1, 1)))
-    for _ in range(200):
+    rounds = 200 if waiting < 1000 else 50   # The more departments, the less the endings differ.
+    for _ in range(rounds):
         free = [queue if after is None else max(chance.choices(*more)[0], queue and queue + after * chance.uniform(0.1, 1))
                 for (_, queue, after), more in zip(running, later)]
         free, rest = free[:len(free) - aside], free[len(free) - aside:]
@@ -797,7 +868,7 @@ def time_range(lengths, running, waiting, workers, aside=0):
             heapq.heapreplace(free, free[0] + length)   # The next one begins where the first worker is free.
         ends.append(max(free + rest))
     ends.sort()
-    return ends[20], ends[179]
+    return ends[rounds // 10], ends[-rounds // 10 - 1]
 
 
 LENGTHS = {}   # Of the departments of finished pulls, which do not change, by folder.
@@ -822,7 +893,7 @@ def lengths_for(archive, name, mode, logs):
             continue
         folder = archive.root / "runs" / pull["id"]
         if folder not in LENGTHS:
-            LENGTHS[folder] = archive.pull(pull["id"])[0].get("mode"), [length for events in archive.logs(pull["id"]).values() if (length := length_of(events)) is not None]
+            LENGTHS[folder] = archive.summary(pull["id"]).get("mode"), [length for events in archive.logs(pull["id"]).values() if (length := length_of(events)) is not None]
         earlier += LENGTHS[folder][1] if LENGTHS[folder][0] == mode else []
     return own + earlier
 
@@ -916,7 +987,7 @@ class Pull(NamedTuple):
     state: str
     logs: dict
     requested: list
-    ended: list
+    ended: set
 
     @property
     def running(self):
@@ -932,11 +1003,11 @@ def pull_now(archive, name=""):
     if not found:
         return None
     name = name or found[-1]["id"]
-    summary, _, _ = archive.pull(name)
+    summary = archive.summary(name)
     kind, state = archive.state(name, summary)
     logs, requested = archive.logs(name), summary.get("departments_requested")
     return Pull(name, name == found[-1]["id"], summary, kind, state, logs, [str(item) for item in requested] if isinstance(requested, list) else [],
-                [department for department, events in logs.items() if ending(events) or state != "running"])
+                {department for department, events in logs.items() if ending(events) or state != "running"})
 
 
 def collector_health(pull, early=""):
@@ -1012,7 +1083,7 @@ def live(archive, query):
         body += f'<p><b>{len(ended)} of {plural(max(len(requested), len(logs)), "department")}</b> ended. <a href="{archive.link("/status")}">Progress and health</a></p>'
     else:
         body += f"<section><h2>Progress</h2>{pull.progress(archive)[0]}</section>"
-    body += tiles([("Files saved", f"{sum(event.get('event') == 'archived' for event in everything):,}"),
+    body += tiles([("Files saved", f"{sum(times(event) for event in everything if event.get('event') == 'archived'):,}"),
                    ("Model tokens used", f"{sum(map(spent, everything)):,}"),
                    ("Tokens in the last 10 minutes", f"{sum(spent(event) for event in everything if spent(event) and now - moment(event.get('at')) < 600):,}"), *host_tiles()])
     view, links = tabs(archive, "/live", query, (("departments", "Departments"), ("pace", "Pace"), ("problems", "Problems")))
@@ -1024,18 +1095,18 @@ def live(archive, query):
     else:
         body += departments_now(archive, name, logs, ended, running, whole(summary.get("exploring_minutes")))
         if waiting:
-            body += f'<section><h2>{"Not started yet" if running else "Never started"}: {len(waiting)}</h2><p>{", ".join(esc(department) for department in waiting)}</p></section>'
+            body += f'<section><h2>{"Not started yet" if running else "Never started"}: {len(waiting):,}</h2><p>{", ".join(esc(department) for department in waiting[:ROWS])}{f" and {len(waiting) - ROWS:,} more" if len(waiting) > ROWS else ""}</p></section>'
     return "Live", body, running
 
 
 def departments_now(archive, name, logs, ended, running, minutes):
     active, done, now = [], [], time.time()
     for department, events in logs.items():
-        used, files = f"{sum(map(spent, events)):,}", sum(event.get("event") == "archived" for event in events)
+        used, files = f"{sum(map(spent, events)):,}", sum(times(event) for event in events if event.get("event") == "archived")
         first, last = (moment(events[0].get("at")), moment(events[-1].get("at"))) if events else (now, now)
         shown = department_link(archive, name, department)
         if department in ended:
-            done.append((last, (shown, result(ending(events)), files, used, lasting(last - first), archive.queued(department))))
+            done.append((last, department, (shown, result(ending(events)), files, used, lasting(last - first))))
             continue
         text, model, left = doing(archive, department, events)
         news = next((event for event in reversed(events) if event.get("event") != "phase"), {})
@@ -1046,7 +1117,8 @@ def departments_now(archive, name, logs, ended, running, minutes):
         body += "<section><h2>Working now</h2>" + table(("Department", "What it is doing", "Uses credits|", "Saved#", "In queue#", "Tokens#", "Time so far|", "Still to come", "Latest event", "When|"), [row for _, _, row in active], "No department at this moment.") + "</section>"
     if done:
         done.sort(key=lambda item: item[0], reverse=True)
-        body += "<section><h2>Ended</h2>" + table(("Department", "Result", "Saved#", "Tokens#", "Time|", "Left in queue#"), [row for _, row in done]) + "</section>"
+        note = f'<p class="soft">The newest {ROWS} of {len(done):,}.</p>' if len(done) > ROWS else ""
+        body += f"<section><h2>Ended</h2>{note}" + table(("Department", "Result", "Saved#", "Tokens#", "Time|", "Left in queue#"), [(*row, archive.queued(department)) for _, department, row in done[:ROWS]]) + "</section>"
     return body
 
 
@@ -1067,7 +1139,7 @@ def pace(events):
     for event in events:
         if at := moment(event.get("at")):
             slot = slots.setdefault(int(at // 600), Counter())
-            slot.update({"tokens": spent(event), str(event.get("event")): 1})
+            slot.update({"tokens": spent(event), str(event.get("event")): times(event)})
     rows = [(f"{datetime.fromtimestamp(slot * 600, timezone.utc):%m-%d %H:%M}", f"{count['tokens']:,}", count["decision"], count["page"], count["archived"], count["llm_error"]) for slot, count in sorted(slots.items(), reverse=True)[:144]]
     return "<section><h2>Pace, for every 10 minutes</h2>" + table(("From (UTC)|", "Tokens#", "Model turns#", "Pages read#", "Files saved#", "Model errors#"), rows) + "</section>"
 
@@ -1091,12 +1163,12 @@ def problems(archive, pull, logs):
             if text := trouble(event):
                 groups.setdefault((department, text), []).append(event)
     rows = []
-    for (department, text), events in sorted(groups.items(), key=lambda item: -len(item[1]))[:ROWS]:
+    for (department, text), events in sorted(groups.items(), key=lambda item: -sum(map(times, item[1])))[:ROWS]:
         examples = list(dict.fromkeys(str(event["url"]) for event in reversed(events) if event.get("url")))[:3]
-        rows.append((department_link(archive, pull, department, "problems"), esc(text), len(events), esc(str(events[-1].get("at"))[11:19]), "<br>".join(map(outside, examples))))
+        rows.append((department_link(archive, pull, department, "problems"), esc(text), sum(map(times, events)), esc(str(events[-1].get("at"))[11:19]), "<br>".join(map(outside, examples))))
     body = "<section><h2>What did not work</h2>" + table(("Department", "What", "Times#", "Last|", "Newest examples"), rows, "Nothing so far.") + "</section>"
-    wanted = [(esc(department), esc(host), outside(item.get("example_url")), esc(item.get("reason"))) for department in logs for host, item in sorted(archive.beside(department, "sources.json", "pending_domains").items()) if isinstance(item, dict)]
-    return body + "<section><h2>Sites waiting for your approval</h2>" + table(("Department", "Site", "Example", "Why"), wanted[:ROWS], "None.") + "</section>"
+    wanted = ((esc(department), esc(host), outside(item.get("example_url")), esc(item.get("reason"))) for department in logs for host, item in sorted(archive.beside(department, "sources.json", "pending_domains").items()) if isinstance(item, dict))
+    return body + "<section><h2>Sites waiting for your approval</h2>" + table(("Department", "Site", "Example", "Why"), list(islice(wanted, ROWS)), "None.") + "</section>"
 
 
 # ---------------------------------------------------------------- one department
@@ -1197,7 +1269,7 @@ def saved_view(archive, department, events, _query):
 def department_page(archive, query):
     """How the agent of one department works in one pull."""
     pull, department = query.get("pull", ""), query.get("id", "")
-    summary, _, _ = archive.pull(pull)
+    summary = archive.summary(pull)
     events = archive.logs(pull, department).get(department)
     if events is None:
         raise Refused("this department has not started in this pull")
@@ -1384,7 +1456,7 @@ def file_page(archive, query):
     except (OSError, Refused):
         button = f"<p>{status('critical', 'The original is missing from the archive')}</p>"
     body = button + "<section><dl>" + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in facts) + "</dl></section>"
-    versions = [other for other in archive.entries if other.get("document_id") == entry.get("document_id")]
+    versions = [other for other in archive.of(str(entry.get("department_id"))) if other.get("document_id") == entry.get("document_id")]
     if len(versions) > 1:
         body += "<section><h2>Versions</h2>" + table(("Version", "Saved|", "Size#"), [
             (f'<a href="{archive.link("/file", id=other.get("version_id"))}">{esc(other.get("version"))}</a>' + (" (this one)" if other is entry else ""), when(other.get("collected_at")), size(other.get("size")))
