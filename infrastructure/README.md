@@ -289,7 +289,16 @@ With `--then-stop`, before the `--`, the instance stops by itself when no job ha
 credits. The archive stays on its volume, and `./infra start` brings the instance back. Ending jobs yourself, updating and restarting cancel it. The
 normal time limit still applies as a backup, so extend it for a long run.
 
-Jobs do not continue after a stop. Start them again: both applications recognize what they already have.
+Jobs do not continue after a stop. Start them again: both applications recognize what they already have. For police, this goes on with every department that
+the latest run did not finish, whatever ended it, with the same mode, workers, categories and work limits:
+
+```sh
+# EC2
+sudo archival collect police --then-stop -- --live --continue
+```
+
+Options before the `--`, such as `--no-wayback`, are not remembered. `--continue <run>` names an earlier run. A department that made no progress in two runs in a
+row is left out and named.
 
 ## Look at results safely
 

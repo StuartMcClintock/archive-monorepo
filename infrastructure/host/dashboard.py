@@ -938,7 +938,7 @@ def collector_health(pull, early=""):
     if not pull.running:
         if pull.state == "finished":
             return ("warning" if len(bad) * 4 >= max(4, len(pull.ended)) else "good"), "Finished", f"{when(pull.summary.get('finished_at'))}. {unfinished or 'Every department finished'}"
-        return ("critical", "Failed", "At least one department failed") if pull.kind == "critical" else ("critical", "Stopped", "It ended without finishing. Start the same collection again to go on")
+        return ("critical", "Failed", "At least one department failed") if pull.kind == "critical" else ("critical", "Stopped", "It ended without finishing. To go on, on the instance: sudo archival collect police --no-wayback --then-stop -- --live --continue")
     until = max((paused_until(events) for events in logs.values()), default=0)
     if until > now and not early:
         return "", "Waiting", f"For the plan limit of the model to reset, until {datetime.fromtimestamp(until, timezone.utc):%H:%M} UTC. It goes on by itself"

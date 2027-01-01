@@ -45,6 +45,7 @@ from police_archive.models import Category, Certainty, DepartmentSources
 from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.periods import redo_periods
 from police_archive.orchestration.runner import RunLockedError, run_collection
+from police_archive.orchestration.unfinished import LATEST, earlier_run
 from police_archive.processing.client import ProcessorError, SpoolExtractor
 from police_archive.scout.models import DepartmentMap
 from police_archive.scout.runner import MAPS, run_scout
@@ -80,9 +81,19 @@ def build_parser() -> argparse.ArgumentParser:
         return command
 
     collect = add("collect", "Collect records from the configured departments (live).")
-    collect.add_argument("--mode", type=Mode, choices=list(Mode), required=True)
+    collect.add_argument("--mode", type=Mode, choices=list(Mode), help="Not with --continue.")
     _add_workers(collect, "departments")
-    collect.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    which = collect.add_mutually_exclusive_group()
+    which.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    which.add_argument(
+        "--continue",
+        dest="continued",
+        nargs="?",
+        const=LATEST,
+        metavar="RUN",
+        help="Go on with what the latest run, or the named one, did not finish. Its mode, "
+        "workers, categories and work limits apply again, unless given.",
+    )
     collect.add_argument(
         "--category",
         action="append",
@@ -248,12 +259,40 @@ def _selected(configuration: Configuration, wanted: list[str] | None) -> list[De
     return [item for item in departments if item.id in wanted]
 
 
+def _unfinished(args: argparse.Namespace, configuration: Configuration) -> list[Department]:
+    """What the earlier run left. Its settings are filled in where `args` has none."""
+    settings = configuration.settings
+    earlier = earlier_run(settings.storage.archive_dir, args.continued)
+    known = {department.id: department for department in configuration.departments}
+    print(f"going on with run {earlier.run_id}: {len(earlier.unfinished)} of "
+          f"{len(earlier.requested)} departments are not finished")
+    if earlier.stuck:
+        print(f"left out, because two runs in a row made no progress: {', '.join(earlier.stuck)}. "
+              "To try them again, name them with --department")
+    if gone := [item for item in earlier.unfinished if item not in known]:
+        print(f"left out, because they are not configured any more: {', '.join(gone)}")
+    args.mode = args.mode or earlier.mode
+    if args.workers is None and earlier.workers != settings.run.workers:
+        args.workers = min(earlier.workers, settings.run.max_workers)
+    args.category = args.category or earlier.categories
+    args.limits = not earlier.no_limits if args.limits is None else args.limits
+    return [known[item] for item in earlier.unfinished if item in known]
+
+
 async def _collect(args: argparse.Namespace) -> int:
     if not args.live:
         raise SecurityConfigurationError(["live collection requires the --live flag"])
     require_live_opt_in(os.environ)
     configuration = load_configuration(args.settings, args.config)
-    departments = _selected(configuration, args.department)
+    if args.continued:
+        departments = _unfinished(args, configuration)
+        if not departments:
+            print("nothing is left to continue")
+            return 0
+    elif args.mode is None:
+        raise ConfigError("--mode is required, except with --continue")
+    else:
+        departments = _selected(configuration, args.department)
     workers, llm = _parallel(args, configuration.settings)
     services = await _preflight(configuration, args.attestation, llm)
     print(f"  departments at the same time: {workers}", flush=True)
@@ -286,8 +325,8 @@ async def _collect(args: argparse.Namespace) -> int:
     print(f"run {summary['run_id']} finished")
     print(json.dumps(summary["totals"], indent=2))
     for reason, advice in (
-        ("department_storage_limit", "run again to continue, or raise limits.max_department_bytes"),
-        ("time_limit", "run again to continue, or raise run.exploring_minutes"),
+        ("department_storage_limit", "go on with --continue, or raise limits.max_department_bytes"),
+        ("time_limit", "go on with --continue, or raise run.exploring_minutes"),
         ("archive_storage_limit", "raise storage.max_total_bytes, and the disk if it is full"),
     ):
         ids = [k for k, d in summary["departments"].items() if d["stop_reason"] == reason]
@@ -295,7 +334,7 @@ async def _collect(args: argparse.Namespace) -> int:
             print(f"stopped by a limit: {', '.join(ids)}; {advice}", file=sys.stderr)
     if halted := summary["llm"]["halted_by"]:
         print(f"model access stopped the run early: {halted}", file=sys.stderr)
-        print("archived files are kept; fix the cause and run again to continue", file=sys.stderr)
+        print("archived files are kept; fix the cause and go on with --continue", file=sys.stderr)
         return 4
     return 1 if any(d["status"] == "failed" for d in summary["departments"].values()) else 0
 
@@ -433,7 +472,7 @@ def _status(args: argparse.Namespace) -> int:
         raise ConfigError(f"no readable summary for run {args.run_id}") from exc
     if summary["status"] == "running":
         print("This run has not finished. If no collector is running, it was interrupted;")
-        print("start another run to recover. Files it finalized are kept.")
+        print("go on with: collect --live --continue. Files it finalized are kept.")
     print(json.dumps(summary, indent=2, ensure_ascii=True))
     return 0
 
