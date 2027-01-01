@@ -31,7 +31,7 @@ AWS credentials do not belong anywhere in this deployment.
 
 | Threat | Enforced by |
 | --- | --- |
-| Unapproved destination or redirect | Gateway, from its own copy of the configuration, at every hop |
+| Unapproved destination or redirect | Gateway, from its own copy of the configuration, at every hop. It also applies `own_subdomains` and `meeting_services`. Only the collector's code knows whether the official website linked to a host at such a service, so a collector that is taken over could read those of other towns |
 | SSRF, DNS rebinding | The gateway's proxy admits approved hosts on port 443 only, resolves once, requires every address to be public, and connects to that address. Chromium verifies TLS for the hostname |
 | Browser exploits | Chromium's own sandbox, in a container without a route out, credentials, archive or settings. `seccomp-chromium.json` replaces Docker's profile there, because the sandbox needs user namespaces |
 | Collector bypassing the gateway | Internal-only Docker networks. Preflight also refuses a default route |
@@ -58,8 +58,8 @@ that is non-root, without capabilities, seccomp-filtered and on a read-only root
 - **Self-checks are not proof.** Preflight reads what the kernel reports inside the collector. It
   cannot see host firewall rules or a misconfigured network. The attestation is a person's statement.
 - **The browser is exposed.** Chromium runs scripts from websites, and is the largest target here. If it
-  is taken over, it can still only reach approved hosts and
-  those below `robots_domains`, but without pacing or robots.txt, and it can
+  is taken over, it can still only reach approved hosts, those below the departments' own domains, and
+  those below `meeting_services` and `robots_domains`, but without pacing or robots.txt, and it can
   falsify what later pages contain. To allow its sandbox, its container may create user namespaces,
   which exposes more of the kernel. Rebuild its image often: `docker compose build --no-cache browser`.
 - **The gateway has internet access** and handles messages from the browser. If compromised it could reach

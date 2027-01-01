@@ -6,6 +6,7 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
+from functools import cached_property
 from pathlib import Path
 
 from police_archive.agent.state import HAS_MINUTES, LEFT_OUT, AgentState
@@ -24,6 +25,7 @@ from police_archive.models import (
     JobStatus,
     OutcomeStatus,
 )
+from police_archive.network.site_rules import SiteRules
 from police_archive.orchestration.acquire import Acquirer
 from police_archive.orchestration.slots import Place
 from police_archive.processing.client import Extractor
@@ -78,6 +80,10 @@ class JobContext:
     no_limits: bool = False
     categories: tuple[Category, ...] = tuple(Category)
 
+    @cached_property
+    def rules(self) -> dict[str, SiteRules]:
+        return self.configuration.site_rules()
+
 
 @dataclass(frozen=True)
 class JobReport:
@@ -116,6 +122,7 @@ async def run_department(
         kind for kind in Classification
         if kind.category in context.categories and kind not in run.leave_out
     )
+    rules = context.rules[department.id]
     memory = Memory(archive.directory, run.second_looks, kinds, date.today())
     queue = DownloadQueue(archive.directory, archive.sources.documents)
     if memory.damaged:
@@ -124,7 +131,13 @@ async def run_department(
         log.write("queue_unreadable")
     state = AgentState(
         department, limits, context.mode, context.categories,
-        kinds=kinds, memory=memory, queue=queue, addresses=AddressList(archive.directory),
+        kinds=kinds, rules=rules, linked_from={
+            waiting.host: waiting.found_on
+            for waiting in archive.sources.pending_domains.values()
+            if waiting.found_on and rules.service_of(waiting.host)
+            and rules.opens(waiting.host, waiting.found_on)
+        },
+        memory=memory, queue=queue, addresses=AddressList(archive.directory),
         address_only=kinds & frozenset(run.address_only),
         agendas_after_days=run.agendas_without_minutes_after_days,
         seconds=run.exploring_minutes * 60 if run.exploring_minutes else None,
@@ -190,7 +203,7 @@ def _build_result(
         (
             pending
             for pending in archive.sources.pending_domains.values()
-            if pending.host not in archive.department.allowed_hosts
+            if not context.rules[archive.department.id].opens(pending.host, pending.found_on)
         ),
         key=lambda pending: pending.host,
     )

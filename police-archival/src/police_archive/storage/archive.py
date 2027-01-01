@@ -300,6 +300,17 @@ class DepartmentArchive:
         self.save_sources()
         return pending
 
+    def record_linked_host(self, url: str, found_on: str) -> None:
+        """A host that a rule of the operator opens, because this page links to it. It is kept with
+        those that wait for a person. Only the rule tells them apart, so without it, it waits."""
+        known, now = self.sources.pending_domains.get(host_of(url)), iso()
+        self.sources.pending_domains[host_of(url)] = PendingDomain(
+            host=host_of(url), example_url=url, found_on=found_on,
+            reason="linked_from_the_official_website",
+            first_seen=known.first_seen if known else now, last_seen=now,
+        )
+        self.save_sources()
+
     def save_sources(self) -> None:
         atomic_write_json(
             self.directory / "sources.json", self.sources.model_dump(mode="json")

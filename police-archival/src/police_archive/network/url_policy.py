@@ -94,6 +94,11 @@ class HostsAndDomains(frozenset[str]):
         return super().__contains__(host) or (
             isinstance(host, str) and host.endswith(self._below))
 
+    def and_below(self, domains: Iterable[str]) -> Self:
+        made = type(self)(self, domains)
+        made._below += self._below
+        return made
+
 
 def host_of(url: str) -> str:
     return urlsplit(url).hostname or ""
@@ -122,7 +127,7 @@ def over_https(base: str, reference: str) -> str:
 
 
 def check_allowed(url: str, allowed_hosts: frozenset[str]) -> str:
-    """Normalize a URL and require an exact hostname match."""
+    """Normalize a URL and require that its host is among the allowed ones."""
     normalized = normalize_url(url)
     host = host_of(normalized)
     if host not in allowed_hosts:

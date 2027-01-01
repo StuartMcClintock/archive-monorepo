@@ -14,11 +14,13 @@ from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
+from police_archive.documents.dates import extract_spans
 from police_archive.network.url_policy import PolicyError, over_https, resolve_reference
 from police_archive.util import clean_metadata
 
 MAX_LINKS = 5_000
 EXCERPT_CHARS = 1_500
+MAX_ROW_LINKS = 12
 DOCUMENT_EXTENSIONS = frozenset({"pdf", "csv", "json", "txt", "xlsx", "docx"})
 UNSUPPORTED_EXTENSIONS = frozenset(
     "zip gz tar 7z rar xls xlsm xlsb xltm doc docm ppt pptx rtf mdb accdb exe msi dmg pkg apk "
@@ -29,9 +31,17 @@ UNSUPPORTED_EXTENSIONS = frozenset(
 _DOCUMENT_PATHS = re.compile(
     r"/(?:showpublisheddocument|documentcenter/view)/\d+"
     r"|/agendacenter/viewfile/(?:agenda|minutes|item)/"
-    r"|/archive\.aspx\?(?:[^#]*&)?adid=\d+",
+    r"|/archive\.aspx\?(?:[^#]*&)?adid=\d+"
+    r"|/api/assets/(?:[\w-]+/)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    # Companies that publish meetings: CivicClerk, IQM2, and Legistar without its calendar entries.
+    r"|/getmeetingfilestream\(fileid=\d+,plaintext=false\)"
+    r"|/citizens/fileopen\.aspx\?"
+    r"|/view\.ashx\?(?:[^#]*&)?m=(?:a|aada|m|mada|pa|f)&",
     re.IGNORECASE,
 )
+# Addresses that are only good for some hours or days, as storage services give them out.
+_EXPIRING = re.compile(
+    r"(?:^|&)(?:x-amz-(?:signature|expires)|x-goog-signature|sig|signature)=", re.IGNORECASE)
 _HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6", "caption")
 _SKIPPED_SCHEMES = ("mailto:", "tel:", "sms:", "fax:", "javascript:", "data:", "blob:")
 
@@ -72,6 +82,10 @@ class ParsedLink:
         if _DOCUMENT_PATHS.search(f"{parts.path}?{parts.query}"):
             return "document"
         return "page_or_unknown"
+
+    @property
+    def expires(self) -> bool:
+        return _EXPIRING.search(urlsplit(self.url).query) is not None
 
 
 @dataclass
@@ -129,6 +143,7 @@ def parse_page(data: bytes, url: str, content_type: str | None = None) -> Parsed
             base = url
 
     links: dict[str, ParsedLink] = {}
+    link_counts: dict[int, int] = {}
     heading: str | None = None
     for node in soup.find_all([*_HEADINGS, "a", "iframe", "embed"]):
         if len(links) >= MAX_LINKS:
@@ -148,7 +163,7 @@ def parse_page(data: bytes, url: str, content_type: str | None = None) -> Parsed
         except (PolicyError, ValueError):
             continue
         label = _text(node, 160) or _attribute(node, "title") or _attribute(node, "aria-label")
-        row = node.find_parent("tr")
+        row = _row_of(node, link_counts)
         link = ParsedLink(
             url=target,
             text=label or ("[embedded document]" if node.name != "a" else "[no label]"),
@@ -177,6 +192,25 @@ def parse_page(data: bytes, url: str, content_type: str | None = None) -> Parsed
         requires_javascript=has_script and not links and len(excerpt) < 400,
         login_form=login_form,
     )
+
+
+def _row_of(node: Tag, link_counts: dict[int, int]) -> Tag | None:
+    """The table row of a link. Some pages are one big table, and a row of that is no row: what it
+    says first would describe every link. There, the closest part of the page with a day counts."""
+    def crowded(tag: Tag) -> bool:
+        if id(tag) not in link_counts:
+            link_counts[id(tag)] = len(tag.find_all("a", limit=MAX_ROW_LINKS + 1))
+        return link_counts[id(tag)] > MAX_ROW_LINKS
+
+    row = node.find_parent("tr")
+    if row is None or not crowded(row):
+        return row
+    for part in node.parents:
+        if part is row or crowded(part):
+            return None
+        if any(span.start == span.end for span in extract_spans(_text(part, 120))):
+            return part
+    return None
 
 
 def _attribute(node: Tag, name: str) -> str:

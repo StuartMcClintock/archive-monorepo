@@ -27,6 +27,7 @@ from police_archive.config import UNLIMITED, Department, Limits, Mode
 from police_archive.documents.dates import extract_spans
 from police_archive.fetch.html import ParsedLink, ParsedPage, url_filename
 from police_archive.models import Category, Classification
+from police_archive.network.site_rules import SiteRules
 from police_archive.network.url_policy import host_of
 from police_archive.storage.memory import KNOWN, LATER, Memory, stable_url
 from police_archive.storage.queue import ADDRESS_ONLY, AddressList, DownloadQueue
@@ -62,6 +63,7 @@ class LinkRecord:
     registered: bool = False  # During this run, so the model sees that it is done.
     fresh: bool = False  # No earlier run decided on it.
     second_look: bool = False
+    outside: bool = False  # A file on a host that may not be opened. Only its address is noted.
     why: str = ""  # It was skipped.
     kind: Classification | None = None  # If only its address is noted.
     path: list[str] = field(default_factory=list)  # From an earlier run, if no page led here now.
@@ -102,6 +104,8 @@ class AgentState:
     kinds: frozenset[Classification] = frozenset(Classification)
     address_only: frozenset[Classification] = frozenset()  # Noted, but not downloaded.
     agendas_after_days: int | None = None  # Only without minutes. None: every agenda.
+    rules: SiteRules | None = None  # Hosts beyond those that a person named. The scout has none.
+    linked_from: dict[str, str] = field(default_factory=dict)  # Hosts that a rule opened, by page.
     memory: Memory | None = None  # Of earlier runs. The scout has none.
     seconds: float | None = None  # For exploring the website.
     clock: Callable[[], float] = time.monotonic
@@ -154,11 +158,44 @@ class AgentState:
         return self.tokens_in + self.tokens_out + self.tokens_estimated
 
     def add_link(self, link: ParsedLink, page_id: str | None, archived: bool) -> LinkRecord:
+        page = self.pages.get(page_id or "")
+        opens = self.may_open(link.url, page.url if page else None)
         known = self._by_url.get(link.url)
         if known:
             return self.links[known]
         record = LinkRecord(id=f"L{len(self.links) + 1}", link=link, page_id=page_id)
-        if host_of(link.url) not in self.department.allowed_hosts:
+        self._decide(record, opens, archived)
+        self.links[record.id] = record
+        self._by_url[link.url] = record.id
+        return record
+
+    def may_open(self, url: str, linked_from: str | None) -> bool:
+        """Whether the host of a link may be opened. What a rule opens stays open in this run."""
+        host = host_of(url)
+        if host in self.department.allowed_hosts or host in self.linked_from:
+            return True
+        if not (self.rules and self.rules.opens(host, linked_from)):
+            return False
+        if self.rules.service_of(host) and linked_from:
+            self.linked_from[host] = linked_from
+            for record in self.links.values():  # Seen before, on a page that could not open them.
+                if host_of(record.url) == host and (record.status == UNAPPROVED or record.outside):
+                    record.outside = False
+                    if record.status == UNAPPROVED:
+                        self._decide(record, True, False)
+        return True
+
+    def _decide(self, record: LinkRecord, opens: bool, archived: bool) -> None:
+        """What is known of a link when it is seen first."""
+        link = record.link
+        record.status = NEW
+        if not opens:
+            # Nothing is requested to note an address, so for a file its host does not matter.
+            # What is at the Internet Archive is archived already, and an address that expires is
+            # worth nothing by the time that it would be submitted.
+            record.outside = bool(self.address_only) and link.kind == "document" and not (
+                link.expires or f".{host_of(link.url)}".endswith(".archive.org"))
+        if not opens and not record.outside:
             record.status = UNAPPROVED
         elif archived:
             record.status = ARCHIVED
@@ -170,9 +207,6 @@ class AgentState:
             record.status = decided
         else:
             record.fresh = True
-        self.links[record.id] = record
-        self._by_url[link.url] = record.id
-        return record
 
     def add_page(
         self, source: LinkRecord, final_url: str, page: ParsedPage, archived: Iterable[str]
@@ -588,5 +622,6 @@ def _describe(record: LinkRecord) -> dict[str, Any]:
         "file": record.filename[:100] if record.link.kind != "page_or_unknown" else None,
         "kind": record.link.kind,
         "status": record.status,
+        "outside_host": host_of(record.url) if record.outside else None,
     }
     return {name: value for name, value in fields.items() if value}

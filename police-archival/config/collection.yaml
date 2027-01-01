@@ -6,6 +6,18 @@ schema_version: 1
 # robots.txt is asked for there, but the browser can reach these hosts, so name only companies you know.
 robots_domains: [revize.com]
 
+# Hosts that a department may use without being named one by one in the departments file. Everything
+# else that a website links to waits for you: police-archive list-pending-sources.
+# Hosts below the department's own domains, such as docs.example.gov for www.example.gov. Not below a
+# domain that other departments share, such as in.gov.
+own_subdomains: true
+# Companies that publish the minutes and agendas of towns. A town's own host there, such as
+# exampletown.portal.civicclerk.com, opens once the town's own website links to it. Name only companies
+# where each town has its own host, and that let this program in. Checked on 2027-01-01 and left out:
+# Granicus, CivicWeb and PrimeGov close their websites to it in robots.txt, Legistar answers its browser
+# with 403, and the lists of eSCRIBE stay empty without hosts that are blocked here.
+meeting_services: [civicclerk.com, iqm2.com]
+
 # Model access. Flags override ARCHIVE_LLM_* variables, which override this section. Nothing is
 # assumed for provider, backend or model, because the choice decides who is billed. Never put a
 # key or token here. See docs/llm-backends.md.

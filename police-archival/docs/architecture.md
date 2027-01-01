@@ -139,7 +139,7 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
 | `unsupported` | Needs a format or feature this tool lacks |
 | `access_denied` | HTTP 401/403/407/451 or robots.txt |
 | `unavailable` | HTTP 404/410 |
-| `pending_domain_approval` | On, or redirected to, a host nobody has approved |
+| `pending_domain_approval` | On, or redirected to, a host that neither a person nor a rule has approved |
 
 A department is `completed`, `completed_with_gaps` (finalized safely, something is missing) or
 `failed` (timeout, model failure, internal error, or no starting page could be opened).

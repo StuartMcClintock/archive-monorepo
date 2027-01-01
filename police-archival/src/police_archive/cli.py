@@ -547,13 +547,12 @@ def _status(args: argparse.Namespace) -> int:
 def _pending(args: argparse.Namespace) -> int:
     configuration = load_configuration(args.settings, args.config)
     archive = configuration.settings.storage.archive_dir
-    rows = 0
+    rows, rules = 0, configuration.site_rules()
     for path in sorted(archive.glob("US/*/*/sources.json")):
         sources = DepartmentSources.model_validate_json(path.read_text(encoding="utf-8"))
-        department = configuration.department(sources.department_id)
-        approved = department.allowed_hosts if department else frozenset()
+        known = rules.get(sources.department_id)
         for pending in sources.pending_domains.values():
-            if pending.host not in approved:
+            if not (known and known.opens(pending.host, pending.found_on)):
                 rows += 1
                 print(f"{sources.department_id}\t{pending.host}")
                 print(f"  example:  {pending.example_url}")

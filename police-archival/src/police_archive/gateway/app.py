@@ -109,8 +109,12 @@ class FetchResponse(Response):
 
 @asynccontextmanager
 async def site_proxy(configuration: Configuration) -> AsyncIterator[None]:
-    hosts = frozenset[str]().union(*(d.allowed_hosts for d in configuration.departments))
-    allowed = HostsAndDomains(hosts, configuration.settings.robots_domains)
+    settings, rules = configuration.settings, configuration.site_rules().values()
+    allowed = HostsAndDomains(
+        frozenset[str]().union(*(d.allowed_hosts for d in configuration.departments)),
+        frozenset[str](settings.robots_domains).union(
+            settings.meeting_services, *(rule.own_domains for rule in rules)),
+    )
     server = await asyncio.start_server(
         EgressProxy(allowed).handle, SITE_PROXY_HOST, SITE_PROXY_PORT, limit=MAX_HEADER_BYTES
     )

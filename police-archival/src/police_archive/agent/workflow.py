@@ -250,6 +250,14 @@ class DepartmentWorkflow:
             (page.url, page.label or "Registered collection page")
             for page in archive.sources.collection_pages
         ]
+        # Hosts that waited for a person when a rule came to open them.
+        pages += [
+            (waiting.example_url, "Linked from the official website")
+            for waiting in archive.sources.pending_domains.values()
+            if state.rules and state.rules.opens(waiting.host, waiting.found_on)
+            and ParsedLink(waiting.example_url, "").kind == "page_or_unknown"
+            and not (state.memory and state.memory.status_of(waiting.example_url))
+        ]
         to_open: list[LinkRecord] = []
         for number, (url, label) in enumerate(pages):
             if number >= len(state.department.seed_urls) and self._skip_recent() and (

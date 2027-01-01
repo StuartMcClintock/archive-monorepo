@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from police_archive.agent.relevance import looks_relevant, out_of_scope
-from police_archive.fetch.html import mask_sensitive, parse_page
+from police_archive.fetch.html import ParsedLink, mask_sensitive, parse_page
 from police_archive.models import Category
 from police_archive.network.robots import parse_robots
 from police_archive.network.throttle import HostThrottle, parse_retry_after
@@ -12,6 +12,44 @@ BASE = "https://pd.example/records/"
 
 
 class HtmlTests(unittest.TestCase):
+    def test_a_page_that_is_one_big_table_row(self) -> None:
+        """Every link would get the first date of the page."""
+        def meeting(day: int) -> str:
+            return (f"<div><a href='/m/{day}'>Jan {day}, 2024 8:30 AM</a>"
+                    f"<div><a href='/a/{day}.pdf'>Agenda</a> <a href='/n/{day}.pdf'>Minutes</a>"
+                    "</div></div>")
+        for days, crowded in ((range(4, 9), True), (range(4, 6), False)):
+            page = parse_page(
+                ("<table><tr><td>From 1/1/2024 to 12/31/2024 <a href='/x'>2023</a>"
+                 + "".join(map(meeting, days)) + "</td></tr></table>").encode(),
+                "https://pd.example/", "text/html")
+            rows = {link.url.rsplit("/", 2)[-1]: link.row for link in page.links}
+            if crowded:
+                self.assertEqual(rows["4.pdf"], "Jan 4, 2024 8:30 AM Agenda Minutes")
+                self.assertEqual(rows["8.pdf"], "Jan 8, 2024 8:30 AM Agenda Minutes")
+                self.assertIsNone(rows["x"])
+            else:  # Few links can well be one row.
+                self.assertTrue(rows["5.pdf"].startswith("From 1/1/2024"))
+
+    def test_addresses_that_are_files_or_expire(self) -> None:
+        api, cloud = "https://x.api.civicclerk.com/v1/Meetings", "https://x.blob.example/a.pdf"
+        for url, kind, expires in (
+            (f"{api}/GetMeetingFileStream(fileId=29,plainText=false)", "document", False),
+            (f"{api}/GetMeetingFileStream(fileId=29,plainText=true)", "page_or_unknown", False),
+            ("https://x.iqm2.com/Citizens/FileOpen.aspx?Type=14&ID=4", "document", False),
+            ("https://x.iqm2.com/Citizens/Detail_Meeting.aspx?ID=4", "page_or_unknown", False),
+            ("https://x.legistar.com/View.ashx?M=A&ID=1&GUID=2", "document", False),
+            ("https://x.legistar.com/View.ashx?M=IC&ID=1&GUID=2", "page_or_unknown", False),
+            ("https://content.civicplus.com/api/assets/ks-x/35567b4d-17e1-4895-add7-946240349951?c=1",
+             "document", False),
+            (f"{cloud}?skoid=1&sig=a%2B", "document", True),
+            (f"{cloud}?design=1", "document", False),
+            (f"{cloud}?X-Amz-Expires=60&X-Amz-Signature=a", "document", True),
+        ):
+            with self.subTest(url):
+                link = ParsedLink(url, "")
+                self.assertEqual((link.kind, link.expires), (kind, expires))
+
     def test_links_headings_and_resolution(self) -> None:
         page = parse_page(
             b"<h2>2021</h2><a href='jan log.pdf'>January</a><a href='#top'>Top</a>"

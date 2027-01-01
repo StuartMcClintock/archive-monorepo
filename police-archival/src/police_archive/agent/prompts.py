@@ -81,6 +81,8 @@ its own is opened instead. Never set it for a page that lists records.
 with few links or none can be a known one. Look for what is new.
 - Issue several tool calls in one turn when several links are clearly relevant.
 - When a page lists records, use register_source on that page's own link.
+- A link with an outside_host is a file on another website. Choose it like any other if it is a \
+wanted record of this place or its police, and not one of a state, a court or a company.
 - Links with status "unapproved_host" cannot be opened. If one appears to hold wanted records, use \
 request_domain_approval; a person will decide.
 - If a relevant source needs a login, a search form or an unsupported file type, use \

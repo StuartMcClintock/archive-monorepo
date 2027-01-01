@@ -169,14 +169,24 @@ agency never published.
   limits in `docker/clamd.conf` above it.
 - **Model.** Choose a provider, a backend and a model with `--llm-*` flags, `ARCHIVE_LLM_*` variables
   or the `llm` section. There is no default, because the choice decides who is billed. See below.
-- **Hosts** match exactly. `example.org` does not include `www.example.org`.
+- **Hosts** in the departments file match exactly. `example.org` does not include `www.example.org`.
+  Two rules in `collection.yaml` open more: `own_subdomains` and `meeting_services`, below.
 - **Dataset exports** that a page offers only through scripts can be listed under `dataset_urls`.
 
 Check your files offline with `police-archive validate-config`.
 
 ### Approving a new domain
 
-When an official page links to an unapproved host, it is recorded and never opened. To review:
+Two rules in `collection.yaml` approve hosts without you, and both can be switched off there:
+
+- `own_subdomains` opens every host below a department's own domains, such as `docs.example.gov` for
+  `www.example.gov`. A domain that several departments share, such as `in.gov`, does not count.
+- `meeting_services` names companies that publish minutes and agendas. A town's own host at one of them,
+  such as `exampletown.portal.civicclerk.com`, opens once the town's own website links to it.
+
+On any other host nothing is opened. If an official page links to a file there, and the file is of a
+kind in `run.address_only`, its address is noted for the Wayback Machine without asking that host for
+anything. Addresses that expire are not. For all else, the host is recorded for you. To review:
 
 1. Run `list-pending-sources`, which shows the host, an example link and where it was found.
 2. Confirm yourself that the agency uses that host. The link text and the recorded reason come from
