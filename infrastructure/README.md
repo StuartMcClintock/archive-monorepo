@@ -165,6 +165,8 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | E | `sudo archival wayback police -- --live` | [Submit public addresses to the Wayback Machine](../police-archival/docs/wayback.md). A collection starts this by itself, unless you add `--no-wayback` before `--` |
 | M | `./infra pull-findings police --checks` | Download verification reports to `police-archival/data/verifications/` |
 | M | `./infra pull-findings police --maps` | Download the scout's maps to `police-archival/data/maps/`. A later map replaces an earlier one |
+| M | `./infra wayback migrate`, `export`, `snapshot`, `restore` | [Index, back up or restore local Wayback history](../police-archival/docs/wayback.md#history-and-recovery) |
+| M | `./infra wayback backup --github OWNER/REPO` | Export, commit and push Wayback history to the specified private repository. Use `restore --github OWNER/REPO` on a new Mac |
 | M | `./infra wayback list`, `count`, `run`, `show` | [Submit to the Wayback Machine from your Mac](../police-archival/docs/wayback.md), so that the instance can be off |
 | M | `./infra pull-findings police --submissions` | Download the record of submissions to the Wayback Machine to `police-archival/data/wayback/`. Replaces your copy only if it continues it, and notes its fingerprint to publish |
 | E | `sudo archival findings police [name]` | Lists what these two left, or prints one file |
@@ -307,7 +309,8 @@ The page "Status" shows the collector and the Wayback job side by side, each wit
 
 | | Collector, on AWS | Wayback Machine job, from your Mac |
 |---|---|---|
-| Working | It wrote to its log lately | At least 2.5 addresses a minute in the last hour |
+| Working | It wrote to its log lately | At least 2 addresses a minute in the last hour |
+| Recovering | – | For an hour after a session cooldown, one capture at a time and at most one per minute |
 | Waiting | For the plan limit of the model | For the daily limit, or for the service to come back |
 | Slow | – | Fewer, or a third of the time was lost. It says how long the Internet Archive held it up, and why |
 | Needs attention | Silence, model errors, little space, many departments that got stuck, or a stop that comes too early | No results, or half of the addresses fail |

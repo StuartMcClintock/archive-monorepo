@@ -55,6 +55,87 @@ If it is still refused, it waits, and the page "Status" says for how long and wh
 gone, it tries again every 15 minutes. At its end it notes the fingerprint of the record. The record is in
 `police-archival/data/wayback/submissions.jsonl`, which is not in Git: **back it up**. A new list can be fetched during a run.
 
+## History and recovery
+
+The next live run imports earlier submissions into `wayback.sqlite3` beside the log. To do this ahead
+of time, stop the previous version of the submitter and run `./infra wayback migrate`. The command
+can run again safely. It checks the indexed prefix and imports any new lines. A crash can leave an
+incomplete final line. The next writer preserves those bytes and adds a newline before continuing.
+
+The log is still the source for the public fingerprints. SQLite also keeps per-address state,
+saved versions, run starts and finishes, and individual refusals. Back up **both** with one export.
+The Wayback Machine dashboard shows refusal counts by reason for the last hour, 24 hours, seven
+days and all runs. Old logs can recover `too-many-daily-captures` responses. They omit earlier
+session and account throttling. The counts are per response, so several hits can affect one URL.
+
+A restart honors pending submission and polling cooldowns separately. With `--limit`, an active
+submission cooldown ends the command early. A URL that receives `too-many-daily-captures` is
+deferred until 00:05 UTC the next day without spending a retry. Migration removes those charges
+from the latest daily refusals. Other URLs remain eligible. The stored times are our retry policy,
+not a guarantee of when the Internet Archive will accept the next submission.
+
+### Local exports
+
+Run these commands on the Mac that submits. Once migrated, exports can run during a submission.
+
+```bash
+./infra wayback export
+./infra wayback snapshot
+```
+
+`export` adds new data under `police-archival/data/wayback-history/`. Files under `submissions/`,
+`events/` and `runs/` are grouped by UTC day and starting row. Each file is at most 16 MiB.
+Another export on the same day creates additional files only when new records exist.
+`fingerprints.jsonl` in that directory lists the ranges, file checksums and cumulative hashes.
+Keep this directory together. `snapshot` writes a separate consistent SQLite copy to
+`police-archival/data/wayback-snapshot.sqlite3`, replacing the previous snapshot. Use the
+incremental exports for recovery. They also reconstruct the fingerprinted file.
+
+### Private GitHub backup
+
+The files contain URLs, job IDs and operational details. Keep them out of the code repository.
+Create a dedicated **private** GitHub repository, install GitHub CLI, sign in with `gh auth login`
+and configure HTTPS Git access with `gh auth setup-git`. Set a Git author name and email on this Mac.
+Replace `OWNER/REPO` with that repository's owner and name.
+
+```bash
+./infra wayback backup --github OWNER/REPO
+```
+
+This checks repository visibility, fetches the `wayback-history` branch if present, exports
+new rows, commits the export and pushes that branch without force. The private checkout lives in
+`police-archival/data/wayback-private/OWNER/REPO/`. It is independent of the local export.
+The command never commits the live database, address list or account key. If Git leaves unfinished
+changes, inspect the private checkout before retrying. Keep the existing public fingerprint workflow.
+
+Run the backup command after a collection or daily using your scheduler. For example, a daily
+cron entry with Git and `gh` on its PATH could use the following command. The Mac needs to be awake
+with credentials available. No schedule is installed by the submitter.
+
+```cron
+15 1 * * * cd /absolute/path/to/archive-monorepo && ./infra wayback backup --github OWNER/REPO
+```
+
+### Restore on a replacement Mac
+
+Install the Python environment and check out the code with its public fingerprints. Restore
+**before** fetching the address list or starting a job. Choose one of these commands.
+
+```bash
+./infra wayback restore --github OWNER/REPO
+./infra wayback restore    # from data/wayback-history/ copied to the replacement Mac
+```
+
+Recovery checks each range and digest, reconstructs the database and original log in a temporary
+directory, then checks SQLite integrity and any fingerprints in this checkout. An existing database,
+submission record or progress file prevents installation. A backup older than a known public
+fingerprint also fails. Keep other copies until recovery succeeds.
+
+The backup covers the local submitter through its last successful export. Set up the Keychain
+again with `./infra wayback key`, run `./infra wayback list` to get the latest candidates from the
+instance, and check `./infra wayback count` before resuming. Pulling submissions from an EC2
+writer transfers its submission file only. Its separate operational events stay on that machine.
+
 ## Set up the instance, once
 
 1. Create an account at <https://archive.org/account/signup>.
@@ -90,9 +171,22 @@ With `--limit` it submits only what is on the list at the start.
 
 | Limit | Here | Allowed for one account |
 |---|---|---|
-| New copies a minute | 5, and at most one look at the index every 4 seconds | 7 |
-| New copies a day | 7,200 at most | 30,000 |
+| New copies a minute | 3, and at most one look at the index every 4 seconds | 7 |
+| New copies a day | 4,320 at most | 30,000 |
 | Bytes a day (UTC) | 4.5 GB, of files whose size is known | 5 GB |
+
+Normally the submitter allows at most two simultaneous captures. When Wayback returns
+`user-session-limit`, new captures and index lookups pause for 15 minutes. The submitter
+can still check jobs Wayback already accepted. If the status endpoint itself reports a session
+limit, those checks pause too. A longer `Retry-After` takes precedence.
+
+For the first hour after the pause, the submitter allows one capture at a time and at most
+one per minute. Another session limit in that period raises the pause to 30 minutes, then
+60 minutes on each further hit. An accepted job does not erase the earlier limits. SQLite
+preserves the deadline and recovery period through restarts. Session limits never cost a URL
+a retry. The dashboard reports **Waiting** during the pause and **Recovering** at reduced speed.
+A bounded run (`--limit`) stops on a session limit. On the instance, a job with no collection
+alongside also stops on a fresh session limit.
 
 Files that nobody kept have no known size, so the Internet Archive itself can end a day early. After either limit
 the job waits until shortly after midnight UTC and says so in its log. The instance stays on meanwhile, but

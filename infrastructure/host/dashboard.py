@@ -14,9 +14,11 @@ import random
 import re
 import shutil
 import socket
+import sqlite3
 import sys
 import time
 from collections import Counter
+from contextlib import closing
 from datetime import date, datetime, timezone
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +40,7 @@ SEARCH_BYTES = 300_000_000      # of extracted text read for one search
 QUIET_MINUTES = 10              # a pull without news for this long has probably ended without finishing
 STUCK_MINUTES = 25              # one large scan can take 20 minutes, so a department may be silent for that long
 LOW_SPACE = 10_000_000_000      # bytes for archives
-SLOW_PACE = 2.5                 # addresses a minute. Without refusals it is about 4, and the Internet Archive allows no more than 7 new copies
+SLOW_PACE = 2.0                 # addresses per minute outside session recovery
 START_WAYBACK = "sudo archival wayback police -- --live"   # ./infra wayback show has another one
 CSS = """
 :root{color-scheme:light;--page:#f6f6f5;--card:#fff;--ink:#191919;--soft:#666;--line:#e2e2e0;--link:#1b64be;--full:#2370cd;--on-full:#fff;--part:#b6d5f8;--on-part:#191919;
@@ -420,13 +422,70 @@ class Submissions(NamedTuple):
     saved_bytes: int
     known: int
     unknown: int
+    limits: str = ""
+
+
+def limit_history(db):
+    now = time.time()
+    windows = tuple(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - seconds))
+                    for seconds in (3600, 86400, 604800))
+    rows = [(esc(code), *(f"{count:,}" for count in counts)) for code, *counts in db.execute("""
+        SELECT code,sum(at>=?),sum(at>=?),sum(at>=?),count(*) FROM events
+        GROUP BY code ORDER BY count(*) DESC,code
+    """, windows)]
+    latest = db.execute("SELECT at,code,retry_at,scope FROM events ORDER BY at DESC,id DESC LIMIT 1").fetchone()
+    last = ""
+    if latest:
+        at, code, until, scope = latest
+        retry = f" · {esc(scope)} cooldown until {when(until)}" if moment(until) > now else ""
+        last = f"<p>Latest — {when(at)} · {esc(code)}{retry}</p>"
+    totals = table(("Reason", "1 hour#", "24 hours#", "7 days#", "All time#"), rows, "No refusals recorded.")
+    return ("<section><h2>Wayback limits and service errors</h2>" + last + totals
+            + '<p class="soft">Counts individual responses across runs. Earlier logs only recorded some URL limits.</p></section>')
+
+
+def indexed_submissions(path, base):
+    index = path.with_name("wayback.sqlite3")
+    if not index.is_file() or index.is_symlink() or not index.resolve().is_relative_to(base.resolve()):
+        return None
+    with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        checkpoint = db.execute("SELECT bytes FROM checkpoint").fetchone()
+        info = path.stat() if path.exists() else None
+        if (info.st_size if info else 0) != (checkpoint[0] if checkpoint else 0):
+            return None  # A legacy writer or pull has advanced the log.
+        first, last = {}, {}
+        for key, latest, saved in db.execute("SELECT key,latest,first_save FROM urls"):
+            last[key] = json.loads(latest)
+            if saved:
+                first[key] = json.loads(saved)
+        total, known, count = db.execute("SELECT sum(size),count(nullif(size,0)),count(*) FROM versions").fetchone()
+        return Submissions(first, last, info.st_mtime if info else 0, total or 0, known, count - known, limit_history(db))
+
+
+def legacy_submissions(path, base):
+    if not path.is_file() or not path.resolve().is_relative_to(base.resolve()):
+        return
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                yield from _objects(line)
+    except OSError:
+        return
 
 
 def submissions(base=None):
     """Count first copies by address and known file sizes by successfully saved version."""
     base = base or BASE
     path, first, last, sizes = base / "wayback/submissions.jsonl", {}, {}, {}
-    for line in _objects(_read(path, base)):
+    try:
+        indexed = indexed_submissions(path, base)
+        if indexed:
+            return indexed
+    except (sqlite3.Error, OSError, ValueError):
+        pass  # Older installations can still serve the fingerprinted submission record.
+    for line in legacy_submissions(path, base):
         if isinstance(url := line.get("url"), str):
             last[url] = line
             if line.get("status") != "saved":
@@ -489,7 +548,7 @@ def noted_progress(base=None):
     note = next(_objects(_read(base / "wayback/progress.json", base).replace("\n", " ")), {})
     if not whole(note.get("total")) or whole(note.get("left")) > note["total"]:
         return {}, False
-    running = note.get("state") in ("submitting", "waiting", "watching") and time.time() - moment(note.get("at")) < 300
+    running = note.get("state") in ("submitting", "waiting", "watching", "recovering") and time.time() - moment(note.get("at")) < 300
     return note, running
 
 
@@ -541,6 +600,8 @@ def wayback_health(last, note, running, start):
         return ended_wayback(note, start)
     if note.get("state") == "waiting":
         return "", "Waiting", f"Until {when(note.get('until'))}: {note.get('message')}. It goes on by itself"
+    if note.get("state") == "recovering":
+        return "", "Recovering", "After a session limit, at most one new capture per minute and one at a time for an hour."
     if note.get("state") == "watching":
         return "good", "Working", "Nothing is left. It waits for what the collection finds"
     now = time.time()
@@ -560,7 +621,7 @@ def wayback_health(last, note, running, start):
         code = Counter(str(line.get("code")).replace("-", " ") for line in failed).most_common(1)[0][0]
         return "warning", "Needs attention", f"{len(failed)} of the last {len(lines)} addresses did not work, mostly: {code}.{why}"
     if len(lines) / minutes < SLOW_PACE or lost * 3 > minutes:
-        return "warning", "Slow", f"{pace}, and about 4 are normal.{why or ' It noted no reason. Time asleep also counts.'}"
+        return "warning", "Slow", f"{pace}, with a target of 3.{why or ' It noted no reason. Time asleep also counts.'}"
     return "good", "Working", f"{pace}.{why}"
 
 
@@ -589,6 +650,7 @@ def wayback_page(record, progress, start):
     first, last, latest = record.first, record.last, record.latest
     note, running = progress
     body = hero(record) + (f'<section><p><b>{percent(note)}</b> of the list is done, {note["left"]:,} left. <a href="/status">Progress and health</a></p></section>' if note else "")
+    body += record.limits
     if not last:
         return "Wayback Machine", body + f'<section><p class="soft">Nothing was submitted yet: {start}</p></section>', running
     states = Counter(line.get("status") for url, line in last.items() if url not in first)

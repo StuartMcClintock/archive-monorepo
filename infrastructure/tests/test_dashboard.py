@@ -7,6 +7,7 @@ import os
 import random
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -200,6 +201,34 @@ class DashboardTests(unittest.TestCase):
         record.write_text(json.dumps(newer | {"size": 12345}))
         self.assertIn("&lt;0.001 GB</b> across 1 saved version with known file sizes", self.page("/"))
 
+    def test_wayback_index_reports_limits_and_falls_back_if_behind(self):
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work)
+            (base / "wayback").mkdir()
+            path = base / "wayback/submissions.jsonl"
+            path.touch()
+            index = path.with_name("wayback.sqlite3")
+            db = sqlite3.connect(index)
+            db.executescript("""
+                CREATE TABLE checkpoint(bytes);
+                INSERT INTO checkpoint VALUES(0);
+                CREATE TABLE urls(key,latest,first_save);
+                CREATE TABLE versions(size);
+                CREATE TABLE events(id INTEGER PRIMARY KEY, at,code,retry_at,scope);
+            """)
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            db.executemany("INSERT INTO events(at,code) VALUES(?,?)",
+                           [(now, "http_429"), ("2000-01-01T00:00:00Z", "http_429"), (now, EVIL)])
+            db.commit()
+            db.close()
+            record = dashboard.submissions(base)
+            text = dashboard.wayback_page(record, ({}, False), "run")[1]
+            self.assertIn("Wayback limits and service errors", text)
+            self.assertIn('http_429</td>' + '<td class="n">1</td>' * 3 + '<td class="n">2</td>', text)
+            self.assertFalse(Checker(text).active)
+            path.write_text('{"url":"https://example.org","status":"saved","size":100}\n')
+            self.assertEqual(dashboard.submissions(base).saved_bytes, 100)
+
     def test_the_progress_of_the_wayback_machine_list(self):
         folder = self.base / "wayback"
         record, note = folder / "submissions.jsonl", folder / "progress.json"
@@ -256,10 +285,13 @@ class DashboardTests(unittest.TestCase):
             last = {str(n): {"status": state, "at": at(3500 * n / len(states)), "code": "bad-gateway"} for n, state in enumerate(states)} | {"old": {"status": "saved", "at": at(5000)}}
             return dashboard.wayback_health(last, {"state": "submitting", "at": at(5), "started_at": at(started), "total": 9, "left": 5, "held": held}, True, "run it")
         held = {"seconds": 2700, "times": 30, "why": "its index refused the connection"}
+        recovering = dashboard.wayback_health({}, {"state": "recovering"}, True, "run it")
+        self.assertEqual(recovering[1], "Recovering")
+        self.assertIn("one new capture per minute", recovering[2])
         self.assertEqual(health(("saved", 240)), ("good", "Working", "4.0 addresses a minute."))
         kind, word, reason = health(("saved", 90), ("sent", 200), held=held)
         self.assertEqual((kind, word), ("warning", "Slow"))
-        self.assertEqual(reason, "1.5 addresses a minute, and about 4 are normal. The Internet Archive held it up for 45 of the last 60 minutes, mostly because its index refused the connection.")
+        self.assertEqual(reason, "1.5 addresses a minute, with a target of 3. The Internet Archive held it up for 45 of the last 60 minutes, mostly because its index refused the connection.")
         self.assertEqual(health(("saved", 200), held=held)[1], "Slow")
         self.assertEqual(health(("saved", 200), held=held | {"seconds": 600})[:2], ("good", "Working"))
         self.assertIn("Time asleep", health(("saved", 90))[2])

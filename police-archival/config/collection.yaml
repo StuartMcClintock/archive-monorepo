@@ -139,9 +139,9 @@ wayback:
           meeting_minutes, meeting_transcript, newsletter, manager_report, news_release,
           meeting_agenda, meeting_packet]
   department_round: 100        # Each department gets so many before any gets more.
-  captures_per_minute: 5       # The Internet Archive allows 7 for one account,
+  captures_per_minute: 3       # The Internet Archive allows 7 for one account,
   max_daily_bytes: 4500000000  # and 5 GB a day. Files of unknown size are not counted here.
-  max_active: 6
+  max_active: 2
   keep_days: 3650              # A copy there that is not older than this is enough.
 
 # Container paths. The Compose file mounts dedicated project locations here.
