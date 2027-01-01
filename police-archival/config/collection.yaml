@@ -1,6 +1,11 @@
 # Operator-controlled settings. Mounted read-only into the containers that need it.
 schema_version: 1
 
+# Website companies that answer for the robots.txt of their customers' websites with a redirect to hosts
+# of their own. Without following it, nobody knows the rules, and the whole website stays closed. Only
+# robots.txt is asked for there, but the browser can reach these hosts, so name only companies you know.
+robots_domains: [revize.com]
+
 # Model access. Flags override ARCHIVE_LLM_* variables, which override this section. Nothing is
 # assumed for provider, backend or model, because the choice decides who is billed. Never put a
 # key or token here. See docs/llm-backends.md.

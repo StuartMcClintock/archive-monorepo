@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Iterable
+from typing import Self
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 MAX_URL_LENGTH = 2048
@@ -76,6 +78,21 @@ def _quote_non_ascii(text: str) -> str:
         char if char.isascii() else "".join(f"%{byte:02X}" for byte in char.encode("utf-8"))
         for char in text
     )
+
+
+class HostsAndDomains(frozenset[str]):
+    """Exact hosts, and every host below some domains."""
+
+    _below: tuple[str, ...]
+
+    def __new__(cls, hosts: Iterable[str], domains: Iterable[str]) -> Self:
+        made = super().__new__(cls, hosts)
+        made._below = tuple(f".{domain}" for domain in domains)
+        return made
+
+    def __contains__(self, host: object) -> bool:
+        return super().__contains__(host) or (
+            isinstance(host, str) and host.endswith(self._below))
 
 
 def host_of(url: str) -> str:

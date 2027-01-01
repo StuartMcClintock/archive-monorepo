@@ -43,7 +43,8 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
 - **A real browser, controlled by the gateway.** Many city websites refuse simple HTTP clients or build
   their pages with scripts. The gateway checks an address, asks Chromium to open it, and is the proxy
   through which Chromium connects. Chromium never follows a redirect by itself: the new address goes
-  back to the gateway. Only a page's first request is paced and checked against robots.txt; the scripts,
+  back to the gateway. A robots.txt may also be on a host below `robots_domains`, because some website
+  companies redirect there; a page or file may not. Only a page's first request is paced and checked against robots.txt; the scripts,
   styles and data that it loads from approved hosts are not. Images, video, fonts and forms are blocked.
 - **The browser does not pretend to be a person.** It keeps Chromium's own user agent, including
   `HeadlessChrome`, and adds `run.user_agent`. Any answer other than 200 is final, and its scripts do not

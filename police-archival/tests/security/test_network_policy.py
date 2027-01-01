@@ -12,11 +12,17 @@ import httpcore
 
 from police_archive.config import Limits
 from police_archive.fetch.client import FetchError, _checked
+from police_archive.gateway.app import site_proxy
 from police_archive.gateway.core import FetchRequest, GatewayCore, GatewayError
 from police_archive.network.connector import HttpsUpstream, KeptUpstream, UpstreamError
 from police_archive.network.ip_policy import is_public_address
 from police_archive.network.throttle import HostThrottle
-from police_archive.network.url_policy import PolicyError, check_allowed, normalize_url
+from police_archive.network.url_policy import (
+    HostsAndDomains,
+    PolicyError,
+    check_allowed,
+    normalize_url,
+)
 from tests.support.fakes import OfflineCase, Reply, html, no_sleep
 from tests.support.guard import NetworkBlocked
 
@@ -216,6 +222,58 @@ class GatewayTests(OfflineCase):
     async def test_compressed_bodies_are_refused(self) -> None:
         self.upstream.replies[SEED] = Reply(b"x", headers={"content-encoding": "gzip"})
         await self.refuses("content_encoding")
+
+    async def test_the_robots_file_of_a_website_company(self) -> None:
+        robots = "https://police.alphaville.example/robots.txt"
+        theirs = "https://cms2.websites.example/alphaville/robots.txt"
+        self.upstream.replies[SEED] = html("fine")
+        self.upstream.replies[robots] = Reply(status=302, headers={"location": theirs})
+        await self.refuses("robots_disallowed")  # Nobody named this company.
+        self.assertNotIn(theirs, [url for _, url, _ in self.upstream.requests])
+
+        self.configuration.settings = self.configuration.settings.model_copy(
+            update={"robots_domains": ["websites.example"]})
+        self.assertEqual(await self.fetch(), b"fine")  # It has no such file, so no rules.
+        self.upstream.replies[theirs] = Reply(b"User-agent: *\nDisallow: /records/")
+        await self.refuses("robots_disallowed")
+        self.upstream.replies[theirs] = Reply(status=403)
+        await self.refuses("robots_disallowed")
+        for elsewhere in ("https://evil.example/robots.txt", "https://evilwebsites.example/robots.txt",
+                          "https://websites.example/robots.txt",
+                          "https://cms2.websites.example/alphaville/other.txt"):
+            with self.subTest(elsewhere):
+                self.upstream.requests.clear()
+                self.upstream.replies[robots] = Reply(
+                    status=302, headers={"location": elsewhere})
+                await self.refuses("robots_disallowed")
+                self.assertEqual([url for _, url, _ in self.upstream.requests], [robots])
+
+        # Only robots.txt: a page may not be there, asked for or by a redirect.
+        self.upstream.replies[robots] = Reply(status=404)
+        await self.refuses("host_not_approved", "https://cms2.websites.example/alphaville/robots.txt")
+        self.upstream.replies[SEED] = Reply(status=302, headers={"location": theirs})
+        await self.refuses("redirect_not_approved")
+
+    def test_hosts_below_a_domain(self) -> None:
+        hosts = HostsAndDomains({"pd.example"}, ["websites.example"])
+        for host, expected in (("pd.example", True), ("cms2.websites.example", True),
+                               ("a.b.websites.example", True), ("websites.example", False),
+                               ("evilwebsites.example", False), ("x.pd.example", False),
+                               ("websites.example.evil.test", False)):
+            self.assertEqual(host in hosts, expected, host)
+        self.assertNotIn("x.example", HostsAndDomains({"pd.example"}, []))
+
+    async def test_the_browsers_way_out_includes_these_domains(self) -> None:
+        self.configuration.settings = self.configuration.settings.model_copy(
+            update={"robots_domains": ["websites.example"]})
+        with (mock.patch("police_archive.gateway.app.EgressProxy") as proxy,
+              mock.patch("asyncio.start_server", mock.AsyncMock(return_value=mock.Mock()))):
+            async with site_proxy(self.configuration):
+                pass
+        allowed = proxy.call_args.args[0]
+        self.assertIn("police.alphaville.example", allowed)
+        self.assertIn("cms2.websites.example", allowed)
+        self.assertNotIn("evil.example", allowed)
 
     async def test_robots_policy(self) -> None:
         robots = "https://police.alphaville.example/robots.txt"
