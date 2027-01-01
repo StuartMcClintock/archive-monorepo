@@ -94,6 +94,7 @@ class UpstreamResponse:
     status: int
     headers: dict[str, str]  # Lowercase names; the first value wins for duplicates.
     body: AsyncIterator[bytes]
+    waited: float = 0.0  # Seconds until the browser had a free tab.
 
 
 class Upstream(Protocol):

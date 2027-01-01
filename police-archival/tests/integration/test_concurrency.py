@@ -140,6 +140,34 @@ class ParallelTests(OfflineCase):
         ended, aside = await self.with_a_slow_website(no_limits=False)
         self.assertEqual((ended, aside), ([f"dept-{n}" for n in range(4)], []))
 
+    async def test_the_summary_says_how_long_pages_waited_for_a_tab(self) -> None:
+        chosen = self.configuration.departments[:4]
+        for number, department in enumerate(chosen[:3]):
+            reply = self.upstream.replies[department.seed_urls[0]]
+            assert isinstance(reply, Reply)
+            reply.waited = float(number)
+        # Two waits for one page: 7 for the redirect, 2 for the page.
+        moved = chosen[2].seed_urls[0]
+        self.upstream.replies[f"{moved}/new"] = self.upstream.replies[moved]
+        self.upstream.replies[moved] = Reply(
+            status=302, headers={"location": f"{moved}/new"}, waited=7.0)
+        timeout = FetchError("timeout", "too late", retryable=True)
+        real = Toolbox._read_page
+
+        async def read_page(toolbox: Toolbox, url: str) -> object:
+            if url == chosen[3].seed_urls[0]:
+                raise timeout
+            return await real(toolbox, url)
+
+        with mock.patch.object(Toolbox, "_read_page", read_page):
+            summary = await run_collection(
+                self.configuration, chosen, Mode.BACKFILL, self.dependencies(), workers=4)
+        self.assertEqual(summary["browser"], {
+            "pages": 3, "median_wait_seconds": 1.0, "wait_seconds_of_19_in_20": 9.0,
+            "longest_wait_seconds": 9.0, "timeouts": 1})
+        text = next(self.archive.glob("runs/*/summary.md")).read_text()
+        self.assertIn("3 pages: half at most 1.0 s, 19 of 20 at most 9.0 s, longest 9.0 s", text)
+
     async def test_worker_bounds(self) -> None:
         for workers in (0, 99):
             with self.assertRaises(ValueError):

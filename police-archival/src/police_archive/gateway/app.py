@@ -63,6 +63,7 @@ def _encode_meta(result: GatewayResponse) -> bytes:
         "content_length": result.content_length,
         "etag": result.etag,
         "last_modified": result.last_modified,
+        "waited": round(result.waited, 2),
     }
     return base64.b64encode(json.dumps(meta).encode())
 

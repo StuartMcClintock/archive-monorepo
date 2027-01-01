@@ -13,6 +13,8 @@ from police_archive.browser.service import META_HEADER, PORT
 from police_archive.network.connector import MAX_HEADER_BYTES, UpstreamError, UpstreamResponse
 
 _CONDITIONS = ("If-None-Match", "If-Modified-Since")
+# More than ever ask at once, so that they wait for a tab, where the browser measures it.
+_MAX_CONNECTIONS = 64
 _MARGIN_SECONDS = 15.0  # The browser reports its own timeout first.
 
 
@@ -23,7 +25,7 @@ class BrowserUpstream:
         pool: httpcore.AsyncConnectionPool | None = None,
     ) -> None:
         self._url = f"{base_url}/v1/open"
-        self._pool = pool or httpcore.AsyncConnectionPool(max_connections=8)
+        self._pool = pool or httpcore.AsyncConnectionPool(max_connections=_MAX_CONNECTIONS)
 
     @asynccontextmanager
     async def open(
@@ -60,7 +62,9 @@ class BrowserUpstream:
                 if len(raw) > MAX_HEADER_BYTES:
                     raise UpstreamError("headers_too_large", "upstream headers exceed the limit")
                 meta = json.loads(raw)
-                yield UpstreamResponse(meta["status"], meta["headers"], response.aiter_stream())
+                yield UpstreamResponse(
+                    meta["status"], meta["headers"], response.aiter_stream(), meta["waited"]
+                )
         except httpcore.TimeoutException as exc:
             raise UpstreamError("timeout", "the browser did not answer in time") from exc
         except (httpcore.NetworkError, httpcore.ProtocolError, OSError) as exc:

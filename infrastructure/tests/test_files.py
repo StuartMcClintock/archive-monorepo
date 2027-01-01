@@ -125,9 +125,10 @@ class ComposeTests(unittest.TestCase):
             self.assertEqual(host_core.compose_problems(project, config, release, 2), [], project)
 
     def test_police_browser_limits_and_overrides(self):
-        for overrides, cpus, memory in (
-            ({}, 1.5, "2g"),
-            ({"BROWSER_CPUS": "1.0", "BROWSER_MEMORY": "1536m"}, 1.0, "1536m"),
+        for overrides, cpus, memory, tabs in (
+            ({}, 1.5, "2g", "4"),
+            ({"BROWSER_CPUS": "1.0", "BROWSER_MEMORY": "1536m"}, 1.0, "1536m", "4"),
+            ({"BROWSER_CPUS": "3", "BROWSER_MEMORY": "5g", "BROWSER_TABS": "12"}, 3.0, "5g", "12"),
         ):
             with self.subTest(overrides=overrides):
                 config, _ = merged_compose("police", "police-archival", {**VARIABLES["police"], **overrides})
@@ -135,6 +136,7 @@ class ComposeTests(unittest.TestCase):
                 self.assertEqual(float(browser["cpus"]), cpus)
                 self.assertEqual(browser["mem_limit"], memory)
                 self.assertEqual(browser["memswap_limit"], memory)
+                self.assertEqual(str(browser["environment"]["BROWSER_TABS"]), tabs)
 
     def test_verifier_cannot_share_networks_or_modify_finder_results(self):
         config, release = merged_compose("police", "police-archival", VARIABLES["police"])

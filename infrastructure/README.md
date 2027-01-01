@@ -410,9 +410,11 @@ The defaults assume one application at a time. The curriculum project's guide su
 
 For a first police run, start with `--workers 2` and watch `sudo docker stats --no-stream`.
 The police browser reached its previous one-CPU limit repeatedly while the two-vCPU host had spare capacity.
-On EC2, run `sudo archival edit police env` to override `BROWSER_CPUS` and `BROWSER_MEMORY`.
+On EC2, run `sudo archival edit police env` to override `BROWSER_CPUS`, `BROWSER_MEMORY` and `BROWSER_TABS`.
 To compare with the previous limits, use `BROWSER_CPUS=1.0` and `BROWSER_MEMORY=1536m`.
-Keep the worker count fixed and compare departments completed per hour of active collection, excluding model plan pauses.
+For more than 8 workers, use a machine with 4 vCPUs and 16 GB, and start with `BROWSER_CPUS=3`, `BROWSER_MEMORY=5g` and
+`BROWSER_TABS=12`. The run's `summary.md` then shows whether pages had to wait for a free tab.
+To compare limits, keep the worker count fixed and compare departments completed per hour of active collection, excluding model plan pauses.
 
 The single limits add up to more than the machine has. That works while they do not all peak together. If they do, the kernel ends one process, and the file is reported as failed.
 

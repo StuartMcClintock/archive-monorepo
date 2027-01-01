@@ -101,7 +101,9 @@ The ceiling is `run.max_workers`. In `collect`, departments that only wait for s
 - A plan's limit is used up faster, not further: the tokens per department stay the same.
 - OpenAI advises against sharing one Codex login between simultaneous jobs. If Codex reports
   `authentication_failure` after a parallel run, log in again and use fewer workers.
-- Requests to one website or search service keep their pace, and the browser opens four pages at a time.
+- Requests to one website or search service keep their pace, and the browser opens `BROWSER_TABS`
+  addresses at a time, 4 unless you set it. `summary.md` says how long pages waited for a free tab. If that
+  is more than a few seconds, more workers only make the line longer: a page that waits too long fails as a timeout.
 - Waiting for a free model slot counts toward a department's `agent_timeout_seconds`.
 
 ## Reasoning effort
