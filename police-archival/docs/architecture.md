@@ -147,7 +147,7 @@ A department is `completed`, `completed_with_gaps` (finalized safely, something 
 
 - Records behind a search form or a button have no link. They need `dataset_urls`.
 - Servers that ignore `Accept-Encoding: identity` and compress anyway are reported as unsupported.
-- `http://` links are requested as `https://`. Sites without HTTPS cannot be collected.
+- `http://` links and redirects are requested as `https://`. Sites without HTTPS cannot be collected.
 - No legacy Office formats, archives, images, pagination by form submission, or range resume.
 - Relevance and gap detection use English keywords plus the model's judgement, and can miss things.
 - One run at a time per archive. Total size is measured at the start of a run, then counted.

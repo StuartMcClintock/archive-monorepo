@@ -35,6 +35,10 @@ _FOR_GOOD = frozenset({"same_record_as_another_link", "of_another_place"})
 _LEFT_OUT = "kind_left_out_for_now"
 _BY_RULE = frozenset({"excluded_kind_of_record", "category_not_wanted", _LEFT_OUT})
 _SECOND_DECISION = 2
+# Raised when pages that could not be opened may work now, so that each is tried once more. Files
+# have three runs anyway, and most of the others are refused by the rules of the website.
+# 2: redirects to http:// are followed over HTTPS.
+_FETCHING = 2
 _SAVED = frozenset({"collected", "unchanged", "archived", "queued", "address_only"})
 _FAILED = frozenset({"failed", "unavailable", "access_denied"})
 # Some websites write the time of the visit into every address of a file.
@@ -56,6 +60,11 @@ class LinkMemory(Strict):
     on: date
     times: int = 1  # How often it was decided.
     scope: int = 0  # What was collected then: an index into SiteMemory.scopes.
+    fetching: int = 1  # The _FETCHING of then, for a page that was not available.
+
+    @property
+    def may_work_now(self) -> bool:
+        return self.why == NO_PAGE and self.fetching < _FETCHING
 
 
 class PageMemory(Strict):
@@ -121,7 +130,7 @@ class Memory:
             return None
         if link.why in _FOR_GOOD:
             return KNOWN
-        if not self._covered[link.scope]:
+        if link.may_work_now or not self._covered[link.scope]:
             return None
         if link.why in _BY_RULE or link.times >= _SECOND_DECISION:
             return KNOWN
@@ -197,9 +206,11 @@ class Memory:
                 links.pop(key, None)
             elif why := self._decision(state, link, finished):
                 old_link = before.links.get(key)
-                again = old_link is not None and self._covered[old_link.scope]
+                again = old_link is not None and not old_link.may_work_now and (
+                    self._covered[old_link.scope])
                 links[key] = LinkMemory(
                     why=why, on=self._today, scope=scope,
+                    fetching=_FETCHING if why == NO_PAGE else 1,
                     times=old_link.times + 1 if old_link and again else 1,
                 )
         memory = SiteMemory(scopes=scopes, pages=pages, links=links)

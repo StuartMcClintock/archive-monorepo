@@ -10,11 +10,11 @@ import re
 from dataclasses import dataclass, field
 from email.message import Message
 from pathlib import PurePosixPath
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
-from police_archive.network.url_policy import PolicyError, resolve_reference
+from police_archive.network.url_policy import PolicyError, over_https, resolve_reference
 from police_archive.util import clean_metadata
 
 MAX_LINKS = 5_000
@@ -111,13 +111,6 @@ def _text(node: Tag, limit: int) -> str:
     return mask_sensitive(clean_metadata(node.get_text(" ", strip=True), limit) or "")
 
 
-def _upgrade(base: str, href: str) -> str:
-    """Agencies often link to themselves with http://. Only the HTTPS form is ever requested."""
-    if urljoin(base, href.strip()).lower().startswith("http://"):
-        return "https" + urljoin(base, href.strip())[4:]
-    return href
-
-
 def parse_page(data: bytes, url: str, content_type: str | None = None) -> ParsedPage:
     try:
         soup = BeautifulSoup(data, "html.parser", from_encoding=charset_of(content_type))
@@ -151,7 +144,7 @@ def parse_page(data: bytes, url: str, content_type: str | None = None) -> Parsed
         ):
             continue
         try:
-            target = resolve_reference(base, _upgrade(base, reference))
+            target = resolve_reference(base, over_https(base, reference))
         except (PolicyError, ValueError):
             continue
         label = _text(node, 160) or _attribute(node, "title") or _attribute(node, "aria-label")

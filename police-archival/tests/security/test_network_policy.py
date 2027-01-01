@@ -194,7 +194,11 @@ class GatewayTests(OfflineCase):
 
         for location, code in (
             ("https://evil.example/", "redirect_not_approved"),
-            ("http://police.alphaville.example/", "redirect_refused"),
+            ("http://evil.example/", "redirect_not_approved"),
+            ("http://police.alphaville.example:8080/", "redirect_refused"),
+            ("http://user@police.alphaville.example/", "redirect_refused"),
+            ("http://127.0.0.1/", "redirect_refused"),
+            ("ftp://police.alphaville.example/", "redirect_refused"),
             ("https://169.254.169.254/latest/", "redirect_refused"),
             ("//evil.example/x", "redirect_not_approved"),
         ):
@@ -205,6 +209,36 @@ class GatewayTests(OfflineCase):
 
         self.upstream.replies[hop] = Reply(status=302, headers={"location": "/hop"})
         await self.refuses("too_many_redirects")
+
+    async def test_a_redirect_to_http_is_followed_over_https(self) -> None:
+        new = "https://police.alphaville.example/new?y=1"
+        self.upstream.replies[new] = html("fine")
+        for location in ("http://police.alphaville.example/new?y=1",
+                         "HTTP://Police.Alphaville.example:80/new?y=1"):
+            with self.subTest(location):
+                self.upstream.requests.clear()
+                self.upstream.replies[SEED] = Reply(status=301, headers={"location": location})
+                self.assertEqual(await self.fetch(), b"fine")
+                self.assertEqual(self.upstream.urls(), [SEED, new])
+
+    async def test_a_website_that_insists_on_http_is_asked_only_once(self) -> None:
+        plain = {"location": SEED.replace("https:", "http:")}
+        self.upstream.replies[SEED] = Reply(status=301, headers=plain)
+        error = await self.refuses("redirect_refused")
+        self.assertFalse(error.retryable)
+        self.assertEqual(self.upstream.urls(), [SEED])
+
+    async def test_the_robots_file_may_be_behind_such_a_redirect(self) -> None:
+        site = "https://police.alphaville.example"
+        self.upstream.replies |= {
+            SEED: html("fine"),
+            f"{site}/robots.txt": Reply(
+                status=301, headers={"location": "http://police.alphaville.example/r.txt"}),
+            f"{site}/r.txt": Reply(b"User-agent: *\nDisallow: /private"),
+        }
+        self.assertEqual(await self.fetch(), b"fine")
+        self.upstream.replies[f"{site}/r.txt"] = Reply(b"User-agent: *\nDisallow: /")
+        await self.refuses("robots_disallowed")
 
     async def test_size_limits_with_and_without_a_declared_length(self) -> None:
         self.configuration = self.make_configuration(max_page_bytes=2000)

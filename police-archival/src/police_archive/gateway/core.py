@@ -30,6 +30,7 @@ from police_archive.network.url_policy import (
     PolicyError,
     check_allowed,
     host_of,
+    over_https,
     resolve_reference,
 )
 
@@ -95,6 +96,10 @@ class GatewayResponse:
     last_modified: str | None = None
     waited: float = 0.0  # Seconds until the browser had a free tab, redirects included.
     body: AsyncIterator[bytes] = field(default_factory=lambda: _empty())
+
+
+def _leads_to_http(response: UpstreamResponse) -> bool:
+    return response.headers.get("location", "").strip().lower().startswith("http://")
 
 
 async def _empty() -> AsyncIterator[bytes]:
@@ -167,6 +172,8 @@ class GatewayCore:
                     waited += response.waited
                     if response.status in _REDIRECTS:
                         next_url = self._redirect_target(current, response, hosts)
+                        if next_url in (current, *redirects) and _leads_to_http(response):
+                            raise GatewayError("redirect_refused", "only offered without HTTPS")
                     else:
                         accepted = self._accept(response, current, redirects, size_limit)
                         accepted.waited = waited
@@ -199,7 +206,8 @@ class GatewayCore:
         if not location:
             raise GatewayError("invalid_redirect", "redirect without a Location header")
         try:
-            return check_allowed(resolve_reference(current, location), hosts)
+            return check_allowed(
+                resolve_reference(current, over_https(current, location)), hosts)
         except PolicyError as exc:
             if exc.code == "host_not_approved":
                 raise GatewayError("redirect_not_approved", exc.detail, url=exc.url) from exc
@@ -286,7 +294,8 @@ class GatewayCore:
                 ):
                     if response.status in _REDIRECTS:
                         location = response.headers.get("location", "")
-                        url = check_allowed(resolve_reference(url, location), hosts)
+                        url = check_allowed(
+                            resolve_reference(url, over_https(url, location)), hosts)
                         continue
                     if response.status in (401, 403):
                         return DENY_ALL
