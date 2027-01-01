@@ -1,0 +1,6 @@
+[Unit]
+Description=Update the malware definitions of a running scanner
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/archival refresh-definitions

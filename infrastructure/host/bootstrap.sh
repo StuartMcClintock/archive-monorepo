@@ -142,7 +142,7 @@ step "install the archival command"
 rm -f /run/archival/then-stop   # a stop that is still planned must not cut this off
 install -m 0644 "$here/host_core.py" "$here/archive_data.py" "$here/dashboard.py" /usr/local/lib/archival/
 install -m 0755 "$here/archival" /usr/local/sbin/archival
-systemctl enable --now archival-disk-guard.timer archival-then-stop.timer
+systemctl enable --now archival-disk-guard.timer archival-then-stop.timer archival-definitions.timer
 systemctl enable archival-police-firewall.service
 systemctl stop archival-dashboard.service   # the next visit starts the new version
 systemctl enable archival-dashboard.socket

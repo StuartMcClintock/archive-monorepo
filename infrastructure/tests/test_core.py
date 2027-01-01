@@ -198,9 +198,9 @@ class CostTests(unittest.TestCase):
 
 class RuntimeTests(unittest.TestCase):
     def test_durations(self):
-        for text, minutes in {"2h": 120, "90m": 90, "1h30m": 90}.items():
+        for text, minutes in {"2h": 120, "90m": 90, "1h30m": 90, "6d": 8640, "1d2h3m": 1563}.items():
             self.assertEqual(host_core.parse_duration(text), minutes)
-        for text in ("", "0h", "2", "-1h", "2d", "1h 30m", "2h;id", None):
+        for text in ("", "0h", "2", "-1h", "2w", "100d", "2h1d", "1h 30m", "2h;id", None):
             with self.assertRaises(host_core.Refused):
                 host_core.parse_duration(text)
 
@@ -217,6 +217,14 @@ class RuntimeTests(unittest.TestCase):
             host_core.extend(None, 481, 3600, LIMITS)
         with self.assertRaisesRegex(host_core.Refused, "too late"):
             host_core.extend(None, 60, 226 * 60, LIMITS)
+
+    def test_a_start_of_seven_days(self):
+        week = LIMITS | {"MAX_EXTENDED_RUNTIME_MINUTES": 10080}
+        self.assertEqual(host_core.extend(None, 10080 - 240, 3600, week), 7 * 86400)
+        self.assertEqual(host_core.current_limit(f"{7 * 86400}\n", week), 7 * 86400)
+        with self.assertRaises(host_core.Refused):
+            host_core.extend(None, 10080, 3600, week)
+        self.assertEqual(host_core.current_limit(None, week), 240 * 60, "a start without an extension stays short")
 
     def test_settings_file(self):
         self.assertEqual(host_core.parse_settings("A=1\n# x\nB=vol-1\n"), {"A": 1, "B": "vol-1"})

@@ -597,6 +597,20 @@ def disk_guard(_args):
             stop_containers(containers(jobs=True), 300)
 
 
+def refresh_definitions(_args):
+    """Used by a timer. Police refuses files when its malware definitions are older than three days, so a run of a week needs new ones.
+
+    clamd loads them by itself within minutes, and goes on scanning with the old ones until then."""
+    if not any(_label(item, "service") == "clamd" for item in containers("police")):
+        return
+    try:
+        compose("police", "run", "--rm", "-T", "clamav-update", log=LOGS / "definitions-police.log")
+    except Refused as problem:
+        write_state("definitions", problem=f"malware definitions were not updated: {problem}")
+        raise
+    (STATE / "definitions.json").unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------- verification
 PROBE = """
 import socket, sys
@@ -847,6 +861,8 @@ def show_status(_args):
     print(f"archive volume: {'mounted' if os.path.ismount(DATA) else 'NOT MOUNTED'}")
     if warning := read_state("disk-guard").get("problem"):
         print(f"disk guard: {warning}")
+    if warning := read_state("definitions").get("problem"):
+        print(warning)
     if Path("/var/run/reboot-required").exists():
         print("an operating system update takes effect at the next start")
     if run("systemctl", "is-active", "docker.service", check=False).returncode:
@@ -928,7 +944,7 @@ def main():
 
     add("status", show_status, project=False, help="everything at a glance")
     add("runtime", show_runtime, project=False, help="time until the automatic stop")
-    add("extend", extend_runtime, project=False, help="extend this start, such as: extend 2h").add_argument("duration")
+    add("extend", extend_runtime, project=False, help="extend this start, such as: extend 2h or extend 6d").add_argument("duration")
     add("jobs", show_jobs, project=False, help="running collections")
     add("disk", show_disk, project=False, help="disk usage")
     data = add("data", manage_data)
@@ -976,6 +992,7 @@ def main():
     install.add_argument("--parts", type=int, required=True)
     add("build", build).add_argument("service", nargs="*", help="more services, such as a CLI backend")
     add("disk-guard", disk_guard, project=False, help="used by a timer")
+    add("refresh-definitions", refresh_definitions, project=False, help="used by a timer")
     own, separator, passed_on = _split(sys.argv[1:])
     args = parser.parse_args(own)
     args.arguments = passed_on

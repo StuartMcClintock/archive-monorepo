@@ -55,11 +55,12 @@ class Refused(Exception):
 
 # ---------------------------------------------------------------- runtime
 def parse_duration(text):
-    """'2h', '90m' or '1h30m' in minutes."""
-    match = re.fullmatch(r"(?:(\d{1,3})h)?(?:(\d{1,4})m)?", text or "")
-    minutes = int(match.group(1) or 0) * 60 + int(match.group(2) or 0) if match else 0
+    """'6d', '2h', '90m' or '1h30m' in minutes."""
+    match = re.fullmatch(r"(?:(\d{1,2})d)?(?:(\d{1,3})h)?(?:(\d{1,4})m)?", text or "")
+    days, hours, minutes = (int(part or 0) for part in match.groups()) if match else (0, 0, 0)
+    minutes += (days * 24 + hours) * 60
     if minutes < 1:
-        raise Refused(f"not a duration: {text!r}. Use a form such as 2h, 90m or 1h30m")
+        raise Refused(f"not a duration: {text!r}. Use a form such as 6d, 2h, 90m or 1h30m")
     return minutes
 
 

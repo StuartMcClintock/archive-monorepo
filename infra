@@ -41,7 +41,7 @@ On the instance, through Systems Manager
   test <project>               the project's own synthetic tests
   verify <project>             isolation checks
   logs <project> [--lines <n>] [--services]
-  jobs | disk-usage | runtime | extend <2h|90m>
+  jobs | disk-usage | runtime | extend <6d|2h|90m>
 
 <project> is curriculum or police. Starting a real collection is possible only in a terminal on the instance.
 TEXT

@@ -1,0 +1,9 @@
+[Unit]
+Description=Update malware definitions twice a day
+
+[Timer]
+OnBootSec=12h
+OnUnitInactiveSec=12h
+
+[Install]
+WantedBy=timers.target

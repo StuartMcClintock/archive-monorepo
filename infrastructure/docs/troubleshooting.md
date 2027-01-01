@@ -52,7 +52,7 @@ aws ec2 get-console-output --profile archival --region us-east-2 --latest --outp
 | Name lookups fail in containers | **E** `/etc/resolv.conf` must list the VPC's DNS server, not 127.0.0.53. `sudo systemctl restart archival-firewall archival-police-firewall` reads it again |
 | A connection is blocked that should work | **E** `sudo nft list table inet archival_guard` shows counters. Only ports 80 and 443 to public addresses are open |
 | Containers are killed, exit code 137 | Not enough memory. README, "Memory and processors" |
-| Police: definitions are too old | `./infra down police`, then `up`, which updates them |
+| Police: definitions are too old | **E** `sudo archival refresh-definitions`, which a timer also does twice a day. The scanner loads them within minutes |
 | Docker does not start | It needs the firewall and the archive volume: `systemctl status archival-firewall srv-archival.mount docker` |
 | The instance stopped during a job | The runtime was used up. Start it, extend it, and start the job again. Archived files are kept |
 
