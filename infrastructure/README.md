@@ -313,6 +313,8 @@ that the Mac's record starts with the entire instance record by comparing the si
 continued the record, the overview and Wayback Machine page read it on each refresh. The Mac serves those changes on
 the usual local port and uses a second loopback port for the tunnel. Nothing is uploaded. If the check fails, the command
 reports that those two pages show the instance alone.
+If the connection to AWS ends, for example because the instance restarts, the page says why as far as it knows, and connects again while you have it
+open. Until then it shows only one line of what it saw before. This needs the submission record on your Mac. Without one, repeat the command.
 
 The page "Status" shows the collector and the Wayback job side by side, each with a bar, about how long it still takes, and one word about its health:
 

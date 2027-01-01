@@ -422,7 +422,10 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
         tunnel, proxy.tunnel = proxy.tunnel, 1   # nothing listens there
         text = self.page("/status")
         self.assertIn("The connection to AWS ended", text)
-        self.assertRegex(text, r"Collector, on AWS, as last seen \d+ s ago</h2>")
+        self.assertEqual(text.count("Collector, on AWS"), 1)   # An old card looked like now.
+        self.assertRegex(text, r"Before that, \d+ s ago: Finished, 1 of 1 department ended\.")
+        self.assertNotIn(">Finished<", text)
+        self.assertTrue(proxy.wanted.is_set())
         proxy.tunnel, proxy.off = None, ("", "Off", "The instance is stopped")
         for path in ("/", "/status"):
             self.assertIn(">Off<", self.page(path))
@@ -448,6 +451,56 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
         record.unlink()
         self.assertIn("<strong>4</strong>", self.page("/wayback"))
         self.assertEqual((self.base / "wayback/submissions.jsonl").read_bytes(), original)
+
+    def test_the_page_on_this_mac_connects_again(self):
+        data = self.base / "mac"
+        data.mkdir()
+        proxy = dashboard_local.server(0, self.port, data, None)
+        self.addCleanup(proxy.server_close)
+        proxy.seen = time.time() - 60, dashboard.job(dashboard.COLLECTOR, ("good", "Working", "x"), "<p><b>3 of 9 departments</b> ended</p>")
+        calls, tried = [], threading.Semaphore(0)
+        answers = ["(TargetNotConnected) i-0 is not connected.", "Your session has expired. Please reauthenticate using 'aws login'.", "something else"]
+
+        def run(command, **options):
+            calls.append((command, proxy.tunnel))
+            return subprocess.CompletedProcess(command, 254, None, answers[len(calls) - 1])
+
+        class Over(Exception):
+            pass
+
+        def pause(seconds):
+            self.assertEqual(seconds, dashboard_local.RETRY_SECONDS)
+            self.assertIsNone(proxy.tunnel)
+            tried.release()
+            if len(calls) == len(answers):
+                raise Over
+
+        def loop():
+            with self.assertRaises(Over):
+                dashboard_local.reconnect(proxy, ["aws", "--profile", "mine", "start"])
+
+        with mock.patch.object(dashboard_local.subprocess, "run", run), mock.patch.object(dashboard_local.time, "sleep", pause):
+            thread = threading.Thread(target=loop, daemon=True)
+            thread.start()
+            self.assertFalse(tried.acquire(timeout=0.2))   # Nobody looks, so nothing is tried.
+            self.assertEqual(calls, [])
+            for part in ("The instance is off, or still starting", "aws login --profile mine", "The connection to AWS ended"):
+                proxy.wanted.set()
+                self.assertTrue(tried.acquire(timeout=5))
+                self.assertIn(part, proxy.off[2])
+                self.assertEqual(proxy.off[1], "Not connected")
+            thread.join(5)
+        self.assertEqual([tunnel for _, tunnel in calls], [self.port] * 3)   # Used while the command runs.
+        self.assertEqual(dashboard_local.before(proxy.seen), '<p class="soft">Before that, 60 s ago: Working, 3 of 9 departments ended.</p>')
+
+        # Connected again: the page shows AWS, and an earlier reason is forgotten.
+        proxy.tunnel, proxy.off = self.port, ("warning", "Not connected", "old")
+        threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(proxy.shutdown)
+        self.port, mine = proxy.server_address[1], self.port
+        self.addCleanup(setattr, self, "port", mine)
+        self.assertNotIn("Not connected", self.page("/status"))
+        self.assertEqual(proxy.off, dashboard_local.LOST)
 
     def test_what_a_person_should_look_at(self):
         text = self.page(f"/pull?id={PULL}")
