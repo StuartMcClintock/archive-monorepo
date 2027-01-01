@@ -302,7 +302,7 @@ row is left out and named.
 
 ## Look at results safely
 
-`./infra dashboard` shows the police archive in your browser: how many documents the Wayback Machine has because of this project and of which category, how much of that list is done, how far the running collection is and roughly how long it still takes, pulls, what deserves a check, which months are covered, search, extracted text and downloads. It
+`./infra dashboard` shows the police archive in your browser: how many documents the Wayback Machine has because of this project and of which category, how much of that list is done, how far the running collection is and roughly how long it still takes, pulls, what deserves a check, which months are covered, search, extracted text and downloads. In a pull of thousands of departments, lists show the newest 200, and the page of a department has all of it. Once the manifests pass 70 MiB, files are shown by department only. It
 is view only. Its page "Live" shows what each department of the running collection is doing, whether that uses credits, and
 how much is queued. It updates itself every 10 seconds. Choose a department to follow its agent step by step, and to see its queue, what it skipped and why, and
 what did not work. The agent's reasons come from a fixed list: free text of a model is never logged. It has no address on the internet: the page is on the instance itself, and Systems Manager brings it to your Mac.

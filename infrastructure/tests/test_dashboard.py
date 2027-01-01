@@ -825,10 +825,71 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
             return [{"at": "2026-12-30T10:00:00Z", "event": "job_started"}, *more, {"at": f"2026-12-30T10:{minutes}:00Z", "event": "job_finished", "reason": "finished"}]
         self.assertEqual(dashboard.length_of(events(30, {"event": "paused", "count": 600})), 1200)
         self.assertIsNone(dashboard.length_of(events(30)[:1]))
-        archive = mock.Mock(root=self.base / "archive", logs=lambda name: {"old": events(50)}, pull=lambda name: ({"mode": "backfill"}, [], []))
+        archive = mock.Mock(root=self.base / "archive", logs=lambda name: {"old": events(50)}, summary=lambda name: {"mode": "backfill"})
         with mock.patch.dict(dashboard.LENGTHS, clear=True):
             self.assertEqual(dashboard.lengths_for(archive, "20261231T000000Z-00000000", "backfill", {"a": events(10)}), [600, 3000])
             self.assertEqual(dashboard.lengths_for(archive, "20261231T000000Z-00000000", "backfill", {n: events(10) for n in range(15)}), [600] * 15)   # Enough of its own.
+
+    def test_a_pull_of_thousands_of_departments(self):
+        """Logs of ended departments are shortened and remembered. The pages have to show the same as with all of their events."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve() / "police"
+        run, long_ago = base / "archive/runs" / PULL, time.time() - 7200
+
+        def at(seconds):
+            return f"{datetime.fromtimestamp(long_ago + seconds, timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+        (run / "logs").mkdir(parents=True)
+        names = [f"town-{number:03}" for number in range(260)]
+        (run / "summary.json").write_text(json.dumps({"status": "running", "departments_requested": names + [f"later-{number}" for number in range(250)]}))
+        for number, name in enumerate(names):
+            events = [{"at": at(0), "event": "job_started"}]
+            for turn in range(6):
+                events += [{"at": at(200 * turn + 10), "event": "decision", "tokens_in": 1000 + number, "tokens_out": 10}, {"at": at(200 * turn + 20), "event": "archived", "version_id": "x"},
+                           {"at": at(200 * turn + 20), "event": "page", "url": "https://town.example/"}, {"at": at(200 * turn + 30), "event": "phase", "phase": "decide"},
+                           {"at": at(200 * turn + 40), "event": "resource", "status": "access_denied", "code": "http_403", "url": "https://town.example/same"}]
+            events += [{"at": at(1250), "event": "paused", "count": 60}, {"at": at(1400 + number), "event": "job_finished", "reason": "finished"}]
+            path = run / "logs" / f"{name}.jsonl"
+            path.write_text("".join(json.dumps(event) + "\n" for event in events[:-1] if number == 7) or "".join(json.dumps(event) + "\n" for event in events))
+            os.utime(path, (long_ago + 1400 + number,) * 2)
+            place = base / "archive/US/CA" / name
+            place.mkdir(parents=True)
+            (place / "queue.json").write_text(json.dumps({"files": [{}] * number}))
+        views, short = ("/live", "/live?view=pace", "/live?view=problems", "/status"), {}
+        with mock.patch.object(dashboard, "BASE", base), mock.patch.object(dashboard, "SHORT", short), mock.patch.object(dashboard.time, "time", return_value=long_ago + 7200), mock.patch.object(dashboard, "host_tiles", list):
+            with mock.patch.object(dashboard, "SHORTEN_MINUTES", 10_000):
+                whole = [self.page(view) for view in views]
+            self.assertEqual(short, {})
+            self.assertEqual([self.page(view) for view in views], whole)
+            self.assertEqual(len(short), 259, "one did not end, so nothing of it is left out")
+            self.assertLess(max(len(events) for _, events in short.values()), 20)
+            with mock.patch.object(dashboard, "_objects", side_effect=AssertionError) as read:   # Only the log of the one that did not end is read again.
+                with self.assertRaises(AssertionError):
+                    dashboard.Archive().logs(PULL)
+                self.assertEqual(read.call_count, 1)
+            self.assertIn("The newest 200 of 259", whole[0])
+            self.assertIn(">259</td>", whole[0])
+            self.assertNotIn("town-050<", whole[0])
+            self.assertIn("later-199 and 50 more", whole[0])
+            self.assertIn(f"{6 * sum(1010 + number for number in range(260)):,}", whole[0])
+            changed = run / "logs/town-003.jsonl"
+            changed.write_text(changed.read_text().replace('"tokens_in": 1003', '"tokens_in": 9003'))
+            os.utime(changed, (long_ago, long_ago))
+            self.assertIn(f"{6 * sum(1010 + number for number in range(260)) + 48_000:,}", self.page("/live"))
+
+    def test_more_files_than_fit_into_memory(self):
+        pages = ("/", "/files", f"/pull?id={PULL}")
+        entry = dashboard.Archive().entries[0]
+        with mock.patch.object(dashboard, "MANIFEST_BYTES", 10), mock.patch.object(dashboard, "PULL_BYTES", 10):
+            self.assertIn("too many files to show them all", self.page("/"))
+            self.assertIn("Latest pulls", self.page("/"))
+            self.assertIn("too many files", self.page("/files", 404))
+            self.assertIn("too large for one page", self.page(f"/pull?id={PULL}", 404))
+            file = self.page(f"/file?id={entry['version_id']}")
+            self.page("/file?id=unknown", 404)
+        self.assertEqual(file, self.page(f"/file?id={entry['version_id']}"))
+        for page in pages:
+            self.assertNotIn("too many files", self.page(page))
 
     def test_how_one_agent_works(self):
         folder = tempfile.TemporaryDirectory()
