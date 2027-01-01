@@ -15,7 +15,7 @@ from police_archive.util import iso
 
 _ALLOWED_FIELDS = frozenset(
     "url host code status tool target tokens_in tokens_out bytes sha256 version_id phase reason "
-    "count attempt format category agency waited".split()
+    "count attempt format category agency waited model effort drawn".split()
 )
 _SECRETS = re.compile(
     r"(sk-[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{8,}[A-Za-z0-9_.-]*|"

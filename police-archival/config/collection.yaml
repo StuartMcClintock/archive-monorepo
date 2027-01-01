@@ -78,6 +78,15 @@ run:
   # With no_limits, the most tokens that the collector may use for one department in one run. It
   # stops a website that never ends, not a large one: ten times limits.token_budget. null: none.
   token_ceiling: 3000000
+  # Gives this share of the departments another model or effort, to see if that finds more. Only those
+  # that were never worked on take part, and each keeps what chance gave it. A run with another setting
+  # than the baseline is not part of it. null: off. See "Trying other settings" in docs/llm-backends.md.
+  model_experiment:
+    baseline: "claude-sonnet-5-6:medium"
+    shares:
+      "claude-sonnet-5-6:high": 0.06
+      "claude-opus-5-6:medium": 0.06
+      "claude-opus-5-6:high": 0.06
 
 # Per-department defaults. A department may override any of these within hard_limits.
 limits:

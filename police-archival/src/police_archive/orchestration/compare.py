@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from police_archive.config import ConfigError, Configuration, Department, Mode
-from police_archive.llm.contract import LlmConfig, LlmConfigError, check_combination
+from police_archive.llm.contract import LlmConfig, LlmConfigError
 from police_archive.models import Category, Classification, JobStatus
+from police_archive.orchestration.experiment import parse_setting
 from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.runner import run_collection
 from police_archive.storage.memory import stable_url
@@ -51,16 +52,10 @@ def parse_settings(texts: list[str], base: LlmConfig) -> list[LlmConfig]:
         raise ConfigError("a comparison needs --compare at least twice")
     settings = []
     for text in texts:
-        model, _, effort = text.rpartition(":")
         try:
-            llm = LlmConfig.model_validate(base.model_dump() | {"model": model, "effort": effort})
-            check_combination(llm)
+            settings.append(parse_setting(text, base))
         except LlmConfigError as exc:
             raise ConfigError(f"--compare {text}: {exc}") from exc
-        except ValueError as exc:
-            raise ConfigError(
-                f"--compare {text}: must be a model ID, a colon and an effort") from exc
-        settings.append(llm)
     return settings
 
 
@@ -156,7 +151,7 @@ def differences(trials: list[Trial], departments: list[str]) -> list[dict[str, A
     return lines
 
 
-def _table(head: list[str], rows: list[list[object]]) -> list[str]:
+def table(head: list[str], rows: list[list[object]]) -> list[str]:
     lines = [head, ["---", *["---:"] * (len(head) - 1)], *rows]
     return ["", *("| " + " | ".join(str(cell) for cell in line) + " |" for line in lines)]
 
@@ -184,7 +179,7 @@ def render(trials: list[Trial], departments: list[str], both: list[str]) -> str:
              "compared. A record counts if the model chose it, right or wrong."]
     if left := [item for item in departments if item not in both]:
         lines += ["", f"Not compared, because they failed with at least one: {', '.join(left)}"]
-    lines += _table(["", *names], [
+    lines += table(["", *names], [
         ["Records chosen", *map(len, chosen)],
         ["Average share of what any setting chose", *map(share, trials)],
         ["Pages opened", *(used(trial, "pages") for trial in trials)],
@@ -196,20 +191,20 @@ def render(trials: list[Trial], departments: list[str], both: list[str]) -> str:
          *(round(trial.summary["llm"]["request_seconds"]) for trial in trials)]])
     lines += ["", "## Records by category"]
     counts = [Counter(_CATEGORY[kind] for kind in item.values()) for item in chosen]
-    lines += _table(["Category", *names], [
+    lines += table(["Category", *names], [
         [category.value, *(count[category.value] for count in counts)] for category in Category])
     lines += ["", "## Chosen by the setting of the row, not by that of the column",
               "", "Two equal settings also differ. Only a clearly larger number means something."]
-    lines += _table(["", *names], [
+    lines += table(["", *names], [
         [name, *("-" if a is b else len(a.keys() - b.keys()) for b in chosen)]
         for name, a in zip(names, chosen, strict=True)])
     lines += ["", "## Same record, other kind"]
-    lines += _table(["", *names], [
+    lines += table(["", *names], [
         [name, *("-" if a is b else sum(a[key] != b[key] for key in a.keys() & b.keys())
                  for b in chosen)]
         for name, a in zip(names, chosen, strict=True)])
     lines += ["", "## Records by department"]
-    lines += _table(["Department", *names], [
+    lines += table(["Department", *names], [
         [item, *(f"{len(trial.found[item])} ({trial.summary['departments'][item]['stop_reason']})"
                  if item in trial.summary["departments"] else "-" for trial in trials)]
         for item in departments])

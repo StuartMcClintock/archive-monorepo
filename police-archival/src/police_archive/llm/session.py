@@ -21,12 +21,51 @@ from police_archive.llm.base import (
 from police_archive.llm.contract import CONTRACT_VERSION, LlmConfig
 
 MAX_BACKOFF_SECONDS = 60.0
+# These can be about one model only, such as a limit that a plan has for Opus alone.
+_OF_ONE_MODEL = frozenset({
+    ErrorCategory.SUBSCRIPTION_EXHAUSTED,
+    ErrorCategory.UNSUPPORTED_MODEL_OR_EFFORT,
+    ErrorCategory.INVALID_CONFIGURATION,
+})
 PAUSE_MARGIN_SECONDS = 60.0  # The clocks may differ a little.
 _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_tokens")
 
 
 class ModelPaused(Exception):
     """The plan limit was reached, and the caller has work that needs no model until it resets."""
+
+
+class DepartmentModel:
+    """The run's model as one department uses it: with its own setting, and a count of who
+    answered. Nobody else counts per department, and a run that is cut off keeps this."""
+
+    def __init__(self, run: RunModel, llm: LlmConfig) -> None:
+        self._run = run
+        self._llm = llm
+        self.answers: Counter[str] = Counter()  # By the setting that was asked for.
+        self.actual: Counter[str] = Counter()  # By the model that the provider reported.
+        self.estimated_cost: float | None = None
+
+    def ensure_available(self) -> None:
+        self._run.ensure_available()
+
+    async def decide(
+        self,
+        observation: str,
+        on_failure: Callable[[LlmError, int], None] = lambda *_: None,
+        *,
+        busy: Callable[[], bool] = lambda: False,
+        on_wait: Callable[[float], None] = lambda _: None,
+    ) -> Decision:
+        def answered(llm: LlmConfig, decision: Decision) -> None:
+            self.answers[llm.setting] += 1
+            self.actual[decision.model or "not reported"] += 1
+            if decision.api_equivalent_cost_usd is not None:
+                self.estimated_cost = (
+                    self.estimated_cost or 0) + decision.api_equivalent_cost_usd
+
+        return await self._run.decide(
+            observation, on_failure, busy=busy, on_wait=on_wait, llm=self._llm, answered=answered)
 
 
 class RunModel:
@@ -65,6 +104,11 @@ class RunModel:
         self._seconds = 0.0
         self._estimated_cost: float | None = None
         self._credits_enabled: bool | None = None
+        self._by_setting: dict[str, Counter[str]] = {}
+        self.dropped: dict[str, str] = {}  # Settings that only failed themselves, and why.
+
+    def for_department(self, llm: LlmConfig) -> DepartmentModel:
+        return DepartmentModel(self, llm)
 
     def ensure_available(self) -> None:
         """Raise if an earlier failure already ruled out every further request in this run."""
@@ -78,26 +122,43 @@ class RunModel:
         *,
         busy: Callable[[], bool] = lambda: False,
         on_wait: Callable[[float], None] = lambda _: None,
+        llm: LlmConfig | None = None,
+        answered: Callable[[LlmConfig, Decision], None] = lambda *_: None,
     ) -> Decision:
         """`on_failure` is called for every failed attempt, including the last.
 
         When the plan limit is reached, this waits until it resets. `on_wait` gets the seconds
         before each wait. If the caller is `busy`, ModelPaused is raised instead of waiting.
+
+        `llm` is another setting than that of the run. If it fails for a reason that can be its
+        own, the run's setting gets the same question. If that one answers, it also gets all later
+        ones, so an extra setting never ends or pauses a run.
         """
         attempt = 0
+        doubt: LlmError | None = None
         while True:
             while (left := self._pause_left()) > 0:
                 if busy():
                     raise ModelPaused
                 on_wait(left)
                 await self._sleep(left)
+                doubt = None  # The limit was for every model.
+            used = llm or self.config
+            if doubt is not None or used.setting in self.dropped:
+                used = self.config
             try:
-                decision = await self._attempt(observation)
+                decision = await self._attempt(observation, used)
                 if decision is None:
                     continue
+                if doubt is not None and llm is not None:
+                    self._drop(llm, doubt)
+                answered(used, decision)
                 return decision
             except LlmError as exc:
                 on_failure(exc, attempt)
+                if used != self.config and exc.category in _OF_ONE_MODEL:
+                    doubt = exc
+                    continue
                 if self._pause_left() > 0 and exc.category is ErrorCategory.SUBSCRIPTION_EXHAUSTED:
                     continue
                 if not exc.retryable or attempt >= self.config.max_retries:
@@ -108,6 +169,12 @@ class RunModel:
             attempt += 1
             self._counts["retries"] += 1
             await self._sleep(delay)  # Outside the slot, so other departments can proceed.
+
+    def _drop(self, llm: LlmConfig, error: LlmError) -> None:
+        if llm.setting not in self.dropped:
+            self.dropped[llm.setting] = error.label
+            self._say(f"{llm.setting} is not used any more in this run ({error.label}). "
+                      f"{self.config.setting} goes on with its departments")
 
     def _delay(self, error: LlmError, attempt: int) -> float:
         if error.retry_after is not None:
@@ -136,7 +203,7 @@ class RunModel:
         self._say(f"the plan limit was reached. Waiting for it to reset, until {until:%H:%M} UTC")
         return True
 
-    async def _attempt(self, observation: str) -> Decision | None:
+    async def _attempt(self, observation: str, llm: LlmConfig) -> Decision | None:
         """None if the limit was reached while this waited for its turn."""
         async with self._slots:
             self.ensure_available()  # Another request may have failed for good while this waited.
@@ -145,22 +212,28 @@ class RunModel:
             self._counts["requests"] += 1
             started = time.monotonic()
             try:
-                decision = await self._client.decide(observation)
+                decision = await (
+                    self._client.decide(observation) if llm == self.config
+                    else self._client.decide(observation, llm))
             except BaseException as exc:
                 self._counts["failed"] += 1
                 if (
                     isinstance(exc, LlmError)
                     and exc.category in RUN_FATAL
+                    and (llm == self.config or exc.category not in _OF_ONE_MODEL)
                     and not self._pause(exc)
                 ):
                     self.halted = self.halted or exc
                 raise
             finally:
                 self._seconds += time.monotonic() - started
-        self._record(decision)
+        self._record(decision, llm, time.monotonic() - started)
         return decision
 
-    def _record(self, decision: Decision) -> None:
+    def _record(self, decision: Decision, llm: LlmConfig, seconds: float) -> None:
+        own = self._by_setting.setdefault(llm.setting, Counter())
+        own.update(answers=1, input_tokens=decision.input_tokens or 0,
+                   output_tokens=decision.output_tokens or 0, seconds=round(seconds))
         self._counts["successful"] += 1
         self._paused_in_a_row = 0.0
         self._models[decision.model or "not reported"] += 1
@@ -197,6 +270,8 @@ class RunModel:
             "request_seconds": round(self._seconds, 3),
             "pauses": self._counts["pauses"],  # Until a plan limit had reset.
             "paused_seconds": round(self._paused),
+            "by_setting": {name: dict(own) for name, own in self._by_setting.items()},
+            "dropped_settings": dict(self.dropped),
             "usage": {
                 name: {
                     "reported_total": self._tokens[name]

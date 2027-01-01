@@ -842,6 +842,20 @@ def redo_periods(args):
     print(printable(done.stdout), end="")
 
 
+def model_report(args):
+    """Compare the models and efforts that chance gave to departments. Also works during a collection."""
+    need_volume()
+    if args.project != "police":
+        raise Refused("only police tries several models")
+    if read_state("built-police").get("commit") != current_release("police").name:
+        raise Refused("the current release is not built. On your Mac: ./infra update police")
+    check_policy("police", current_release("police"))
+    done = compose("police", "--profile", "*", "run", "--rm", "-T", "--no-deps", "collector", "model-report", "--sample", str(args.sample), check=False)
+    if done.returncode:
+        raise Refused(printable(done.stderr.strip().splitlines()[-1] if done.stderr.strip() else "the report failed"))
+    print(printable(done.stdout).replace("/data/archive/", f"{DATA}/police/archive/"), end="")
+
+
 def manage_data(args):
     """List, set aside, restore or delete collected data."""
     need_volume()
@@ -1001,6 +1015,7 @@ def main():
     data.add_argument("name", nargs="?", help='a name from the list. For delete also "current"')
     add("pulls", show_pulls).add_argument("pull", nargs="?", metavar="id")
     add("periods", redo_periods).add_argument("--dry-run", action="store_true", help="show the result, change nothing")
+    add("model-report", model_report).add_argument("--sample", type=int, default=50, help="records per setting to list for judging by eye")
     logs = add("logs", show_logs)
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--wayback", action="store_true", help="the latest submission to the Wayback Machine")

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import date
 from functools import cached_property
 from pathlib import Path
@@ -17,16 +18,18 @@ from police_archive.eventlog import EventLog
 from police_archive.fetch.client import Fetcher
 from police_archive.fetch.retry import Sleep
 from police_archive.llm.base import LlmError
-from police_archive.llm.session import RunModel
+from police_archive.llm.session import DepartmentModel, RunModel
 from police_archive.models import (
     Category,
     Classification,
     DepartmentResult,
     JobStatus,
+    ModelUse,
     OutcomeStatus,
 )
 from police_archive.network.site_rules import SiteRules
 from police_archive.orchestration.acquire import Acquirer
+from police_archive.orchestration.experiment import Assignment
 from police_archive.orchestration.slots import Place
 from police_archive.processing.client import Extractor
 from police_archive.storage.archive import DepartmentArchive, uncovered_between
@@ -79,6 +82,7 @@ class JobContext:
     storage: ByteBudget
     no_limits: bool = False
     categories: tuple[Category, ...] = tuple(Category)
+    assignments: Mapping[str, Assignment] = field(default_factory=dict)
 
     @cached_property
     def rules(self) -> dict[str, SiteRules]:
@@ -101,9 +105,15 @@ async def run_department(
         ceiling = context.configuration.settings.run.token_ceiling
         limits = without_work_limits(limits, ceiling)
     log = EventLog(context.run_dir / "logs" / f"{department.id}.jsonl")
-    log.write("job_started", status=context.mode.value)
-    archive = DepartmentArchive(context.archive_root, department, context.index)
     dependencies = context.dependencies
+    default = dependencies.model.config
+    assignment = context.assignments.get(department.id) or Assignment(default)
+    if assignment.llm.setting in dependencies.model.dropped:
+        assignment = Assignment(default)  # It no longer is what chance chose.
+    model = dependencies.model.for_department(assignment.llm)
+    log.write("job_started", status=context.mode.value, model=assignment.llm.model,
+              effort=assignment.llm.effort, drawn=assignment.drawn or None)
+    archive = DepartmentArchive(context.archive_root, department, context.index)
     acquirer = Acquirer(
         department=department,
         limits=limits,
@@ -146,7 +156,7 @@ async def run_department(
     try:
         async with asyncio.timeout(limits.agent_timeout_seconds) as timeout:
             state.on_pause = lambda seconds: timeout.reschedule((timeout.when() or 0) + seconds)
-            stop = await DepartmentWorkflow(state, acquirer, dependencies.model, place).run()
+            stop = await DepartmentWorkflow(state, acquirer, model, place).run()
         reason = stop.value
         if stop is StopReason.NO_ACCESSIBLE_SOURCE:
             error = "no starting page or dataset could be opened"
@@ -169,8 +179,17 @@ async def run_department(
     if error:
         log.write("job_error", reason=reason, code=error)
 
-    result = _build_result(context, archive, acquirer, state, started, reason, error)
+    result = _build_result(
+        context, archive, acquirer, state, started, reason, error, _use(assignment, model))
     return _finalize(context, archive, result, log)
+
+
+def _use(assignment: Assignment, model: DepartmentModel) -> ModelUse:
+    cost = model.estimated_cost
+    return ModelUse(
+        model=assignment.llm.model, effort=assignment.llm.effort, drawn=assignment.drawn,
+        answers=dict(model.answers), actual_models=dict(model.actual),
+        api_equivalent_estimate_usd=None if cost is None else round(cost, 6))
 
 
 def _build_result(
@@ -181,6 +200,7 @@ def _build_result(
     started: str,
     reason: str,
     error: str | None,
+    llm: ModelUse,
 ) -> DepartmentResult:
     outcomes = list(acquirer.outcomes.values())
     counts = Counter(outcome.status.value for outcome in outcomes)
@@ -261,6 +281,7 @@ def _build_result(
             "output_tokens": state.tokens_out if reported else None,
             "agent_turns_without_token_usage": state.turns_without_usage,
         },
+        llm=llm,
     )
 
 

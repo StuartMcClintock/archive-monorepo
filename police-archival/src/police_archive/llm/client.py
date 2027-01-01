@@ -17,7 +17,6 @@ class BrokerClient:
         self._agent = agent
         self._client = client
         self._config = config
-        self._selection = config.model_dump(include={"model", "effort", "timeout_seconds"})
 
     @classmethod
     def connect(
@@ -33,17 +32,20 @@ class BrokerClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def check(self) -> str:
+    def _selection(self, other: LlmConfig | None) -> dict[str, object]:
+        return (other or self._config).model_dump(include={"model", "effort", "timeout_seconds"})
+
+    async def check(self, other: LlmConfig | None = None) -> str:
         """Confirm the broker is the selected one and is authenticated. Returns how."""
-        data = await self._post("/v1/check", self._selection, 120)
+        data = await self._post("/v1/check", self._selection(other), 120)
         if (data.get("provider"), data.get("backend")) != (
             self._config.provider, self._config.backend,
         ):
             raise LlmError(ErrorCategory.INVALID_CONFIGURATION, "wrong_broker")
         return str(data.get("authentication"))
 
-    async def decide(self, observation: str) -> Decision:
-        body = self._selection | {"observation": observation, "agent": self._agent}
+    async def decide(self, observation: str, other: LlmConfig | None = None) -> Decision:
+        body = self._selection(other) | {"observation": observation, "agent": self._agent}
         data = await self._post("/v1/decide", body, self._config.timeout_seconds + 30)
         try:
             return Decision.model_validate(data)

@@ -7,7 +7,7 @@ from typing import Any, Protocol
 
 from pydantic import Field
 
-from police_archive.llm.contract import EffortName, ModelId, PositiveInt
+from police_archive.llm.contract import EffortName, LlmConfig, ModelId, PositiveInt
 from police_archive.llm.roles import AgentName
 from police_archive.models import Strict
 
@@ -135,8 +135,9 @@ class Backend(Protocol):
 
 
 class DecisionModel(Protocol):
-    async def decide(self, observation: str) -> Decision:
-        """Choose tool calls for one observation, or raise LlmError."""
+    async def decide(self, observation: str, other: LlmConfig | None = None) -> Decision:
+        """Choose tool calls for one observation, or raise LlmError. `other` replaces the model
+        and effort that the client was made with, for this request."""
 
 
 def count(value: Any) -> int | None:

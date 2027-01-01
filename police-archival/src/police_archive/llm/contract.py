@@ -106,6 +106,10 @@ class LlmConfig(Strict):
     max_retries: NonNegativeInt = 2
     max_concurrency: PositiveInt = 1
 
+    @property
+    def setting(self) -> str:
+        return f"{self.model}:{self.effort or 'default'}"
+
 
 def add_llm_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("LLM configuration (contract 1.0)")
