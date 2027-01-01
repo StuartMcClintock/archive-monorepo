@@ -8,6 +8,7 @@ computer, and an address on any other host is refused.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import os
 import ssl
@@ -20,6 +21,7 @@ from typing import Any, Literal
 import httpcore
 import uvicorn
 
+from police_archive.browser.cdp import BrowserError
 from police_archive.browser.chromium import Chromium
 from police_archive.browser.service import create_app, tabs_from
 from police_archive.config import Configuration, Department, Limits, Settings
@@ -249,6 +251,22 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         # All at once. Chromium itself opens at most six connections to one website.
         self.assertLess((await waits(12))[-1], 0.5)
 
+    async def test_closing_a_session_leaves_the_others_alone(self) -> None:
+        self.chromium._most_sessions = 2
+        connection = await self.chromium._running()
+
+        async def contexts() -> int:
+            await asyncio.sleep(0.2)
+            return len((await connection.send("Target.getBrowserContexts"))["browserContextIds"])
+        await self.get("/reload", "page")  # Its cookie is there now.
+        for host in ("one", "two", "three"):
+            async with self.chromium._tab(connection, host):
+                self.assertIn(b"q1.pdf", (await self.get("/logs", "page"))[1])
+        self.assertEqual(await contexts(), 2)
+        before = self.site.paths().count("/reload")
+        self.assertIn(b"second visit", (await self.get("/reload", "page"))[1])
+        self.assertEqual(self.site.paths().count("/reload"), before + 1)  # Still the same session.
+
     async def test_chromium_is_started_again_after_a_crash(self) -> None:
         await self.get("/logs", "page")
         connection = self.chromium._connection
@@ -257,6 +275,105 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.5)
         self.assertIn("Chrome/", await self.chromium.check())
         self.assertIn(b"q1.pdf", (await self.get("/logs", "page"))[1])
+
+
+class FakeConnection:
+    """Answers the commands about sessions and tabs, and remembers them."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.sent: list[tuple[str, str]] = []
+        self.open: dict[str, str] = {}  # The session of each tab.
+        self.broken = ""  # The command that fails.
+        self.number = 0
+
+    async def send(self, method: str, params: dict[str, Any] | None = None,
+                   session: str | None = None) -> dict[str, Any]:
+        await asyncio.sleep(0)
+        params = params or {}
+        context = params.get("browserContextId", "")
+        self.sent.append((method.partition(".")[2], context))
+        if method.endswith(self.broken or "-"):
+            raise BrowserError("browser_command_failed", "synthetic")
+        self.number += 1
+        if method == "Target.createTarget":
+            self.open[f"T{self.number}"] = context
+        if method == "Target.closeTarget":
+            del self.open[params["targetId"]]
+        if method == "Target.disposeBrowserContext":
+            assert context not in self.open.values(), "closed under an open page"
+        return {"browserContextId": f"C{self.number}", "targetId": f"T{self.number}",
+                "sessionId": f"S{self.number}"}
+
+    def forget(self, session: str) -> None:
+        pass
+
+    def sessions(self) -> int:
+        """How many Chromium has now."""
+        names = [name for name, _ in self.sent]
+        return names.count("createBrowserContext") - names.count("disposeBrowserContext")
+
+
+class SessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.connection = FakeConnection()
+        self.chromium = Chromium("none", "none", tabs=12, sessions=3)
+
+    async def visit(self, host: str, during: Any = None) -> None:
+        async with self.chromium._tab(self.connection, host):  # type: ignore[arg-type]
+            if during:
+                await during
+        await asyncio.sleep(0.001)  # For what closes in the background.
+
+    def created(self) -> int:
+        return [name for name, _ in self.connection.sent].count("createBrowserContext")
+
+    async def test_only_the_latest_sessions_are_kept(self) -> None:
+        for host in ("a", "b", "c", "a", "d"):
+            await self.visit(host)
+        self.assertEqual((self.created(), self.connection.sessions()), (4, 3))
+        await self.visit("a")  # It was used after b, so it is still there.
+        self.assertEqual(self.created(), 4)
+        await self.visit("b")
+        self.assertEqual((self.created(), self.connection.sessions()), (5, 3))
+        for number in range(500):
+            await self.visit(f"{number}")
+        self.assertEqual(self.connection.sessions(), 3)
+        self.assertEqual((len(self.chromium._sessions), self.chromium._closing), (3, set()))
+
+    async def test_a_session_with_an_open_page_stays(self) -> None:
+        done = asyncio.Event()
+        slow = [asyncio.create_task(self.visit(f"slow{n}", done.wait())) for n in range(5)]
+        for number in range(20):
+            await self.visit(f"{number}")
+        self.assertEqual(self.created(), 25)
+        await self.visit("slow0")
+        self.assertEqual(self.created(), 25)
+        done.set()
+        await asyncio.gather(*slow)
+        await self.visit("last")
+        self.assertEqual(self.connection.sessions(), 3)
+
+    async def test_pages_of_one_new_website_share_a_session(self) -> None:
+        await asyncio.gather(*(self.visit("a") for _ in range(9)))
+        self.assertEqual(self.created(), 1)
+
+    async def test_failures_and_cancelled_pages_keep_no_session_open(self) -> None:
+        for broken in ("createTarget", "attachToTarget", "closeTarget"):
+            self.connection.broken = broken
+            with contextlib.suppress(BrowserError):
+                await self.visit("a")
+        self.connection.broken = ""
+        for host in ("a", "b"):
+            page = asyncio.create_task(self.visit(host, asyncio.sleep(9)))
+            await asyncio.sleep(0.01)
+            page.cancel()
+            await asyncio.gather(page, return_exceptions=True)
+        self.assertEqual({s.tabs for s in self.chromium._sessions.values()}, {0})
+        self.connection.broken = "setDownloadBehavior"  # Then it would accept downloads.
+        with self.assertRaises(BrowserError):
+            await self.visit("new")
+        self.assertNotIn("new", self.chromium._sessions)
 
 
 class TabsTests(unittest.TestCase):

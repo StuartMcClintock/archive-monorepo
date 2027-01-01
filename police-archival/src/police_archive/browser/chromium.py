@@ -41,6 +41,8 @@ FLAGS = (
 SKIPPED = ("Image", "Media", "Font")
 HTML_TYPES = ("text/html", "application/xhtml+xml")
 TABS = 4
+# Websites that keep their cookies and cache. Each takes megabytes, and a long run sees thousands.
+SESSIONS = 40
 MAX_RELOADS = 3
 MAX_HTML_CHARACTERS = 20_000_000
 SETTLE_SECONDS = 8.0
@@ -66,14 +68,26 @@ class _Answer:
     request: str | None = None  # Set while Chromium holds the body back for us.
 
 
+@dataclass
+class _Session:
+    """What one website's pages share."""
+
+    context: str
+    tabs: int = 0  # Open now. Only a session without any may be closed.
+
+
 class Chromium:
     def __init__(
-        self, program: str, proxy: str, extra_flags: Sequence[str] = (), tabs: int = TABS
+        self, program: str, proxy: str, extra_flags: Sequence[str] = (), tabs: int = TABS,
+        sessions: int = SESSIONS,
     ) -> None:
         self._program = program
         self._flags = (*FLAGS, f"--proxy-server={proxy}", *extra_flags)
         self._connection: Connection | None = None
-        self._contexts: dict[str, str] = {}
+        self._sessions: dict[str, _Session] = {}  # By host, the latest used at the end.
+        self._most_sessions = sessions
+        self._choosing = asyncio.Lock()
+        self._closing: set[asyncio.Task[None]] = set()
         self._user_agent = ""
         self._starting = asyncio.Lock()
         self._tabs = asyncio.Semaphore(tabs)
@@ -91,7 +105,7 @@ class Chromium:
 
     async def _stop(self) -> None:
         connection, self._connection = self._connection, None
-        self._contexts.clear()
+        self._sessions.clear()
         if connection:
             await connection.close()
 
@@ -110,18 +124,38 @@ class Chromium:
                 raise BrowserError("browser_failed", "a page could not run a script")
         return self._user_agent
 
-    async def _context(self, connection: Connection, host: str) -> str:
-        """Cookies are shared by one host's pages, never between hosts, and live in memory only."""
-        if host not in self._contexts:
-            created = await connection.send(
-                "Target.createBrowserContext", {"disposeOnDetach": True}
-            )
-            self._contexts[host] = created["browserContextId"]
-            await connection.send(
-                "Browser.setDownloadBehavior",
-                {"behavior": "deny", "browserContextId": created["browserContextId"]},
-            )
-        return self._contexts[host]
+    async def _session(self, connection: Connection, host: str) -> _Session:
+        """Cookies are shared by one host's pages, never between hosts, and live in memory only.
+        The caller has one more tab in it from now on, and takes it off `tabs` at the end."""
+        async with self._choosing:  # Two pages of a new host must not get a session each.
+            session = self._sessions.pop(host, None)
+            if session is None:
+                created = await connection.send(
+                    "Target.createBrowserContext", {"disposeOnDetach": True}
+                )
+                session = _Session(created["browserContextId"])
+                await connection.send(
+                    "Browser.setDownloadBehavior",
+                    {"behavior": "deny", "browserContextId": session.context},
+                )
+            self._sessions[host] = session
+            session.tabs += 1
+        self._close_idle(connection)
+        return session
+
+    def _close_idle(self, connection: Connection) -> None:
+        """Those that were not used for the longest time. Their websites get a new one later."""
+        async def dispose(context: str) -> None:
+            with contextlib.suppress(BrowserError):
+                await connection.send("Target.disposeBrowserContext", {"browserContextId": context})
+
+        surplus = len(self._sessions) - self._most_sessions
+        idle = [host for host, session in self._sessions.items() if not session.tabs]
+        for host in idle[: max(0, surplus)]:
+            # A task of its own, because the page that caused this can be cancelled.
+            task = asyncio.create_task(dispose(self._sessions.pop(host).context))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
 
     @asynccontextmanager
     async def _tab(
@@ -131,14 +165,15 @@ class Chromium:
         asked = loop.time()
         async with self._tabs:
             waited = loop.time() - asked
-            context = await self._context(connection, host)
-            target = (
-                await connection.send(
-                    "Target.createTarget", {"url": "about:blank", "browserContextId": context}
-                )
-            )["targetId"]
-            session = ""
+            shared = await self._session(connection, host)
+            target = session = ""
             try:
+                target = (
+                    await connection.send(
+                        "Target.createTarget",
+                        {"url": "about:blank", "browserContextId": shared.context},
+                    )
+                )["targetId"]
                 session = (
                     await connection.send(
                         "Target.attachToTarget", {"targetId": target, "flatten": True}
@@ -147,8 +182,12 @@ class Chromium:
                 yield target, session, waited
             finally:
                 connection.forget(session)
-                with contextlib.suppress(BrowserError):
-                    await connection.send("Target.closeTarget", {"targetId": target})
+                try:
+                    if target:
+                        with contextlib.suppress(BrowserError):
+                            await connection.send("Target.closeTarget", {"targetId": target})
+                finally:
+                    shared.tabs -= 1
 
     @asynccontextmanager
     async def open(
