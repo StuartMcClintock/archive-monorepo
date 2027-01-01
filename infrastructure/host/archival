@@ -40,6 +40,7 @@ CLEAN = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.
 MIB = 1024 * 1024
 MAX_LIST_BYTES = 50 * MIB   # of departments, unpacked. All of the United States is about 3 MiB.
 LIVE_PHRASE = "I-AM-AUTHORIZED-TO-COLLECT"   # police-archival/src/police_archive/security/preflight.py
+LOG_NAMES = {"wayback": "wayback", "reviewer": "review"}   # jobs that run beside others, and their option of "archival logs"
 OWNERS = {"curriculum": 10100, "police": 10005}   # who may read the project's secret files
 
 
@@ -114,7 +115,7 @@ def containers(project=None, jobs=False):
     found = [json.loads(line) for line in run("docker", "ps", "--no-trunc", "--format", "{{json .}}", *filters).stdout.splitlines()]
     if not jobs:
         return found
-    services = {(p["compose_name"], p[name]) for p in PROJECTS.values() for name in ("job_service", "finder_service", "verifier_service", "wayback_service") if name in p}
+    services = {(p["compose_name"], p[name]) for p in PROJECTS.values() for name in ("job_service", "finder_service", "verifier_service", "wayback_service", "reviewer_service") if name in p}
     return [item for item in found if (_label(item, "project"), _label(item, "service")) in services]
 
 
@@ -488,6 +489,13 @@ def wayback(args):
     start_job(args, "wayback_service", "police_archive.wayback.submit")
 
 
+def review_call_logs(args):
+    """Judge which saved call logs hold private details, in the background, also beside a collection. Without --live it only shows what is known."""
+    if args.project != "police":
+        raise Refused("only police has call logs")
+    start_job(args, "reviewer_service", "review-call-logs")
+
+
 def findings(args):
     """List what the finder and the scout left, or print one file to copy into the registry on your Mac."""
     need_volume()
@@ -514,9 +522,10 @@ def start_job(args, service, command):
     missing = [name for name, reached in states.items() if not reached]
     if missing:
         raise Refused(f"not ready for live collection. Missing: {', '.join(missing)}")
-    # Submitting to the Wayback Machine uses neither the websites, the model nor much memory, so it may run beside another job.
-    beside = service == "wayback_service"
-    running = [item for item in containers(jobs=True) if (_label(item, "service") == "wayback") == beside]
+    # Submitting to the Wayback Machine and reviewing call logs use neither the websites nor much memory, so each may run beside another job.
+    label = {"wayback_service": "wayback", "reviewer_service": "reviewer"}
+    beside = label.get(service)
+    running = [item for item in containers(jobs=True) if (_label(item, "service") if _label(item, "service") in label.values() else None) == beside]
     if any(rules["compose_name"] in item["Labels"] for item in running):
         raise Refused(f"a job of {project} is already running")
     if running and not args.alongside:
@@ -531,13 +540,13 @@ def start_job(args, service, command):
     left = (current_limit(read_deadline(), settings()) - uptime()) // 60 - settings()["STOP_GRACE_MINUTES"]
     if left < 10:
         raise Refused(f"jobs are ended in {max(0, left)} minutes. Extend the runtime first: sudo archival extend 2h")
-    name = f"archival-{'wayback' if beside else 'job'}-{project}-{datetime.now(timezone.utc):%Y%m%dt%H%M%S}"
+    name = f"archival-{LOG_NAMES.get(beside, 'job')}-{project}-{datetime.now(timezone.utc):%Y%m%dt%H%M%S}"
     alone = ["--no-deps"] if service != "finder_service" else []   # the finder starts its lookup service. The others are running already
     compose(project, "--profile", "*", "run", "--detach", *alone, "-T", "--name", name, rules[service], command, *args.arguments, extra=values)
     _watch_start(project, name)
     if args.then_stop:
         _remember_then_stop()
-    print(f"started {name}{f' with the model {model}' if model else ''}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}{' --wayback' if beside else ''}\n  sudo archival jobs\n  sudo archival stop-jobs")
+    print(f"started {name}{f' with the model {model}' if model else ''}. Jobs are ended in {left} minutes.\n  sudo archival logs {project}{f' --{LOG_NAMES[beside]}' if beside else ''}\n  sudo archival jobs\n  sudo archival stop-jobs")
     if THEN_STOP.exists():
         print(THEN_STOP_NOTE)
 
@@ -553,7 +562,7 @@ def _watch_start(project, name):
         if status.startswith("Exited (0)") and "verification complete" in text:
             print("website verification complete")
             return
-        if status.startswith("Exited (0)") and re.search(r"^(submission complete|nothing was sent)", text, re.M):
+        if status.startswith("Exited (0)") and re.search(r"^(submission complete|nothing was sent|review complete|nothing was reviewed)", text, re.M):
             print(text)
             return
         if status.startswith("Exited"):
@@ -904,7 +913,7 @@ def _archive_not_in_use(project, folders):
 def show_logs(args):
     """Logs quote websites, so control characters are removed. They are data, not instructions."""
     jobs = [json.loads(line) for line in run("docker", "ps", "--all", "--format", "{{json .}}",
-                                              "--filter", f"name=archival-{'wayback' if args.wayback else 'job'}-{args.project}-").stdout.splitlines()]
+                                              "--filter", f"name=archival-{'wayback' if args.wayback else 'review' if args.review else 'job'}-{args.project}-").stdout.splitlines()]
     if jobs and not args.services:
         newest = max(jobs, key=lambda item: item["Names"])
         print(f"--- {newest['Names']}: {newest['Status']}")
@@ -1019,12 +1028,17 @@ def main():
     logs = add("logs", show_logs)
     logs.add_argument("--lines", type=int, default=100)
     logs.add_argument("--wayback", action="store_true", help="the latest submission to the Wayback Machine")
+    logs.add_argument("--review", action="store_true", help="the latest review of call logs")
     logs.add_argument("--services", action="store_true", help="the services instead of the latest job")
     add("models", show_models).add_argument("name", nargs="?", help="make this one the default")
     add("check-findings", check_findings).set_defaults(alongside=False, then_stop=False)
     archive = add("wayback", wayback)
     archive.set_defaults(alongside=True)
     archive.add_argument("--then-stop", action="store_true", help="stop the instance when no job is running any more")
+    judge = add("review-call-logs", review_call_logs)
+    judge.set_defaults(alongside=True)
+    judge.add_argument("--then-stop", action="store_true", help="stop the instance when no job is running any more")
+    judge.add_argument("--model", metavar="name", help='a name from "archival models", for this review only')
     add("findings", findings).add_argument("name", nargs="?")
     for name, handler in (("up", up), ("collect", collect), ("scout", scout), ("find", find)):   # all but up pass everything after "--" to the application
         command = add(name, handler)
@@ -1063,7 +1077,7 @@ def main():
     own, separator, passed_on = _split(sys.argv[1:])
     args = parser.parse_args(own)
     args.arguments = passed_on
-    if separator and args.command not in ("collect", "scout", "find", "check-findings", "wayback", "compose"):
+    if separator and args.command not in ("collect", "scout", "find", "check-findings", "wayback", "review-call-logs", "compose"):
         parser.error(f'"{args.command}" takes nothing after "--"')
     if os.geteuid():
         raise Refused("run it with sudo")

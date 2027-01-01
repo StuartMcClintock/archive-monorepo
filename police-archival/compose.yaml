@@ -38,7 +38,7 @@ x-llm-api: &llm-api
   user: "10005:10005"
   environment:
     POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
-  networks: [llm_internal, finder_llm_internal, llm_egress]
+  networks: [llm_internal, finder_llm_internal, review_llm_internal, llm_egress]
   volumes:
     - ./config/collection.yaml:/config/collection.yaml:ro
 
@@ -143,7 +143,7 @@ services:
       POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
       HTTPS_PROXY: http://llm-openai-egress:8082
       CODEX_HOME: /auth
-    networks: [llm_internal, finder_llm_internal, openai_cli_internal]
+    networks: [llm_internal, finder_llm_internal, review_llm_internal, openai_cli_internal]
     volumes:
       - ./config/collection.yaml:/config/collection.yaml:ro
       - openai_cli_login:/auth
@@ -171,7 +171,7 @@ services:
       POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
       HTTPS_PROXY: http://llm-anthropic-egress:8082
       CLAUDE_CONFIG_DIR: /auth
-    networks: [llm_internal, finder_llm_internal, anthropic_cli_internal]
+    networks: [llm_internal, finder_llm_internal, review_llm_internal, anthropic_cli_internal]
     volumes:
       - ./config/collection.yaml:/config/collection.yaml:ro
       - anthropic_cli_login:/auth
@@ -217,6 +217,34 @@ services:
       - staging_results:/data/staging/results:ro
       - clamd_socket:/run/clamd
     depends_on: [gateway, clamd, processor]  # Start the LLM broker by profile first.
+
+  # Judges which saved call logs hold private details: docker compose run --rm reviewer review-call-logs ...
+  # It reads the archive but cannot change it, and reaches the LLM broker only.
+  reviewer:
+    <<: *hardening
+    profiles: [review]
+    build:
+      context: .
+      dockerfile: docker/collector.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?see ../images/README.md}@sha256:${PYTHON_SHA256:?see ../images/README.md}
+    image: police-archive-collector:local
+    user: "10012:10012"
+    environment:
+      POLICE_ARCHIVE_LIVE: ${POLICE_ARCHIVE_LIVE:-}
+      ARCHIVE_LLM_PROVIDER: ${ARCHIVE_LLM_PROVIDER:-}
+      ARCHIVE_LLM_BACKEND: ${ARCHIVE_LLM_BACKEND:-}
+      ARCHIVE_LLM_MODEL: ${ARCHIVE_LLM_MODEL:-}
+      ARCHIVE_LLM_EFFORT: ${ARCHIVE_LLM_EFFORT:-}
+      ARCHIVE_LLM_TIMEOUT_SECONDS: ${ARCHIVE_LLM_TIMEOUT_SECONDS:-}
+      ARCHIVE_LLM_MAX_RETRIES: ${ARCHIVE_LLM_MAX_RETRIES:-}
+      ARCHIVE_LLM_MAX_CONCURRENCY: ${ARCHIVE_LLM_MAX_CONCURRENCY:-}
+    networks: [review_llm_internal]
+    volumes:
+      - ./config/collection.yaml:/config/collection.yaml:ro
+      - ./config/deployment-attestation.yaml:/config/deployment-attestation.yaml:ro
+      - ${ARCHIVE_DIR:-./data/archive}:/data/archive:ro
+      - ./data/reviews:/data/reviews
 
   # Searches the web for missing websites: docker compose run --rm finder ... It shares no network with the
   # collector or the gateway, sees neither the archive nor the approved list, and can only write proposals.
@@ -316,6 +344,7 @@ services:
       - ./config/collection.yaml:/config/collection.yaml:ro
       - ./config/deployment-attestation.yaml:/config/deployment-attestation.yaml:ro
       - ${ARCHIVE_DIR:-./data/archive}:/data/archive:ro
+      - ./data/reviews:/data/reviews:ro
       - ./data/wayback:/data/wayback
     secrets: [internet_archive_key]
 
@@ -382,6 +411,9 @@ networks:
   # Separate from llm_internal, so that the finder and the collector cannot reach each other.
   finder_llm_internal:
     {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-findllm}}
+  # The same for the reviewer of call logs.
+  review_llm_internal:
+    {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-review}}
   lookup_internal: {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-lookup}}
   openai_cli_internal:
     {internal: true, driver_opts: {com.docker.network.bridge.name: pa-in-openai}}

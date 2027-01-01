@@ -49,6 +49,15 @@ from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.periods import redo_periods
 from police_archive.orchestration.runner import RunLockedError, run_collection
 from police_archive.orchestration.unfinished import LATEST, earlier_run
+from police_archive.privacy.review import (
+    call_logs,
+    in_turn,
+    overview,
+    review,
+    summary,
+    write_sample,
+)
+from police_archive.privacy.verdicts import read_records, verdict_of, writer
 from police_archive.processing.client import ProcessorError, SpoolExtractor
 from police_archive.scout.models import DepartmentMap
 from police_archive.scout.runner import MAPS, run_scout
@@ -158,6 +167,20 @@ def build_parser() -> argparse.ArgumentParser:
     find.add_argument("--live", action="store_true", help="Required opt-in for real requests.")
     find.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
     add_llm_arguments(find)
+
+    judge = add(
+        "review-call-logs", "Judge which saved call logs hold private details (live). Without "
+        "--live, show what is known.", departments=False)
+    judge.add_argument("--department", action="append", help="Limit to one id; repeatable.")
+    judge.add_argument("--limit", type=int, help="Stop after this many logs.")
+    judge.add_argument("--again", action="store_true", help="Include logs with a verdict.")
+    judge.add_argument(
+        "--sample", type=int, metavar="N",
+        help="List up to N logs of each verdict for judging by eye. Needs no model.")
+    _add_workers(judge, "logs")
+    judge.add_argument("--live", action="store_true", help="Required opt-in to ask the model.")
+    judge.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
+    add_llm_arguments(judge)
 
     preflight = add("preflight", "Run every live-mode check without collecting anything.")
     preflight.add_argument("--attestation", type=Path, default=Path(DEFAULT_ATTESTATION))
@@ -549,6 +572,60 @@ async def _find_websites(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _review(args: argparse.Namespace) -> int:
+    settings = load_settings(args.settings)
+    folder = settings.storage.reviews_dir
+    if any(value is not None and value < 1 for value in (args.limit, args.sample)):
+        raise ConfigError("--limit and --sample must be at least 1")
+    logs = [log for log in call_logs(settings.storage.archive_dir)
+            if not args.department or log.department in args.department]
+    records = read_records(folder)
+    if not args.live:
+        print("\n".join(overview(logs, records)))
+        if args.sample:
+            target = write_sample(folder, logs, records, args.sample)
+            print(f"written to {target}. Judge sample.csv before you open sample-key.csv"
+                  if target else "there is no verdict yet, so there is no sample")
+        print("nothing was reviewed. Add --live to review")
+        return 0
+    if args.sample:
+        raise ConfigError("--sample goes without --live")
+    todo = in_turn(log for log in logs
+                   if args.again or verdict_of(records.get(log.sha256)) is None)[: args.limit]
+    if not todo:
+        print("\n".join([*overview(logs, records), "review complete: nothing is left"]))
+        return 0
+    workers, llm = _parallel(args, settings)
+    _check_environment(args.attestation, llm)
+    broker = BrokerClient.connect(settings.services.llm_broker_url, llm, "reviewer")
+    try:
+        try:
+            authentication = await broker.check()
+        except LlmError as exc:
+            raise SecurityConfigurationError([f"LLM broker check failed: {exc}"]) from exc
+        model = RunModel(
+            broker, llm, authentication=authentication,
+            max_retry_after=settings.limits.max_retry_after_seconds,
+            max_pause=60 * settings.run.max_pause_minutes,
+            say=lambda text: print(text, flush=True),
+        )
+        with writer(folder) as add:
+            print(f"reviewing {len(todo)} call logs, at the same time: {workers}", flush=True)
+            counts = await review(
+                settings.storage.archive_dir, todo, model, add, workers=workers,
+                say=lambda text: print(text, flush=True))
+    finally:
+        await broker.aclose()
+    used = model.report()["usage"]
+    print(f"this review: {summary(counts)}. Model tokens: "
+          + ", ".join(f"{used[name]['reported_total'] or 0:,} {name.split('_')[0]}"
+                      for name in ("input_tokens", "output_tokens")))
+    print("\n".join(overview(logs, read_records(folder))))
+    left = len(todo) - counts.total() + counts["failed"]
+    print(f"{left} of these have no verdict. Run it again to go on" if left else "review complete")
+    return _halted(model) or (1 if left else 0)
+
+
 def _halted(model: RunModel) -> int:
     if model.halted is None:
         return 0
@@ -648,6 +725,8 @@ def main(argv: list[str] | None = None) -> int:
                 return asyncio.run(_scout(args))
             case "find-websites":
                 return asyncio.run(_find_websites(args))
+            case "review-call-logs":
+                return asyncio.run(_review(args))
             case "collect":
                 return asyncio.run(_compare(args) if args.compare else _collect(args))
             case "preflight":

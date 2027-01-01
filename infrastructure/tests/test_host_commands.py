@@ -348,6 +348,24 @@ class HostCommandTests(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "already running"):
             self.job(self.host.collect, running=[submitting, collecting])
 
+    def test_a_review_runs_beside_a_collection_and_a_submission(self):
+        self.models(MODELS)
+        running = {name: {"Labels": f"com.docker.compose.project=police-archive,com.docker.compose.service={name}"} for name in ("collector", "wayback", "reviewer")}
+        services = ("police-archive-gateway-1", "police-archive-llm-anthropic-cli-1")
+        done = self.job(self.host.review_call_logs, running=[running["collector"], running["wayback"]], services=services, arguments=["--workers", "4"])
+        self.assertRegex(done[7], "^archival-review-police-")
+        self.assertEqual(done[8:], ["reviewer", "review-call-logs", "--workers", "4", "--live"])
+        self.assertEqual(self.extra[-1]["ARCHIVE_LLM_BACKEND"], "cli")   # it uses a model
+        self.assertIn("sudo archival logs police --review", self.said)
+        with self.assertRaisesRegex(Refused, "already running"):
+            self.job(self.host.review_call_logs, running=[running["reviewer"]], services=services)
+        with self.assertRaisesRegex(Refused, "only police"):
+            self.job(self.host.review_call_logs, project="curriculum")
+        self.job(self.host.collect, running=[running["reviewer"]], services=services, no_wayback=True)
+        (self.host.CONFIG / "police/secrets").mkdir()
+        (self.host.CONFIG / "police/secrets/internet_archive_key").write_text("synthetic")
+        self.job(self.host.wayback, running=[running["reviewer"]])
+
     def test_a_collection_starts_the_wayback_job(self):
         self.models(MODELS)
         services = ("police-archive-gateway-1", "police-archive-llm-anthropic-cli-1")
@@ -452,10 +470,10 @@ class HostCommandTests(unittest.TestCase):
     def test_the_finder_counts_as_a_job(self):
         def listed(*command, **options):
             labels = "com.docker.compose.project=police-archive,com.docker.compose.service="
-            rows = [f'{{"Names": "{name}", "Labels": "{labels}{name}"}}' for name in ("gateway", "lookup", "finder", "collector", "verifier", "wayback")]
+            rows = [f'{{"Names": "{name}", "Labels": "{labels}{name}"}}' for name in ("gateway", "lookup", "finder", "collector", "verifier", "wayback", "reviewer")]
             return mock.Mock(stdout="\n".join(rows))
         with mock.patch.object(self.host, "run", listed):
-            self.assertEqual([item["Names"] for item in self.real_containers(jobs=True)], ["finder", "collector", "verifier", "wayback"])
+            self.assertEqual([item["Names"] for item in self.real_containers(jobs=True)], ["finder", "collector", "verifier", "wayback", "reviewer"])
 
     def test_findings_are_printed_without_control_characters(self):
         self.assertIn("nothing yet", self.call(self.host.findings, project="police", name=None))

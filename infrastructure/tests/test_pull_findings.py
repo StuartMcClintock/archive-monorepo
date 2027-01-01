@@ -162,8 +162,9 @@ class FinderTransfer(unittest.TestCase):
             docker.write_text(f"#!/bin/sh\necho '{running}'\n")
             docker.chmod(0o755)
             args = shlex.split(json.loads(pull_findings.parameters("addresses"))["command"][0])
+            self.assertEqual(args.pop(), "/srv/archival/police/reviews")
             self.assertEqual(args[-1], "/srv/archival/police/archive")
-            args[-1] = str(self.source)
+            args[-1:] = [str(self.source), str(self.source / "reviews")]
             data = subprocess.run([sys.executable, *args[3:]], capture_output=True, check=True, env={"PATH": f"{docker.parent}:{os.environ['PATH']}"}).stdout
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 pull_findings.receive(io.BytesIO(data), self.destination, "addresses")
@@ -174,8 +175,13 @@ class FinderTransfer(unittest.TestCase):
         self.assertEqual(json.loads(text)["departments"], {"x-pd": {
             "noted": [{"url": "https://x.example/a", "classification": "news_release"}],
             "saved": [{"source_url": "https://x.example/b", "version": 1, "classification": "complaint_record", "sha256": "a", "size": 5}]}})
+        (self.source / "reviews").mkdir()
+        (self.source / "reviews/verdicts.jsonl").write_text("".join(json.dumps(line) + "\n" for line in (
+            {"sha256": "a", "verdict": "safe", "rules": 1, "reasons": []}, {"sha256": "a", "verdict": "private", "rules": 1, "reasons": ["private_name"]}, {"sha256": "b"})) + "{cut")
         (folder / "left-out.json").unlink()
         self.assertIn("1 replaced by a newer list", pull())
+        (entry,) = json.loads((self.destination / "addresses.json").read_text())["departments"]["x-pd"]["saved"]
+        self.assertEqual(entry["review"], {"verdict": "private", "rules": 1})
         with self.assertRaisesRegex(ValueError, "only one place may submit"):
             pull("archival-wayback-police-20261230t202316")
 

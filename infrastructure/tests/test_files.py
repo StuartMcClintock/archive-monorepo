@@ -153,6 +153,13 @@ class ComposeTests(unittest.TestCase):
         next(m for m in config["services"]["wayback"]["volumes"] if m["target"] == "/data/archive")["read_only"] = False
         self.assertEqual(host_core.compose_problems("police", config, release, 2), ["wayback: has unexpected mounts or another user"])
 
+    def test_the_reviewer_cannot_reach_websites_or_change_the_archive(self):
+        for change in (lambda s: s["networks"].update(collect_internal={}),
+                       lambda s: next(m for m in s["volumes"] if m["target"] == "/data/archive").update(read_only=False)):
+            config, release = merged_compose("police", "police-archival", VARIABLES["police"])
+            change(config["services"]["reviewer"])
+            self.assertEqual(host_core.compose_problems("police", config, release, 2), ["reviewer: may reach only the model services, and write only its verdicts"])
+
     def test_without_the_overrides_the_checks_would_object(self):
         """Shows that the policy sees the problems which the overrides solve."""
         config, release = merged_compose("curriculum", "curriculum-archival", VARIABLES["curriculum"])

@@ -43,6 +43,14 @@ from police_archive.config import ConfigError, WaybackSettings, load_settings
 from police_archive.models import Category, Classification
 from police_archive.network.connector import KeptUpstream, Upstream, UpstreamError
 from police_archive.network.url_policy import PolicyError, host_of, normalize_url
+from police_archive.privacy.verdicts import (
+    LEVELS,
+    STRICTEST,
+    Verdict,
+    read_records,
+    strictest,
+    verdict_of,
+)
 from police_archive.security.preflight import (
     SecurityConfigurationError,
     attestation_problems,
@@ -321,10 +329,37 @@ def _departments(archive: Path) -> Iterator[tuple[str, list[Any], list[Any]]]:
             entry for path in sorted(folder.glob("*/manifest.jsonl")) for entry in _lines(path)]
 
 
+_CALLS = frozenset(kind.value for kind in Classification if kind.category is Category.CALLS)
+
+
+@dataclass
+class Privacy:
+    """Which call logs may be submitted, by what review-call-logs found out about them."""
+
+    level: int = STRICTEST
+    reviews: Path | None = None  # On a Mac, the list has the verdicts itself.
+    held_back: Counter[str] = field(default_factory=Counter)  # Of the latest list.
+
+    def records(self) -> dict[str, dict[str, Any]]:
+        return read_records(self.reviews) if self.reviews else {}
+
+    def allows(self, versions: list[Verdict | None]) -> bool:
+        if LEVELS[self.level].issuperset(versions):
+            return True
+        self.held_back[strictest(versions) or "not reviewed"] += 1
+        return False
+
+
 def candidates(
     archive: Path, kinds: Iterable[Classification], log: Log, rules: WaybackSettings,
+    privacy: Privacy | None = None,
 ) -> list[Item]:
     """Public files that were not submitted yet, in the order in which to submit them."""
+    privacy = privacy or Privacy()
+    privacy.held_back.clear()
+    records = privacy.records()
+    # Of every address that is a call log somewhere: the verdicts about all its saved versions.
+    judged: dict[str, list[Verdict | None]] = defaultdict(list)
     wanted = {kind.value for kind in kinds}
     left_out: dict[str, list[Item]] = defaultdict(list)
     kept: dict[str, dict[str, tuple[int, Item]]] = defaultdict(dict)  # The newest version.
@@ -336,11 +371,18 @@ def candidates(
             kind = entry.get("classification") or (
                 "meeting_packet" if entry.get("why") == "kind_left_out_for_now"
                 else "meeting_agenda")
+            if kind in _CALLS:
+                judged[stable_url(entry["url"])].append(None)  # Nobody has its text.
             if kind in wanted:
                 left_out[department].append(Item(entry["url"], department, kind))
         for entry in files:
             url, version = entry.get("source_url"), entry.get("version")
-            if not isinstance(url, str) or entry.get("classification") not in wanted:
+            if not isinstance(url, str):
+                continue
+            if entry.get("classification") in _CALLS:
+                judged[stable_url(url)].append(
+                    verdict_of(entry.get("review") or records.get(str(entry.get("sha256")))))
+            if entry.get("classification") not in wanted:
                 continue
             version = version if isinstance(version, int) else 1
             known = kept[department].get(stable_url(url))
@@ -369,6 +411,8 @@ def candidates(
             if key in seen or (done and not new):
                 continue
             seen.add(key)
+            if key in judged and not privacy.allows(judged[key]):
+                continue
             try:
                 item.url = normalize_url(item.url)
             except PolicyError:
@@ -957,11 +1001,15 @@ def main(argv: list[str] | None = None) -> None:
                         help="instead of wayback.categories. May be repeated")
     parser.add_argument("--kind", action="append", choices=[item.value for item in Classification],
                         help="also this one, such as unsolved_case. May be repeated")
+    parser.add_argument(
+        "--privacy-level", type=int, choices=sorted(LEVELS), default=STRICTEST,
+        help="of call logs. 1: submit all, also private ones and those that were not reviewed. "
+        "2: those that the review found safe or unclear. 3, the default: only safe ones")
     parser.add_argument("--on-mac", metavar="folder", help=argparse.SUPPRESS)  # ./infra wayback
     args = parser.parse_args(argv)
     if not args.on_mac:
         return _run(args, Path("/config/collection.yaml"), Path("/data/wayback"),
-                    Path("/data/archive"))
+                    Path("/data/archive"), Path("/data/reviews"))
     folder = Path(args.on_mac)
     try:
         with only_one(folder) if args.live else contextlib.nullcontext():
@@ -979,7 +1027,8 @@ async def _submit_all(
         await upstream.aclose()
 
 
-def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) -> None:
+def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path,
+         reviews: Path | None = None) -> None:
     on_mac = bool(args.on_mac)
     try:
         settings = load_settings(config)
@@ -1004,8 +1053,10 @@ def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) ->
                       and kind not in rules.leave_out}
         elif not args.kind:
             kinds = usual
-        items = candidates(archive, kinds, log, rules)
-        others = candidates(archive, set(Classification) - kinds, log, rules)
+        privacy = Privacy(args.privacy_level, reviews)
+        items = candidates(archive, kinds, log, rules, privacy)
+        held_back = Counter(privacy.held_back)
+        others = candidates(archive, set(Classification) - kinds, log, rules, Privacy(1))
     except (ConfigError, SecurityConfigurationError, ValidationError) as exc:
         sys.exit(f"submission refused: {exc}")
     except (OSError, UnsafePathError, ValueError, KeyError) as exc:
@@ -1016,6 +1067,10 @@ def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) ->
         or "none"))
     print(f"{sum(item.size for item in items) / 1e9:.1f} GB, and "
           f"{sum(item.sha256 is None for item in items)} of unknown size", flush=True)
+    if held_back:
+        print(f"{held_back.total()} call logs are held back (--privacy-level "
+              f"{args.privacy_level}): " + ", ".join(
+                  f"{count} {name}" for name, count in held_back.most_common()))
     if others:
         print(f"{len(others)} are not chosen (--category, --kind): " + ", ".join(
             f"{count} {kind}" for kind, count in Counter(i.kind for i in others).most_common()))
@@ -1031,7 +1086,7 @@ def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) ->
     print(f"Submitting {len(items)}, at the same time: {rules.max_active}", flush=True)
     # Of the whole list, also if this run is about a part of it.
     progress = Progress(log.path.with_name(PROGRESS_NAME),
-                        lambda: candidates(archive, kinds | usual, log, rules), log)
+                        lambda: candidates(archive, kinds | usual, log, rules, privacy), log)
     upstream = KeptUpstream()
     submitter = Submitter(
         Service(upstream, key, settings.run.user_agent, rules.keep_days), log, rules,
@@ -1039,7 +1094,7 @@ def _run(args: argparse.Namespace, config: Path, folder: Path, archive: Path) ->
     end: tuple[str, str | None] = "ended", "an error. See its output"
     try:
         source = Source(
-            lambda: candidates(archive, kinds, log, rules), lambda: is_collecting(archive),
+            lambda: candidates(archive, kinds, log, rules, privacy), lambda: is_collecting(archive),
             patient=on_mac)
         asyncio.run(_submit_all(submitter, items, source if args.limit is None else None, upstream))
         end = "complete", None

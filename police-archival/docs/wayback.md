@@ -7,7 +7,8 @@ of public files, never files: the Internet Archive fetches each one from the web
 |---|---|---|
 | Minutes, transcripts, agendas, packets; news releases, crime alerts; newsletters, manager reports; resident surveys, input and requests | address only | yes |
 | Complaints, force, stops, reviews, oversight, surveillance | saved | yes |
-| Call logs, notices, unsolved cases | saved | **no** |
+| Call logs | saved | **no**, unless you ask for it, and then [only reviewed ones](#call-logs-and-privacy) |
+| Notices, unsolved cases | saved | **no** |
 
 The first row is `run.address_only` and the last one follows from `wayback.categories` and `wayback.leave_out`, in
 [collection.yaml](../config/collection.yaml). Files that were saved before a kind became "address only" stay here.
@@ -200,14 +201,75 @@ and can change.
 Each saved file has its address in a manifest, so one command submits all of them:
 
 ```bash
-sudo archival wayback police -- --category calls --category notices --kind unsolved_case   # only counts
-sudo archival wayback police -- --live --category calls --category notices --kind unsolved_case
+sudo archival wayback police -- --category notices --kind unsolved_case   # only counts
+sudo archival wayback police -- --live --category notices --kind unsolved_case
 ```
 
 This works while the website still offers the file. Many towns replace or remove call logs after days, and then the
 Wayback Machine cannot fetch them. The archive has the original bytes, address, time of collection, type and checksum
 of each one (`originals/`, `manifest.jsonl`), which is what an upload to archive.org as an ordinary item would need. That
 is a different service, and nothing here does it yet.
+
+## Call logs and privacy
+
+A call log can name people or show who called an ambulance, and a copy in the Wayback Machine is there for good. So each
+saved log is judged first, and `--privacy-level` decides which ones a submission may include:
+
+| `--privacy-level` | Submits | Holds back |
+|---|---|---|
+| `3`, the default | safe | unclear, private, not reviewed |
+| `2` | safe, unclear | private, not reviewed |
+| `1` | **everything**, also private logs and those that nobody reviewed | nothing |
+
+**Private** is a log that contains the name, birth date or phone number of a private person, another number that belongs to one
+person, such as a license plate, the exact address of a home, or a medical, sexual, domestic or child-related call that points to
+one household. Blocks, intersections, businesses and the names of officers are fine. One line is enough, because the Wayback
+Machine copies the whole file. **Unclear** means that it cannot be told, or that not everything could be read.
+
+### 1. Review, on the instance
+
+```bash
+sudo archival review-call-logs police -- --live --limit 100 --workers 4   # a first try, with logs of many departments
+sudo archival review-call-logs police -- --live --workers 4               # all that have no verdict yet
+sudo archival review-call-logs police                                     # what is known, without the model
+sudo archival logs police --review
+```
+
+It can run beside a collection, and uses the same plan. Two checks read the whole text. Patterns find birth dates and social
+security numbers, which settle it, and signs such as many exact addresses. Then a model answers a checklist. **Safe** needs both: the
+model found nothing, and no pattern saw a sign. A log of more than about 300,000 characters is read in samples, so it is never safe.
+The verdicts are in `/srv/archival/police/reviews/verdicts.jsonl`: the checksum of the file, the verdict, which questions led to it
+and who decided, but nothing from the log. Stop it at any time, and the next one goes on.
+
+### 2. Check it yourself
+
+The model can be wrong, so look at some before the first submission:
+
+```bash
+sudo archival review-call-logs police -- --sample 20
+```
+
+This lists up to 20 logs of each verdict in `reviews/samples/`, mixed, from as many departments as possible. Open the addresses in
+`sample.csv`, note your own verdict, and only then compare with `sample-key.csv`. The mistake that matters is a log that you find
+private and the review found safe.
+
+### 3. Submit
+
+Give call logs a run of their own, because in a longer list they come last:
+
+```bash
+./infra wayback list                                          # takes the verdicts along
+./infra wayback count --category calls                        # level 3
+./infra wayback count --category calls --privacy-level 2
+./infra wayback run --category calls --privacy-level 3
+```
+
+`sudo archival wayback police -- --live --category calls --privacy-level 3` does the same on the instance. If one address had several
+versions, the strictest verdict counts. An address that is a call log for one department and something else for another is held
+back in every run, also without `--category calls`.
+
+**What a verdict cannot promise:** it is about the version that was saved. If a town puts a new log at the same address, the Wayback
+Machine copies the new one, which nobody has read.
 
 ## The record
 
