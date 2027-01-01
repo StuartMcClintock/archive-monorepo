@@ -205,13 +205,14 @@ LLM="--llm-provider anthropic --llm-backend api --llm-model <model-id>"
 docker compose run --rm collector preflight $LLM   # In zsh, write ${=LLM}
 docker compose run --rm collector collect --live --mode backfill --workers 4 $LLM
 docker compose run --rm collector collect --live --mode incremental --workers 4 $LLM
+docker compose run --rm collector collect --live --continue $LLM   # what the latest run did not finish
 docker compose run --rm collector status --run-id <run-id>
 docker compose run --rm collector list-pending-sources
 ```
 
 Add `--department <id>` to limit a run, or `--category <name>`, which can be repeated. `collect` exits 1 if a department failed, 2 for a usage or
 configuration error, 3 if a safety check refused to start, and 4 if model access stopped the run, for
-example because a plan limit lasts too long or a quota ran out. Archived files are kept, and the next run continues.
+example because a plan limit lasts too long or a quota ran out. Archived files are kept, and `--continue` goes on.
 
 Backfill skips files that are already archived. Only incremental mode detects that an agency replaced
 a file at the same URL. Each changed version is kept in full, so a large dataset that is regenerated
