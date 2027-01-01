@@ -445,8 +445,9 @@ class WaybackTests(unittest.IsolatedAsyncioTestCase):
         listed = folder / "addresses.json"
         listed.write_text(json.dumps({"departments": {name: {"noted": noted, "saved": files}}}))
         kinds = set(Classification)
-        self.assertEqual(candidates(listed, kinds, self.log, self.rules),
-                         candidates(self.archive, kinds, self.log, self.rules))
+        expected = candidates(self.archive, kinds, self.log, self.rules)
+        with mock.patch.object(submit, "MAX_FILE", 10):  # The list may be larger than a manifest.
+            self.assertEqual(candidates(listed, kinds, self.log, self.rules), expected)
 
         runs, keys = [], []
 
