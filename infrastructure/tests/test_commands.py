@@ -380,6 +380,19 @@ class DeployTests(Commands):
                     self.assertEqual(self.sandbox.requests(), [])
             self.sandbox.git("reset", "--quiet", "--hard", "HEAD~1")
 
+    def test_departments_are_sent_as_a_list(self):
+        path = self.sandbox.repository / "police-archival/data/remaining.yaml"
+        path.parent.mkdir(exist_ok=True)
+        self.addCleanup(path.unlink)
+        path.write_text("schema_version: 1\ndepartments:\n  - id: one\n  - id: two\n")
+        self.assertIn("2 departments", self.infra("send-departments", "police", str(path), answers=ready()))
+        self.assertRegex(self.sent()[0], r"archival add-departments police --sha256 [0-9a-f]{64} --parts 1\b")
+        for arguments, code in (((), 2), (("curriculum", str(path)), 2), (("police", str(path) + "x"), 1), (("police", str(self.sandbox.repository / "infra")), 1)):
+            with self.subTest(arguments):
+                before = len(self.sandbox.requests())
+                self.infra("send-departments", *arguments, code=code, answers=ready())
+                self.assertEqual(self.sandbox.requests()[before:], [])
+
     def test_the_arm64_scanner_is_not_needed_on_aws(self):
         (self.sandbox.repository / "images/pins.conf").write_text(synthetic_pins(CLAMAV_ARM64="MISSING"))
         self.sandbox.commit("no ARM64 digest")

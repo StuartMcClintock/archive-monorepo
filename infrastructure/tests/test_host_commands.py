@@ -1,5 +1,6 @@
 """Releases, builds and starts by the "archival" command, in temporary folders. Docker and every other program is replaced by a record."""
 import contextlib
+import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -130,6 +131,56 @@ class HostCommandTests(unittest.TestCase):
         self.assertEqual(self.up(), ["--profile=anthropic-cli"])
         (vendor / "claude").unlink()
         self.assertIn("vendor/claude is missing", self.build())
+
+    def test_departments_arrive_and_are_checked_before_they_count(self):
+        def listing(*names):
+            return "schema_version: 1\ndepartments:\n" + "".join(f"  - id: {name}\n    name: {name}\n" for name in names)
+
+        def send(text, parts=1, damaged=False):
+            packed = gzip.compress(text.encode(), mtime=0)
+            checksum = hashlib.sha256(packed).hexdigest()
+            (self.host.INCOMING / checksum).mkdir(exist_ok=True)
+            (self.host.INCOMING / checksum / "0001.part").write_bytes(__import__("base64").b64encode(packed + b"x" * damaged))
+            return self.call(self.host.add_departments, project="police", sha256=checksum, parts=parts)
+
+        target = self.host.DATA / "police/config/departments.yaml"
+        target.write_text(listing("one"))
+        self.host.current_release = lambda project: Path(FIRST)
+        with self.assertRaisesRegex(Refused, "not built"):
+            send(listing("two", "three"))
+        self.host.write_state("built-police", commit=FIRST)
+        gateway = {"Names": "police-archive-gateway-1", "Status": "Up 15 seconds", "Labels": "com.docker.compose.service=gateway"}
+        self.host.containers = lambda project=None, jobs=False: [] if jobs else [gateway]
+        self.host.time = mock.Mock()
+        answer, seen = mock.Mock(returncode=0, stdout="valid: 3 department(s)\n", stderr=""), []
+        self.host.compose = lambda project, *words, **options: seen.append(words) or answer
+        for options, message in (({"parts": 2}, "1 of 2 parts"), ({"damaged": True}, "checksum")):
+            with self.assertRaisesRegex(Refused, message):
+                send(listing("two", "three"), **options)
+        with mock.patch.object(self.host, "MAX_LIST_BYTES", 20), self.assertRaisesRegex(Refused, "too large"):
+            send(listing("two", "three"))
+        with mock.patch.object(self.host, "containers", lambda project=None, jobs=False: [gateway]), self.assertRaisesRegex(Refused, "a job"):
+            send(listing("two", "three"))
+        self.assertEqual(seen, [])
+        for answer.returncode, answer.stdout in ((1, "website is not an address"), (1, "valid: 3 department(s)\n"), (0, "valid: 2 department(s)\n")):
+            with self.assertRaisesRegex(Refused, "was not changed"):
+                send(listing("two", "three"))
+        self.assertEqual([path.name for path in target.parent.iterdir()], ["departments.yaml"])
+        self.assertEqual(target.read_text(), listing("one"))
+        answer.stdout = "valid: 3 department(s)\n"
+        seen.clear()
+        self.assertIn("added 2 departments. The list has 3 now", send(listing("two", "three")))
+        self.assertEqual(target.read_text(), listing("one", "two", "three"))
+        self.assertEqual(target.with_name("departments.previous.yaml").read_text(), listing("one"))
+        self.assertEqual([words[-3:] for words in seen], [("validate-config", "--config", "/candidate.yaml"), ("restart", "gateway")])
+        self.assertEqual(list(self.host.INCOMING.iterdir()), [])
+        seen.clear()
+        self.assertIn("added 0", send(listing("one", "two")))
+        self.assertEqual(seen, [])
+        gateway["Status"] = "Restarting (1) 2 seconds ago"
+        answer.stdout = "valid: 4 department(s)\n"
+        with self.assertRaisesRegex(Refused, "does not run with it"):
+            send(listing("four"))
 
     def job(self, function, project="police", running=(), services=("gateway",), model=None, arguments=(), then_stop=False, no_wayback=False, live=True):
         """The services count as running, and `running` are the jobs beside them."""

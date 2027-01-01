@@ -166,6 +166,24 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(infra_core.Problem):
                 infra_core.check_tree(listing, "police")
 
+    def test_departments_are_added_and_none_is_lost(self):
+        def listing(*names, top="# a comment\nschema_version: 1\n"):
+            return top + "departments:\n" + "".join(f"  - id: {name}\n    name: {name} PD\n    websites:\n      - https://{name}.example/\n" for name in names)
+        old = listing("one", "two").replace("one PD", "one, edited by hand")
+        text, added, had = host_core.merge_departments(old, listing("two", "three", "four"))
+        self.assertEqual((added, had), (2, 2))
+        self.assertTrue(text.startswith(old))
+        self.assertEqual(re.findall(r"id: (\w+)", text), ["one", "two", "three", "four"])
+        self.assertEqual(text.count("two PD"), 1)
+        self.assertEqual(host_core.merge_departments(text, listing("three"))[1:], (0, 4))
+        self.assertEqual(host_core.merge_departments(old.rstrip("\n"), listing("three"))[0], old + listing("three").split("departments:\n")[1])
+        for bad in ("", "schema_version: 1\ndepartments: []\n", listing(), listing("one", "one"), listing("three") + "settings:\n  live: true\n",
+                    listing("three", top="schema_version: 2\n"), listing("three", "x y"), listing("three").replace("  - id: three", "  - name: x\n    id: three")):
+            with self.subTest(bad), self.assertRaises(host_core.Refused):
+                host_core.merge_departments(old, bad)
+            with self.subTest(old=bad), self.assertRaises(host_core.Refused):
+                host_core.merge_departments(bad, listing("three"))
+
     def test_artifact_parts_rebuild_the_file(self):
         import base64
         import hashlib

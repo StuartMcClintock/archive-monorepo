@@ -150,6 +150,7 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | Where | Command | Effect |
 | --- | --- | --- |
 | M | `./infra start` | Starts the instance. **Charges begin** |
+| M | `./infra send-departments police <file>` | Adds the departments of a local list to those on the instance, and removes none. Not during a job |
 | M | `./infra dashboard` | The police archive in your browser, view only |
 | M | `./infra pull-findings police` | Download and verify all police finder result files. Leaves the registry unchanged |
 | M | `./infra status`, `runtime`, `jobs`, `disk-usage`, `logs <project>` | Read only |
@@ -232,9 +233,21 @@ To go back, deploy the earlier commit. Its images come back with it.
 sudo archival edit curriculum env            # model provider, backend, model
 sudo archival edit curriculum local          # config/local.toml
 sudo archival edit police env
-sudo archival edit police departments        # starts as the synthetic example
+sudo archival edit police departments        # starts as the synthetic example. For many, see below
 sudo archival set-secret police anthropic_api_key     # asks for the key without showing it
 ```
+
+**Many departments.** On the Mac, `registry sample` writes every department that has an approved website and no scout map yet. The second command
+adds those that the instance does not have, and removes and changes none:
+
+```sh
+# Mac
+(cd police-archival && python3 -m registry sample --count 20000 > data/remaining.yaml)
+./infra send-departments police police-archival/data/remaining.yaml
+```
+
+The application checks the whole new list before it replaces the old one, which stays as `departments.previous.yaml`. From then on,
+`collect` without `--department` or `--continue` means all of them.
 
 Use keys made for this project only, with a spending limit. They are stored on the encrypted system disk, readable only by the container that
 needs them, and are gone when the instance is deleted. Never paste a key into a `./infra` command: Systems Manager keeps a history of commands.

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import sqlite3
 import tempfile
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -90,6 +92,31 @@ class ParallelTests(OfflineCase):
             self.assertEqual(len(manifest.read_text().splitlines()), 12)
             self.assertEqual(len(list(self.archive.glob(f"handoff/dept-{n}/*.json"))), 1)
         self.assertEqual(list(self.archive.rglob(".tmp-*")), [])
+
+    async def test_a_long_run_keeps_only_what_the_summary_says(self) -> None:
+        """Thousands of departments would fill the memory if their results waited for the end."""
+        real_run, results, alive = runner.run_department, [], []
+
+        async def run(context: object, department: object, place: Place) -> object:
+            gc.collect()
+            alive.append(sum(result() is not None for result in results))
+            report = await real_run(context, department, place)  # type: ignore[arg-type]
+            report.result.known_gaps = [f"gap {n}" for n in range(300)]
+            results.append(weakref.ref(report.result))
+            return report
+
+        with mock.patch.object(runner, "run_department", run):
+            summary = await run_collection(
+                self.configuration, self.configuration.departments, Mode.BACKFILL,
+                self.dependencies(), workers=1,
+            )
+        self.assertEqual(alive, [0] * 8)
+        self.assertEqual(summary["totals"]["collected"], 96)
+        gaps = summary["departments"]["dept-0"]["known_gaps"]
+        self.assertEqual(
+            gaps[49:52], ["gap 49", "and 200 more in the department result file", "gap 250"]
+        )
+        self.assertEqual((len(gaps), gaps[-1]), (101, "gap 299"))
 
     async def with_a_slow_website(self, no_limits: bool) -> tuple[list[str], list[str]]:
         """What ended, in this order, with one worker. The files of dept-0 wait for dept-2."""
