@@ -11,8 +11,9 @@ services:
       - {type: bind, source: /srv/archival/police/config/departments.yaml, target: /config/departments.yaml, read_only: true, bind: {create_host_path: false}}
 
   browser:
-    mem_limit: ${BROWSER_MEMORY:-1536m}
-    memswap_limit: ${BROWSER_MEMORY:-1536m}
+    cpus: ${BROWSER_CPUS:-1.5}
+    mem_limit: ${BROWSER_MEMORY:-2g}
+    memswap_limit: ${BROWSER_MEMORY:-2g}
 
   collector:
     cpus: ${COLLECTOR_CPUS:-1.5}

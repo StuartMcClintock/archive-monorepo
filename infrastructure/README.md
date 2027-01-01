@@ -388,14 +388,20 @@ To back up by hand, stop the instance and create an EBS snapshot, which is charg
 
 ## Memory and processors
 
-Nobody has measured either application here. **8 GiB may not be enough**, most of all for curriculum: ClamAV, Chromium and the document converter are all
-large, and its own guide suggests 32 GB. The defaults are cautious guesses for one application at a time:
+The defaults assume one application at a time. The curriculum project's guide suggests
+32 GB because ClamAV, Chromium and the document converter can all use substantial memory.
 
 | | Limits |
 | --- | --- |
 | All containers together | 85% of memory, so that the host stays reachable |
 | Curriculum | converter 4 GiB, clamd 3 GiB, browser 2 GiB, agent 1.5 GiB; one school, one browser job and one conversion at a time |
-| Police | clamd 4 GiB, browser, collector and processor 1.5 GiB each, gateway 0.5 GiB, model broker 0.5 GiB or 1.5 GiB for a CLI; start with `--workers 2`, and watch `sudo docker stats --no-stream` |
+| Police | clamd 4 GiB, browser 2 GiB and 1.5 vCPUs, collector and processor 1.5 GiB each, gateway 0.5 GiB, model broker 0.5 GiB or 1.5 GiB for a CLI |
+
+For a first police run, start with `--workers 2` and watch `sudo docker stats --no-stream`.
+The police browser reached its previous one-CPU limit repeatedly while the two-vCPU host had spare capacity.
+On EC2, run `sudo archival edit police env` to override `BROWSER_CPUS` and `BROWSER_MEMORY`.
+To compare with the previous limits, use `BROWSER_CPUS=1.0` and `BROWSER_MEMORY=1536m`.
+Keep the worker count fixed and compare departments completed per hour of active collection, excluding model plan pauses.
 
 The single limits add up to more than the machine has. That works while they do not all peak together. If they do, the kernel ends one process, and the file is reported as failed.
 
