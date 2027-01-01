@@ -271,6 +271,17 @@ class CategoryCoverage(Strict):
     last: date | None = None
 
 
+class ModelUse(Strict):
+    """Which model worked on a department. More than one setting answered if its own failed."""
+
+    model: str
+    effort: str | None
+    drawn: bool  # Chance chose the setting. Only these may be compared. See experiment.py.
+    answers: dict[str, int]  # By MODEL:EFFORT, as requested.
+    actual_models: dict[str, int]  # As the provider reported them.
+    api_equivalent_estimate_usd: float | None = None
+
+
 class DepartmentResult(Strict):
     schema_version: int = 1
     run_id: str
@@ -289,3 +300,4 @@ class DepartmentResult(Strict):
     resources: list[ResourceOutcome] = Field(default_factory=list)
     pending_domains: list[PendingDomain] = Field(default_factory=list)
     usage: dict[str, int | None] = Field(default_factory=dict)
+    llm: ModelUse | None = None  # Not in results from before 2027.

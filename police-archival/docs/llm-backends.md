@@ -136,6 +136,29 @@ docker compose run --rm collector collect --live --mode backfill --workers 8 \
 - After a plan limit that ends the run, or a stop of the computer, the report covers the settings that ended. There is no resuming.
 - The folder counts toward `storage.max_total_bytes`. Delete it when you have decided.
 
+## Trying other settings within a run
+
+`run.model_experiment` in the settings file gives a share of the departments another model or effort. The other departments get the
+baseline. Everything they find goes to the real archive, as always.
+
+- Chance decides, from the department's id alone. Only departments that no model worked on before take part, and each keeps its
+  setting when a run is continued, also if you change the shares. A setting you remove gives way to the baseline.
+- A run with another setting than the baseline does not take part. `--no-experiment` turns it off for one run.
+- If a setting fails for a reason of its own, such as a plan's limit for one model, the baseline takes over its departments for the rest
+  of the run. Those do not count in the comparison. A limit for all models pauses the run as usual.
+- Each file in `department-results/` has the model, the effort, who answered how often, and the estimated cost in `llm`. The log of a
+  department has the setting in its first line, so a run that was cut off has it too.
+
+`model-report` compares the settings, and writes a folder below `model-reports/` in the archive. It changes nothing else, so you can use it
+while a collection is running:
+
+- `report.md`: records, categories, turns, tokens and costs. More records are not better if they are wrong, so judge those too:
+- `sample.csv`: the same number of records from each setting, mixed, without saying which setting chose them. Fill in the last column.
+  Open `sample-key.csv` only afterwards: it says which number belongs to which setting.
+- `departments.json`: the numbers of each department.
+
+Departments differ enormously. With about 600 per setting, expect to recognize a difference of a third in the records, not one of a tenth.
+
 ## Isolation
 
 Each combination has its own broker container, which holds one key or login. Provider and backend are

@@ -28,7 +28,7 @@ from police_archive.llm.base import (
     LlmError,
     ToolCall,
 )
-from police_archive.llm.session import ModelPaused, RunModel
+from police_archive.llm.session import DepartmentModel, ModelPaused
 from police_archive.models import Classification
 from police_archive.orchestration.acquire import AcquireRequest, Acquirer
 from police_archive.orchestration.slots import Place
@@ -67,7 +67,8 @@ class StopReason(StrEnum):
 
 class DepartmentWorkflow:
     def __init__(
-        self, state: AgentState, acquirer: Acquirer, model: RunModel, place: Place | None = None
+        self, state: AgentState, acquirer: Acquirer, model: DepartmentModel,
+        place: Place | None = None,
     ) -> None:
         self.state = state
         self._place = place

@@ -24,6 +24,9 @@ US_STATES = frozenset(
 )
 
 
+_SETTING = r"^[^\s:]+:(low|medium|high|xhigh|max)$"  # MODEL:EFFORT
+
+
 class ConfigError(Exception):
     """Configuration is missing, malformed or violates a hard limit."""
 
@@ -194,6 +197,21 @@ class SecondLooks(Strict):
     share: float = Field(0.2, gt=0, le=1)  # Of exploring_minutes, after everything that is new.
 
 
+class ModelExperiment(Strict):
+    """Which share of the departments gets another setting. See orchestration/experiment.py."""
+
+    baseline: str = Field(pattern=_SETTING)  # Only a run with this setting takes part.
+    shares: dict[Annotated[str, Field(pattern=_SETTING)], Annotated[float, Field(ge=0, le=1)]]
+
+    @model_validator(mode="after")
+    def _possible(self) -> Self:
+        if self.baseline in self.shares:
+            raise ValueError("the baseline gets what the shares leave, and has none of its own")
+        if sum(self.shares.values()) > 0.9:
+            raise ValueError("the shares leave less than a tenth for the baseline")
+        return self
+
+
 class RunSettings(Strict):
     workers: int = Field(2, ge=1)
     max_workers: int = Field(8, ge=1, le=64)
@@ -210,6 +228,7 @@ class RunSettings(Strict):
     # When a subscription reaches its limit, wait up to this long for the reset. 0: end the run.
     max_pause_minutes: int = Field(0, ge=0)
     second_looks: SecondLooks = Field(default_factory=SecondLooks)
+    model_experiment: ModelExperiment | None = None
     # For each department in one run, when no_limits lifts its token_budget. None: no ceiling.
     token_ceiling: int | None = Field(3_000_000, ge=1_000)
     user_agent: str = Field("police-archive/0.1", pattern=r"^[\x20-\x7e]{3,200}$")

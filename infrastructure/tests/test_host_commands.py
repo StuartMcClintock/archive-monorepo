@@ -99,6 +99,25 @@ class HostCommandTests(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "a collection is running"):
             self.call(self.host.redo_periods, project="police", dry_run=False)
 
+    def test_the_model_report_also_works_during_a_collection(self):
+        self.install(FIRST)
+        with self.assertRaisesRegex(Refused, "not built"):
+            self.call(self.host.model_report, project="police", sample=50)
+        self.build()
+        self.host.containers = lambda *a, **k: [{"Names": "job"}]
+        answer = mock.Mock(returncode=0, stdout="| 1 |\x1b[31m\nwritten to /data/archive/model-reports/x\n", stderr="")
+        self.host.compose = lambda project, *arguments, **options: self.composed.append(arguments) or answer
+        said = self.call(self.host.model_report, project="police", sample=7)
+        self.assertNotIn("\x1b", said)
+        self.assertIn(f"written to {self.host.DATA}/police/archive/model-reports/x", said)
+        self.assertEqual(self.composed[-1][-4:], ("collector", "model-report", "--sample", "7"))
+        self.assertIn("--no-deps", self.composed[-1])
+        answer.returncode, answer.stderr = 2, "noise\nerror: no department has ended yet\n"
+        with self.assertRaisesRegex(Refused, "no department has ended yet"):
+            self.call(self.host.model_report, project="police", sample=7)
+        with self.assertRaisesRegex(Refused, "only police"):
+            self.call(self.host.model_report, project="curriculum", sample=7)
+
     def test_the_codex_program_moves_on_to_the_next_release(self):
         codex = self.install(FIRST)
         self.assertIn("vendor/codex is missing", self.build())

@@ -285,6 +285,19 @@ class CliCase(BackendCase):
         return fake, self.client(provider, "cli", instance, **options)
 
 
+class OtherSettingTests(CliCase):
+    async def test_another_model_and_effort_reach_the_cli_for_one_request(self) -> None:
+        fake, client = self.cli("anthropic", model="claude-sonnet-5-6", effort="medium")
+        other = client._config.model_copy(update={"model": "claude-opus-5-6", "effort": "high"})
+        for asked, model, effort in ((other, "claude-opus-5-6", "high"),
+                                     (None, "claude-sonnet-5-6", "medium")):
+            await client.check(asked)
+            await client.decide("{}", asked)
+            args = fake.seen()["args"]
+            self.assertEqual((args[args.index("--model") + 1], args[args.index("--effort") + 1]),
+                             (model, effort))
+
+
 class CodexTests(CliCase):
     async def test_round_trip_and_restrictions(self) -> None:
         fake, client = self.cli("openai", effort="medium", model="fixture-model")

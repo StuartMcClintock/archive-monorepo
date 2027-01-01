@@ -14,6 +14,7 @@ from typing import Any
 
 from police_archive.config import Configuration, Department, Mode
 from police_archive.models import Category, OutcomeStatus
+from police_archive.orchestration.experiment import Experiment, assign
 from police_archive.orchestration.job import Dependencies, JobContext, JobReport, run_department
 from police_archive.orchestration.slots import Place, Slots
 from police_archive.storage.index import ArchiveIndex
@@ -76,6 +77,7 @@ async def run_collection(
     run_id: str | None = None,
     no_limits: bool | None = None,
     categories: Collection[Category] | None = None,
+    experiment: Experiment | None = None,
 ) -> dict[str, Any]:
     """Collect every department and return the run summary."""
     settings = configuration.settings
@@ -95,6 +97,9 @@ async def run_collection(
         run_dir.mkdir(parents=True)
         used = directory_bytes(root) + directory_bytes(storage.quarantine_dir)
         started = iso()
+        default = dependencies.model.config
+        assignments = assign(
+            experiment, default, [department.id for department in departments], root / "runs")
         header = {
             "schema_version": 1,
             "run_id": run_id,
@@ -104,6 +109,9 @@ async def run_collection(
             "exploring_minutes": settings.run.exploring_minutes,
             "categories": [category.value for category in wanted],
             "started_at": started,
+            "requested_model": default.model,  # Here too, because a run can be cut off.
+            "effort": default.effort,
+            "experiment": experiment.describe() if experiment else None,
             "departments_requested": [department.id for department in departments],
         }
         # Stays in place if the process dies, so status can report an unfinished run.
@@ -122,6 +130,7 @@ async def run_collection(
                 storage=ByteBudget(storage.max_total_bytes, used),
                 no_limits=no_limits,
                 categories=wanted,
+                assignments=assignments,
             )
             with shown_as_collecting(root):
                 reports = await _run_pool(context, departments, count)
@@ -172,7 +181,7 @@ def _brief(report: JobReport | str) -> dict[str, Any]:
         include={
             "status", "stop_reason", "error", "counts", "observed_periods",
             "coverage_by_category",
-            "coverage_status", "known_gaps", "pending_domains", "usage",
+            "coverage_status", "known_gaps", "pending_domains", "usage", "llm",
         },
     )
     # A few departments have hundreds of gaps, which are also in the result file.
@@ -255,6 +264,11 @@ def _render_llm(llm: dict[str, Any]) -> list[str]:
     ]
     if estimate is not None:
         lines.append(f"- The same tokens at API prices, as estimated by the CLI: ${estimate}")
+    if len(llm["by_setting"]) > 1:
+        lines += [f"- Answers of {_escape(name)}: {own['answers']}"
+                  for name, own in sorted(llm["by_setting"].items())]
+    lines += [f"- Not used to the end, {_escape(name)}: {_escape(why)}"
+              for name, why in llm["dropped_settings"].items()]
     if llm["halted_by"]:
         lines.append(f"- Model access stopped for the whole run: {llm['halted_by']}")
     return lines

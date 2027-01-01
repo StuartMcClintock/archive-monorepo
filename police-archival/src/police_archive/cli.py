@@ -43,6 +43,8 @@ from police_archive.llm.roles import AgentName
 from police_archive.llm.session import RunModel
 from police_archive.models import Category, Certainty, DepartmentSources
 from police_archive.orchestration.compare import parse_settings, run_comparison
+from police_archive.orchestration.experiment import Experiment, parse_setting
+from police_archive.orchestration.experiment_report import write_report
 from police_archive.orchestration.job import Dependencies
 from police_archive.orchestration.periods import redo_periods
 from police_archive.orchestration.runner import RunLockedError, run_collection
@@ -118,7 +120,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeat it to collect the named departments once with each setting, each time into "
         "an empty archive of its own, and compare. The real archive stays as it is.",
     )
+    collect.add_argument(
+        "--no-experiment", action="store_true",
+        help="Give every department the same model, whatever run.model_experiment says.",
+    )
     add_llm_arguments(collect)
+
+    report = add(
+        "model-report", "Compare the settings of run.model_experiment. Offline.",
+        departments=False)
+    report.add_argument("--baseline", metavar="MODEL:EFFORT", help="Compare with this setting.")
+    report.add_argument(
+        "--sample", type=int, default=50,
+        help="Records per setting to list for judging by eye, each of another department.")
 
     scout = add("scout", "Map where departments publish records (live). Files are read, not kept.")
     scout.add_argument("--department", action="append", help="Limit to one id; repeatable.")
@@ -257,6 +271,33 @@ async def _preflight(
     return services
 
 
+def _experiment(settings: Settings, llm: LlmConfig, off: bool) -> Experiment | None:
+    wanted = settings.run.model_experiment
+    if wanted is None or off:
+        return None
+    if llm.setting != wanted.baseline:
+        print(f"model experiment: off, because this run does not use {wanted.baseline}")
+        return None
+    try:
+        others = tuple((parse_setting(text, llm), share) for text, share in wanted.shares.items())
+    except LlmConfigError as exc:
+        raise ConfigError(f"run.model_experiment: {exc}") from exc
+    print("model experiment: of the departments that are new, " + ", ".join(
+        f"{share:.0%} get {other.setting}" for other, share in others))
+    return Experiment(llm, others)
+
+
+async def _check_settings(broker: BrokerClient, experiment: Experiment | None) -> None:
+    """All of them now, not hours later."""
+    for other, _ in experiment.others if experiment else ():
+        try:
+            await broker.check(other)
+        except LlmError as exc:
+            raise SecurityConfigurationError([
+                f"model experiment, {other.setting}: {exc}. To go on without it: --no-experiment"
+            ]) from exc
+
+
 def _selected(configuration: Configuration, wanted: list[str] | None) -> list[Department]:
     departments = configuration.departments
     if not wanted:
@@ -302,7 +343,13 @@ async def _collect(args: argparse.Namespace) -> int:
     else:
         departments = _selected(configuration, args.department)
     workers, llm = _parallel(args, configuration.settings)
+    experiment = _experiment(configuration.settings, llm, args.no_experiment)
     services = await _preflight(configuration, args.attestation, llm)
+    try:
+        await _check_settings(services.broker, experiment)
+    except SecurityConfigurationError:
+        await services.aclose()
+        raise
     print(f"  departments at the same time: {workers}", flush=True)
     no_limits = configuration.settings.run.no_limits if args.limits is None else not args.limits
     ceiling = configuration.settings.run.token_ceiling
@@ -327,6 +374,7 @@ async def _collect(args: argparse.Namespace) -> int:
             workers,
             no_limits=no_limits,
             categories=args.category,
+            experiment=experiment,
         )
     finally:
         await services.aclose()
@@ -562,6 +610,21 @@ def _pending(args: argparse.Namespace) -> int:
     return 0
 
 
+def _model_report(args: argparse.Namespace) -> int:
+    settings = load_settings(args.settings)
+    wanted = settings.run.model_experiment
+    baseline = args.baseline or (wanted.baseline if wanted else None)
+    if baseline is None:
+        raise ConfigError("run.model_experiment is off, so name the setting to compare with: "
+                          "--baseline MODEL:EFFORT")
+    if args.sample < 0:
+        raise ConfigError("--sample must be at least 0")
+    folder, text = write_report(settings.storage.archive_dir, baseline, args.sample)
+    print(text)
+    print(f"written to {folder}. Judge sample.csv before you open sample-key.csv")
+    return 0
+
+
 def _periods(args: argparse.Namespace) -> int:
     configuration = load_configuration(args.settings, args.config)
     counts: Counter[str] = Counter()
@@ -591,6 +654,8 @@ def main(argv: list[str] | None = None) -> int:
                 return asyncio.run(_check(args))
             case "validate-config":
                 return _validate(args)
+            case "model-report":
+                return _model_report(args)
             case "periods":
                 return _periods(args)
             case "status":
