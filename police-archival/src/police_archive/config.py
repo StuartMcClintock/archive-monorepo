@@ -15,6 +15,7 @@ from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_va
 
 from police_archive.llm.contract import LlmFileSettings
 from police_archive.models import Category, Classification, Strict
+from police_archive.network.site_rules import SiteRules, domains_of
 from police_archive.network.url_policy import PolicyError, host_of, normalize_host, normalize_url
 
 US_STATES = frozenset(
@@ -326,11 +327,20 @@ def _domain(value: str) -> str:
         raise ValueError(exc.detail) from exc
 
 
+def _is_state(domain: str) -> bool:
+    """Such as in.gov and state.tx.us, where many towns have their websites."""
+    name, _, ending = domain.removeprefix("state.").partition(".")
+    return name.upper() in US_STATES and ending in ("gov", "us")
+
+
 class Settings(Strict):
     schema_version: Literal[1]
     # Companies that keep the robots.txt of their customers' websites on their own hosts. Only for
     # that file, a redirect to a host below these domains is followed.
     robots_domains: list[Annotated[str, AfterValidator(_domain)]] = Field(default_factory=list)
+    # Hosts that a department may use without being named one by one. See network/site_rules.py.
+    own_subdomains: bool = False
+    meeting_services: list[Annotated[str, AfterValidator(_domain)]] = Field(default_factory=list)
     llm: LlmFileSettings = Field(default_factory=LlmFileSettings)
     run: RunSettings = Field(default_factory=RunSettings)
     limits: Limits = Field(default_factory=Limits)
@@ -357,6 +367,30 @@ class Configuration(BaseModel):
     def department(self, department_id: str) -> Department | None:
         return next((d for d in self.departments if d.id == department_id), None)
 
+    def site_rules(self) -> dict[str, SiteRules]:
+        """For every department. Worked out together, because a domain that other departments have
+        their websites below, such as that of a state, belongs to none of them alone."""
+        below: set[str] = set()
+        for department in self.departments:
+            own = domains_of(department.approved_hosts)
+            parents = {
+                domain.split(".", count)[-1]
+                for domain in own for count in range(1, domain.count("."))
+            }
+            below |= parents - own
+        return {
+            department.id: SiteRules(
+                approved=frozenset(department.approved_hosts),
+                third_party=frozenset(entry.host for entry in department.third_party_hosts),
+                own_domains=frozenset(
+                    domain for domain in domains_of(department.approved_hosts) - below
+                    if not _is_state(domain)
+                ) if self.settings.own_subdomains else frozenset(),
+                services=frozenset(self.settings.meeting_services),
+            )
+            for department in self.departments
+        }
+
     def policy_fingerprint(self) -> str:
         """Hash of everything the gateway enforces, to detect gateway/collector drift."""
         departments = {
@@ -367,7 +401,9 @@ class Configuration(BaseModel):
             for d in self.departments
         }
         policy = {
-            "departments": departments, "robots_domains": sorted(self.settings.robots_domains)
+            "departments": departments, "robots_domains": sorted(self.settings.robots_domains),
+            "own_subdomains": self.settings.own_subdomains,
+            "meeting_services": sorted(self.settings.meeting_services),
         }
         encoded = json.dumps(policy, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()

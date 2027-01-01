@@ -126,6 +126,7 @@ class GatewayCore:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._configuration = configuration
+        self._rules = configuration.site_rules()
         self._upstream = upstream
         self._throttle = throttle or HostThrottle()
         self._clock = clock
@@ -150,7 +151,7 @@ class GatewayCore:
             if request.kind == "page"
             else limits.download_timeout_seconds
         )
-        hosts = department.allowed_hosts
+        hosts = self._rules[department.id].hosts_for(request.url)
         redirects: list[str] = []
         waited = 0.0
         try:
@@ -224,7 +225,8 @@ class GatewayCore:
             return GatewayResponse(final_url=url, redirects=list(redirects), not_modified=True)
         if response.status in (429, 503):
             retry_after = parse_retry_after(headers.get("retry-after"))
-            self._throttle.defer(host_of(url), min(retry_after or 0.0, 3600.0))
+            for name in self._paced_as(host_of(url)):
+                self._throttle.defer(name, min(retry_after or 0.0, 3600.0))
             raise GatewayError(
                 "rate_limited" if response.status == 429 else "http_error",
                 f"upstream returned {response.status}",
@@ -262,9 +264,19 @@ class GatewayCore:
         cached = self._robots.get(host)
         crawl_delay = (cached[1].crawl_delay if cached else None) or 0.0
         interval = max(limits.min_request_interval_seconds, min(crawl_delay, 60.0))
-        await self._throttle.wait(host, interval)
+        await self._wait(host, interval, limits)
 
-    async def _enforce_robots(self, url: str, hosts: frozenset[str], limits: Limits) -> None:
+    async def _wait(self, host: str, interval: float, limits: Limits) -> None:
+        for name in self._paced_as(host):
+            await self._throttle.wait(
+                name, interval if name == host else limits.min_request_interval_seconds)
+
+    def _paced_as(self, host: str) -> list[str]:
+        """Towns at the same company share its servers, so they also take turns there."""
+        return [host, *(name for name in self._configuration.settings.meeting_services
+                        if host.endswith(f".{name}"))]
+
+    async def _enforce_robots(self, url: str, hosts: HostsAndDomains, limits: Limits) -> None:
         host = host_of(url)
         async with self._robots_locks.setdefault(host, asyncio.Lock()):
             cached = self._robots.get(host)
@@ -276,20 +288,22 @@ class GatewayCore:
         if not policy.allows(url):
             raise GatewayError("robots_disallowed", f"robots policy for {host} disallows this URL")
 
-    async def _load_robots(self, host: str, hosts: frozenset[str], limits: Limits) -> RobotsPolicy:
+    async def _load_robots(
+        self, host: str, hosts: HostsAndDomains, limits: Limits
+    ) -> RobotsPolicy:
         """Missing robots.txt allows and refusal denies.
 
         Server errors and network failures also stop the request, but as a retryable error that is
         not cached, so one bad moment does not close a host for the whole cache lifetime.
         """
         known = hosts
-        hosts = HostsAndDomains(hosts, self._configuration.settings.robots_domains)
+        hosts = hosts.and_below(self._configuration.settings.robots_domains)
         url = f"https://{host}/robots.txt"
         headers = {"User-Agent": self._user_agent}
         for _ in range(limits.max_redirects + 1):
             if host_of(url) not in known and not url.endswith("/robots.txt"):
                 return DENY_ALL  # Nothing else is read there.
-            await self._throttle.wait(host_of(url), limits.min_request_interval_seconds)
+            await self._wait(host_of(url), limits.min_request_interval_seconds, limits)
             try:
                 async with (
                     asyncio.timeout(limits.request_timeout_seconds),

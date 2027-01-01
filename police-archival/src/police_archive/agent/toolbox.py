@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from typing import Any
 
 from pydantic import BaseModel
@@ -58,6 +59,7 @@ class Toolbox:
         self.finished = False
         self._pages_with_files: set[str | None] = set()
         self._noted = 0  # Addresses, as far as the log says.
+        self._recorded = set(state.linked_from)
 
     async def execute(self, name: str, arguments: Any) -> dict[str, Any]:
         """Run one call and return a short, machine-generated result."""
@@ -92,7 +94,9 @@ class Toolbox:
         self._state.touched(link)
         if isinstance(call, tools.RequestDomainApproval):
             return self._request_approval(link, call.reason)
-        if link.status == UNAPPROVED:
+        if link.status == UNAPPROVED or (
+            link.outside and not isinstance(call, tools.DownloadDocument)
+        ):
             return False, "host_not_approved"
         if isinstance(call, tools.CheckArchive):
             versions = self._archive.versions_of(link.url)
@@ -123,6 +127,8 @@ class Toolbox:
                 lambda: self._read_page(link.url), state.limits, self._acquirer.sleep
             )
         except FetchError as exc:
+            if moved := self._moved_to(link, exc):
+                return await self.fetch_page(moved)
             found_on = self._found_on(link)
             outcome = self._acquirer.record_fetch_failure(
                 link.url, exc, link.link.text, discovered_on=found_on
@@ -137,6 +143,27 @@ class Toolbox:
             self._report_unsupported(link, "requires_javascript")
         return True, f"page:{page_id}"
 
+    def _moved_to(self, link: LinkRecord, error: FetchError) -> LinkRecord | None:
+        """The page at one of the meeting services that a page of the department now leads to."""
+        state = self._state
+        if error.code != "redirect_not_approved" or not error.url or not (
+            state.may_open(error.url, link.url)
+        ):
+            return None
+        target = state.add_link(replace(link.link, url=error.url), link.page_id, False)
+        link.status, link.why = SKIPPED, "same_record_as_another_link"
+        self._record_hosts()
+        return target
+
+    def _record_hosts(self) -> None:
+        """So that the next run may open them without finding the link again."""
+        for host, page in self._state.linked_from.items():
+            if host not in self._recorded:
+                self._recorded.add(host)
+                url = next(link.url for link in self._state.links.values()
+                           if host_of(link.url) == host)
+                self._archive.record_linked_host(url, page)
+
     def _add_page(
         self, link: LinkRecord, fetched: Fetched, data: bytes
     ) -> tuple[str, ParsedPage]:
@@ -146,6 +173,7 @@ class Toolbox:
         page = state.add_page(link, fetched.final_url, parsed, saved)
         if link.status == NEW:
             link.status = "opened"
+        self._record_hosts()
         self._note_archived(page.link_ids, saved)
         self._acquirer.log.write(
             "page", url=fetched.final_url, count=len(page.link_ids), waited=fetched.waited
@@ -251,6 +279,9 @@ class Toolbox:
         ):
             link.status = "out_of_scope"
             return False, f"out_of_scope:{reason}"
+        if link.outside and link.kind not in state.address_only:
+            self._request_approval(link, "holds a file of a kind that is saved here")
+            return False, "host_not_approved:recorded_for_manual_review"
         if link.link.kind == "unsupported_file":
             return self._report_unsupported(link, f"file_type:{link.link.extension}")
 
@@ -305,6 +336,9 @@ class Toolbox:
             return False, refused
         if self._kind(link, item.classification) in state.address_only:
             return await self._save_address(item, link)
+        if link.outside:
+            queue.remove(item)
+            return False, "host_not_approved"
         if state.files_used >= state.limits.max_files:
             queue.not_now(item)
             return False, "file_budget_exhausted"
@@ -374,11 +408,18 @@ class Toolbox:
                 page = await with_retries(
                     lambda: self._read_if_page(item.url), state.limits, self._acquirer.sleep)
             except FetchError as exc:
+                if exc.code == "redirect_not_approved" and exc.url and (
+                    ParsedLink(exc.url, "").kind == "document"
+                ):
+                    return self._save_noted(item, link)  # A file on another host is enough.
                 return self._settle(item, link, self._acquirer.record_fetch_failure(
                     item.url, exc, item.label, item.classification, item.discovered_on))
             if page and not (item.pages_are_records and self._is_one_record(*page)):
                 return self._was_a_page(item, link, *page)
-        state.queue.remove(item)
+        return self._save_noted(item, link)
+
+    def _save_noted(self, item: QueuedFile, link: LinkRecord) -> tuple[bool, str]:
+        self._state.queue.remove(item)
         self._note(link, self._kind(link, item.classification), item.discovered_on)
         return True, ADDRESS_ONLY
 
@@ -458,7 +499,7 @@ class Toolbox:
         return notes
 
     def _request_approval(self, link: LinkRecord, reason: str) -> tuple[bool, str]:
-        if host_of(link.url) in self._state.department.allowed_hosts:
+        if link.status != UNAPPROVED and not link.outside:
             return False, "host_already_approved"
         self._archive.record_pending_domain(
             link.url, self._found_on(link), clean_metadata(reason) or "unspecified"

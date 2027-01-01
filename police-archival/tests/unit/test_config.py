@@ -11,7 +11,10 @@ import yaml
 from police_archive.config import (
     UNLIMITED,
     ConfigError,
+    Configuration,
+    Department,
     load_configuration,
+    load_settings,
     without_work_limits,
 )
 from tests.support.fakes import ALPHAVILLE
@@ -100,8 +103,36 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(base, self.load(name="Renamed Department").policy_fingerprint())
         changed = self.load(approved_hosts=["police.alphaville.example", "new.example"])
         self.assertNotEqual(base, changed.policy_fingerprint())
-        changed = self.load(SETTINGS | {"robots_domains": ["websites.example"]})
-        self.assertNotEqual(base, changed.policy_fingerprint())
+        for policy in ({"robots_domains": ["websites.example"]}, {"own_subdomains": True},
+                       {"meeting_services": ["meetings.example"]}):
+            changed = self.load(SETTINGS | policy)
+            self.assertNotEqual(base, changed.policy_fingerprint())
+
+    def test_which_domains_are_a_departments_own(self) -> None:
+        def own(*groups: list[str]) -> list[set[str]]:
+            settings = self.load(SETTINGS | {"own_subdomains": True}).settings
+            made = Configuration(settings=settings, departments=[
+                Department(id=f"pd-{number}", name="PD", city="A", state="TX",
+                           seed_urls=[f"https://{hosts[0]}/"], approved_hosts=hosts)
+                for number, hosts in enumerate(groups)])
+            return [set(rules.own_domains) for rules in made.site_rules().values()]
+
+        self.assertEqual(own(["www.a.example", "a.example", "pd.b.example"]),
+                         [{"a.example", "pd.b.example"}])
+        # Others have their websites below this domain, so it is not that of one town.
+        self.assertEqual(own(["www.many.example"], ["b.many.example"], ["x.c.many.example"]),
+                         [set(), {"b.many.example"}, {"x.c.many.example"}])
+        self.assertEqual(own(["a.example", "pd.a.example"], ["www.a.example"]),
+                         [{"a.example", "pd.a.example"}, {"a.example"}])
+        for state in ("www.in.gov", "tx.us", "www.state.tx.us"):
+            self.assertEqual(own([state]), [set()], state)
+        self.assertEqual(own(["ci.a.tx.us"], ["la.example"]), [{"ci.a.tx.us"}, {"la.example"}])
+        self.assertEqual(self.load().site_rules()["alphaville-pd"].own_domains, frozenset())
+
+    def test_the_shipped_settings(self) -> None:
+        found = load_settings(ROOT / "config" / "collection.yaml")
+        self.assertTrue(found.own_subdomains)
+        self.assertIn("civicclerk.com", found.meeting_services)
 
     def test_the_domains_for_robots_files(self) -> None:
         found = self.load(SETTINGS | {"robots_domains": ["Websites.example"]}).settings

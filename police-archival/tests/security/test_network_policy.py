@@ -297,17 +297,92 @@ class GatewayTests(OfflineCase):
             self.assertEqual(host in hosts, expected, host)
         self.assertNotIn("x.example", HostsAndDomains({"pd.example"}, []))
 
+    async def test_the_rules_for_hosts_that_nobody_named(self) -> None:
+        own = "https://docs.police.alphaville.example/x"
+        town = "https://alphaville.meetings.example/x"
+        other = "https://betatown.meetings.example/x"
+        self.upstream.replies |= {url: html("fine") for url in (own, town, other)}
+        for url in (own, town):
+            await self.refuses("host_not_approved", url)
+        self.configuration.settings = self.configuration.settings.model_copy(
+            update={"own_subdomains": True, "meeting_services": ["meetings.example"]})
+        for url in (own, town):
+            self.assertEqual(await self.fetch(url), b"fine")
+        for url in (
+            "https://docs.police.alphaville.example.evil.test/", "https://alphaville.example/",
+            "https://other.alphaville.example/", "https://evilpolice.alphaville.example/",
+            "https://x.files.docuhost.example/",  # That of a third party is not its own.
+            "https://meetings.example/", "https://www.meetings.example/",
+            "https://api2.meetings.example/", "https://alphaville.evilmeetings.example/",
+            "https://docs.data.betatown.example/",
+        ):
+            with self.subTest(url):
+                await self.refuses("host_not_approved", url)
+        portal = "https://alphaville.portal.meetings.example/x"
+        # A redirect may lead to an own host, but from no website to a service, nor within it.
+        for start, target, expected in (
+            (SEED, own, None), (town, SEED, None), (town, own, None),
+            (town, portal, None), (town, "https://betatown.portal.meetings.example/x",
+                                   "redirect_not_approved"),
+            (SEED, town, "redirect_not_approved"), (town, other, "redirect_not_approved"),
+            (town, "https://evil.example/", "redirect_not_approved"),
+        ):
+            with self.subTest(start=start, target=target):
+                self.upstream.replies |= {
+                    url: html("fine") for url in (SEED, own, town, other, portal)}
+                self.upstream.replies[start] = Reply(status=302, headers={"location": target})
+                if expected:
+                    self.assertEqual((await self.refuses(expected, start)).url, target)
+                else:
+                    self.assertEqual(await self.fetch(start), b"fine")
+
+    async def test_robots_rules_and_pace_also_hold_there(self) -> None:
+        self.configuration.settings = self.configuration.settings.model_copy(
+            update={"own_subdomains": True, "meeting_services": ["meetings.example"]})
+        towns = [f"https://{name}.meetings.example" for name in ("alphaville", "betatown")]
+        self.upstream.replies |= {f"{town}/x": html("fine") for town in towns}
+        self.upstream.replies[f"{towns[0]}/robots.txt"] = Reply(b"User-agent: *\nDisallow: /")
+        await self.refuses("robots_disallowed", f"{towns[0]}/x")
+        # robots.txt may be on another host of the department, as some are.
+        docs = "https://docs.police.alphaville.example/robots.txt"
+        self.upstream.replies |= {
+            "https://police.alphaville.example/robots.txt": Reply(
+                status=301, headers={"location": docs}),
+            docs: Reply(b"User-agent: *\nDisallow: /private"), SEED: html("fine")}
+        self.assertEqual(await self.fetch(), b"fine")
+
+        # Towns at the same company take turns, and one that is told to slow down slows all.
+        waits: list[str] = []
+        throttle = HostThrottle(sleep=no_sleep)
+        with (mock.patch.object(throttle, "wait", mock.AsyncMock(
+                side_effect=lambda name, _: waits.append(name))),
+              mock.patch.object(throttle, "defer") as defer):
+            core = GatewayCore(self.configuration, self.upstream, throttle)
+            self.upstream.replies[f"{towns[1]}/x"] = Reply(
+                status=429, headers={"retry-after": "60"})
+            with self.assertRaises(GatewayError):
+                async with core.fetch(FetchRequest(
+                        department_id="alphaville-pd", url=f"{towns[1]}/x", kind="page")):
+                    pass
+        self.assertEqual(waits, ["betatown.meetings.example", "meetings.example"] * 2)
+        self.assertEqual([call.args for call in defer.call_args_list],
+                         [("betatown.meetings.example", 60), ("meetings.example", 60)])
+
     async def test_the_browsers_way_out_includes_these_domains(self) -> None:
         self.configuration.settings = self.configuration.settings.model_copy(
-            update={"robots_domains": ["websites.example"]})
+            update={"robots_domains": ["websites.example"], "own_subdomains": True,
+                    "meeting_services": ["meetings.example"]})
         with (mock.patch("police_archive.gateway.app.EgressProxy") as proxy,
               mock.patch("asyncio.start_server", mock.AsyncMock(return_value=mock.Mock()))):
             async with site_proxy(self.configuration):
                 pass
         allowed = proxy.call_args.args[0]
         self.assertIn("police.alphaville.example", allowed)
-        self.assertIn("cms2.websites.example", allowed)
-        self.assertNotIn("evil.example", allowed)
+        for host in ("cms2.websites.example", "docs.police.alphaville.example",
+                     "alphaville.meetings.example", "files.docuhost.example"):
+            self.assertIn(host, allowed)
+        for host in ("evil.example", "x.files.docuhost.example", "alphaville.example"):
+            self.assertNotIn(host, allowed)
 
     async def test_robots_policy(self) -> None:
         robots = "https://police.alphaville.example/robots.txt"
