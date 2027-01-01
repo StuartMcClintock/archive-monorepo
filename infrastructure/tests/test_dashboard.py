@@ -738,9 +738,34 @@ print(urllib.request.urlopen(f"http://localhost:{port}/wayback").read().decode()
         low, high = dashboard.time_range([60] * 10, [(50, 7000, 7200)], 0, 8)   # Exploring goes on after the queue.
         self.assertTrue(7700 < low < 9000 and 12_500 < high < 14_200, (low, high))
         self.assertGreater(dashboard.time_range([60] * 10, [(500, 0, 0)], 0, 8)[1], 0)   # Longer than any before.
+        # One that is aside keeps no worker busy, so the five others begin at once.
+        self.assertEqual(dashboard.time_range([60] * 10, [(50, 700, None)], 5, 1, aside=1), (700, 700))
+        self.assertEqual(dashboard.time_range([60] * 10, [(50, 700, None)], 5, 1), (1000, 1000))
         # Those that run for long already show that the short ones are not typical, only first.
         self.assertEqual(dashboard.likely([10, 30], [20, 20]), [(10, 0.25), (30, 0.75)])
         self.assertGreater(dashboard.time_range([60] * 20 + [600], [(120, 0, 0)] * 30, 3, 30)[0], 1000)
+
+    def test_departments_that_stepped_aside(self):
+        now = time.time()
+
+        def log(*names, ago=5):
+            return [{"at": datetime.fromtimestamp(now - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "event": name} for name in names]
+
+        self.assertEqual([dashboard.is_aside(log(*names)) for names in (
+            (), ("phase",), ("stepped_aside", "download"), ("stepped_aside", "waits_for_slot"), ("stepped_aside", "waits_for_slot", "has_slot", "phase"))], [False, False, True, True, False])
+        logs = {"a": log("phase"), "b": log("stepped_aside", "download"), "c": log("stepped_aside", "waits_for_slot", ago=7200)}
+        pull = dashboard.Pull(PULL, True, {}, "", "running", logs, ["a", "b", "c", "d"], [])
+        with mock.patch.object(dashboard, "LOW_SPACE", 0):
+            self.assertEqual(dashboard.collector_health(pull)[:2], ("good", "Working"))   # Waiting its turn is not being stuck.
+            self.assertIn("3 departments at work (2 of them only with slow files)", dashboard.collector_health(pull)[2])
+            logs["b"] = log("stepped_aside", "download", ago=7200)
+            self.assertIn("No news for 25 minutes from b", dashboard.collector_health(pull)[2])
+        # The time left counts them, last in the list, but not among the workers.
+        logs = {"b": log("stepped_aside", "download", ago=900), "a": log("phase", ago=60)}
+        with mock.patch.object(dashboard, "lengths_for", return_value=[]), mock.patch.object(dashboard, "time_range", return_value=None) as asked:
+            dashboard.progress_of(None, PULL, {"workers": 8}, logs, ["a", "b", "c"], [], True)
+        _, active, waiting, workers, aside = asked.call_args[0]
+        self.assertEqual(([round(age, -1) for age, _, _ in active], waiting, workers, aside), ([60, 900], 1, 8, 1))
 
     def test_which_earlier_departments_count(self):
         def events(minutes, *more):

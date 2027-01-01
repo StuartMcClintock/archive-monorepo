@@ -4,7 +4,8 @@
 
 Only DECIDE calls the model. In ACT, most files are only put in a queue, so that the model gets to
 see the whole website early. DOWNLOAD goes back to DECIDE if a link led to a page and not to a file.
-If an earlier run left files in the queue, DOWNLOAD also comes first. It has no time limit.
+If an earlier run left files in the queue, DOWNLOAD also comes first. It has no time limit, but when
+it takes long, the next department begins meanwhile.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from police_archive.llm.base import (
 from police_archive.llm.session import ModelPaused, RunModel
 from police_archive.models import Classification
 from police_archive.orchestration.acquire import AcquireRequest, Acquirer
+from police_archive.orchestration.slots import Place
 from police_archive.storage.memory import KNOWN, LATER, PageMemory
 from police_archive.storage.queue import QueuedFile
 
@@ -38,6 +40,7 @@ MAX_IDLE_TURNS = 3
 # have changed, then, up to the second share, pages that may list new records.
 REVISIT_SHARE, KNOWN_SHARE = 0.2, 0.35
 SAVE_EVERY = 20  # Downloads. After a crash, files that were saved since are recognized.
+ASIDE_AFTER_SECONDS = 300  # Of downloads, mostly waiting for a slow website.
 _OVERHEAD_CHARS = len(SYSTEM_PROMPT) + len(json.dumps(tool_definitions()))
 
 
@@ -63,8 +66,11 @@ class StopReason(StrEnum):
 
 
 class DepartmentWorkflow:
-    def __init__(self, state: AgentState, acquirer: Acquirer, model: RunModel) -> None:
+    def __init__(
+        self, state: AgentState, acquirer: Acquirer, model: RunModel, place: Place | None = None
+    ) -> None:
         self.state = state
+        self._place = place
         self._acquirer = acquirer
         self._model = model
         self._toolbox = Toolbox(state, acquirer)
@@ -93,6 +99,16 @@ class DepartmentWorkflow:
             self._acquirer.log.write("phase", phase=phase.value)
             try:
                 phase = await handlers[phase]()
+                if phase is not Phase.DONE:
+                    await self._come_back()
+            except asyncio.CancelledError:
+                # Somebody ended the run, or the time is up. In the middle of ACT, the memory would
+                # take links for passed over that the model has just chosen.
+                if phase in (Phase.DECIDE, Phase.DOWNLOAD):
+                    self._remember()
+                else:
+                    self._save_files()
+                raise
             except LlmError:
                 # What the model chose before does not need it any more.
                 self._ending = StopReason.STALLED
@@ -106,8 +122,20 @@ class DepartmentWorkflow:
     def _remember(self, finished: bool = False) -> None:
         if self.state.memory:
             self.state.memory.save(self.state, finished)
-        self.state.addresses.save()
+        self._save_files()
+
+    def _save_files(self) -> None:
+        self.state.addresses.save()  # First, because they have left the queue.
         self.state.queue.save()
+
+    async def _come_back(self) -> None:
+        """Exploring needs a slot again."""
+        if self._place and self._place.aside:
+            self._acquirer.log.write("waits_for_slot")
+            started = self.state.clock()
+            await self._place.back()
+            self.state.download_seconds += self.state.clock() - started
+            self._acquirer.log.write("has_slot")
 
     def _stop(self, reason: StopReason) -> Phase:
         self.stop_reason = reason
@@ -130,6 +158,7 @@ class DepartmentWorkflow:
 
     async def _work_through_queue(self) -> Phase:
         state, pages, count = self.state, len(self.state.pages), 0
+        started = state.clock()
         first, self._first = self._first, None
         self._acquirer.log.write("queue", count=len(state.queue))
         while item := self._next_leftover() if first else state.queue.next(state.kinds):
@@ -145,7 +174,11 @@ class DepartmentWorkflow:
             self._acquirer.log.write("download", code=result)
             count += 1
             if count % SAVE_EVERY == 0:
-                state.queue.save()
+                self._remember()
+            if self._place and state.clock() - started >= ASIDE_AFTER_SECONDS and (
+                self._place.leave()
+            ):
+                self._acquirer.log.write("stepped_aside")
         self._remember()
         if first:
             return first

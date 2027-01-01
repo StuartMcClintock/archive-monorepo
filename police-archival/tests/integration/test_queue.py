@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 from datetime import timedelta
 from typing import Any
 from unittest import mock
 
+from police_archive.agent import workflow
 from police_archive.agent.state import AgentState
+from police_archive.agent.toolbox import Toolbox
 from police_archive.config import Mode, SecondLooks
 from police_archive.llm.base import ErrorCategory, LlmError
 from police_archive.models import Category
@@ -113,6 +116,21 @@ class QueueTests(QueueCase):
         self.assertEqual((result["counts"]["collected"], result["stop_reason"]), (2, "finished"))
         self.assertEqual(self.asked(), ["Minutes 7"])
         self.assertIn("Minutes 7", self.seen())
+
+    async def test_who_stepped_aside_comes_back_to_explore(self) -> None:
+        self.offer(more="<a href='/n/1'>News 1</a><a href='/n/2'>News 2</a>")
+        self.upstream.replies |= {
+            f"{SITE}/n/1": Reply(pdf("one").body, headers={"content-type": "application/pdf"})}
+        self.offer("Minutes 7", path="/n/2")
+        with mock.patch.object(workflow, "ASIDE_AFTER_SECONDS", 0):
+            result = await self.play(choose)
+        self.assertEqual((result["counts"]["collected"], result["stop_reason"]), (2, "finished"))
+        run = next((self.archive / "runs").glob("*/logs/*.jsonl"))
+        events = [json.loads(line)["event"] for line in run.read_text().splitlines()]
+        kept = [name for name in events
+                if name in ("stepped_aside", "waits_for_slot", "has_slot", "decision")]
+        self.assertEqual(kept[kept.index("stepped_aside"):][:4],
+                         ["stepped_aside", "waits_for_slot", "has_slot", "decision"])
 
     async def test_a_file_that_fails_is_tried_in_three_runs(self) -> None:
         self.offer("Minutes 1", "Minutes 2")
@@ -318,6 +336,56 @@ class AddressTests(QueueCase):
         await self.play(choose)
         self.assertEqual((self.asked(), self.waiting(), len(self.noted())), ([], [], 5))
         self.assertEqual(self.noted()["Minutes-1"]["found_on"], SEED)
+
+    def offer_slow_files(self, number: int) -> None:
+        """Links that do not show what they are, so each costs a request before it is noted."""
+        self.offer(more="".join(f"<a href='/n/{n}'>News {n}</a>" for n in range(number)))
+        self.upstream.replies |= {f"{SITE}/n/{n}": Reply(
+            b"PK" + b"x" * 5000, headers={"content-type": "application/zip"})
+            for n in range(number)}
+
+    async def test_nothing_is_lost_when_a_run_is_ended(self) -> None:
+        self.offer_slow_files(9)
+        real, calls, on_disk = Toolbox.save, 0, []
+
+        async def save(toolbox: Toolbox, item: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 6:
+                on_disk.extend(self.noted())  # What a power failure would leave.
+                self.assertEqual(len(on_disk) + len(self.waiting()), 9)
+            if calls == 7:
+                raise asyncio.CancelledError
+            return await real(toolbox, item)
+
+        with (mock.patch.object(Toolbox, "save", save), mock.patch.object(
+                workflow, "SAVE_EVERY", 2), self.assertRaises(asyncio.CancelledError)):
+            await self.play(choose)
+        self.assertEqual((len(on_disk), len(self.noted()), len(self.waiting())), (5, 6, 3))
+        await self.play(choose)
+        self.assertEqual((len(self.noted()), self.waiting(), self.seen()), (9, [], set()))
+
+    async def test_a_choice_that_was_cut_off_is_offered_again(self) -> None:
+        self.offer("Minutes one", more="<a href='/a'>Page A</a>")
+        self.offer("Minutes two", path="/a")
+        with (mock.patch.object(Toolbox, "fetch_page", self.cut_off_at("/a")),
+              self.assertRaises(asyncio.CancelledError)):
+            await self.play(choose)
+        self.assertEqual(set(self.noted()), {"Minutes-one"})
+        await self.play(choose)
+        self.assertEqual(self.seen(), {"Page A", "Minutes two"})
+        self.assertEqual(set(self.noted()), {"Minutes-one", "Minutes-two"})
+
+    @staticmethod
+    def cut_off_at(path: str) -> Any:
+        real = Toolbox.fetch_page
+
+        async def fetch_page(toolbox: Toolbox, link: Any, *more: Any) -> Any:
+            if link.url.endswith(path):
+                raise asyncio.CancelledError
+            return await real(toolbox, link, *more)
+
+        return fetch_page
 
     async def test_a_link_that_says_nothing_is_looked_at_first(self) -> None:
         self.offer(more="".join(f"<a href='/n/{n}'>News {n}</a>" for n in range(1, 6)))

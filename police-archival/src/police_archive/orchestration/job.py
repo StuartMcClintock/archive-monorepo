@@ -25,6 +25,7 @@ from police_archive.models import (
     OutcomeStatus,
 )
 from police_archive.orchestration.acquire import Acquirer
+from police_archive.orchestration.slots import Place
 from police_archive.processing.client import Extractor
 from police_archive.storage.archive import DepartmentArchive, uncovered_between
 from police_archive.storage.handoff import (
@@ -85,7 +86,9 @@ class JobReport:
     handoff_error: str | None = None
 
 
-async def run_department(context: JobContext, department: Department) -> JobReport:
+async def run_department(
+    context: JobContext, department: Department, place: Place | None = None
+) -> JobReport:
     started = iso()
     limits = context.configuration.limits_for(department)
     if context.no_limits:
@@ -130,7 +133,7 @@ async def run_department(context: JobContext, department: Department) -> JobRepo
     try:
         async with asyncio.timeout(limits.agent_timeout_seconds) as timeout:
             state.on_pause = lambda seconds: timeout.reschedule((timeout.when() or 0) + seconds)
-            stop = await DepartmentWorkflow(state, acquirer, dependencies.model).run()
+            stop = await DepartmentWorkflow(state, acquirer, dependencies.model, place).run()
         reason = stop.value
         if stop is StopReason.NO_ACCESSIBLE_SOURCE:
             error = "no starting page or dataset could be opened"

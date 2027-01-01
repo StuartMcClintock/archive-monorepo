@@ -720,6 +720,8 @@ def doing(archive, department, events):
         return f"Waiting for the plan limit to reset, until {datetime.fromtimestamp(until, timezone.utc):%H:%M} UTC", False, left
     if events and events[-1].get("event") in ("stop", "left_out"):
         return "Finishing", False, left
+    if events and events[-1].get("event") == "waits_for_slot":
+        return "Done with its files. Waiting for a free agent, to go on exploring", False, left
     if phase == "seed" and any(path.parent.name == department for path in archive.root.glob("US/*/*/memory.json")):
         return "Reopening pages it knows, to look for new links", False, left
     return *PHASES.get(phase, ("Starting", False)), left
@@ -765,11 +767,16 @@ def likely(lengths, ages):
     return found
 
 
-def time_range(lengths, running, waiting, workers):
+def is_aside(events):
+    """Whether it goes through its files without one of the workers. See orchestration/slots.py."""
+    return next((event["event"] != "has_slot" for event in reversed(events) if event.get("event") in ("stepped_aside", "has_slot")), False)
+
+
+def time_range(lengths, running, waiting, workers, aside=0):
     """Seconds until a pull ends, as (from, to): eight of ten invented endings are within it. None if too little is known.
 
     `lengths` are of departments that have ended. `running` has (age, seconds for its queue, the most seconds of exploring after
-    that queue, or None if only the queue is left) for each that has not.
+    that queue, or None if only the queue is left) for each that has not. The last `aside` of them do not keep a worker busy.
     """
     if len(lengths) < 10:
         return None
@@ -783,11 +790,12 @@ def time_range(lengths, running, waiting, workers):
     for _ in range(200):
         free = [queue if after is None else max(chance.choices(*more)[0], queue and queue + after * chance.uniform(0.1, 1))
                 for (_, queue, after), more in zip(running, later)]
+        free, rest = free[:len(free) - aside], free[len(free) - aside:]
         free += [0] * max(0, workers - len(free))
         heapq.heapify(free)
         for length in chance.choices(values, weights, k=waiting):
             heapq.heapreplace(free, free[0] + length)   # The next one begins where the first worker is free.
-        ends.append(max(free))
+        ends.append(max(free + rest))
     ends.sort()
     return ends[20], ends[179]
 
@@ -877,9 +885,10 @@ def progress_of(archive, name, summary, logs, requested, ended, running):
             + bar(parts, total, f"{len(ended)} of {total} ended") + f"<i></i>{waiting} not started</p>")
     if running:
         minutes = whole(summary.get("exploring_minutes"))
-        active = [work_left(one, minutes, now)[:3] for department, one in logs.items() if department not in ended]
+        active = sorted(((is_aside(one), work_left(one, minutes, now)[:3]) for department, one in logs.items() if department not in ended), key=lambda item: item[0])
+        aside, active = sum(item[0] for item in active), [item[1] for item in active]
         resumes = max((paused_until(one) for one in logs.values()), default=0)
-        found = time_range(lengths_for(archive, name, summary.get("mode"), logs), active, waiting, max(1, min(64, whole(summary.get("workers")) or 1)))
+        found = time_range(lengths_for(archive, name, summary.get("mode"), logs), active, waiting, max(1, min(64, whole(summary.get("workers")) or 1)), aside)
         if resumes > now:
             body += f"<p>{status('warning', f'Waiting for the plan limit to reset, until {datetime.fromtimestamp(resumes, timezone.utc):%H:%M} UTC')}</p>"
         if not found:
@@ -943,7 +952,8 @@ def collector_health(pull, early=""):
     if until > now and not early:
         return "", "Waiting", f"For the plan limit of the model to reset, until {datetime.fromtimestamp(until, timezone.utc):%H:%M} UTC. It goes on by itself"
     active = {department: now - moment(events[-1].get("at")) for department, events in logs.items() if events and department not in pull.ended}
-    stuck = [department for department, quiet in active.items() if quiet > STUCK_MINUTES * 60]
+    stuck = [department for department, quiet in active.items() if quiet > STUCK_MINUTES * 60 and logs[department][-1].get("event") != "waits_for_slot"]
+    aside = sum(is_aside(logs[department]) for department in active)
     errors = sum(event.get("event") == "llm_error" and now - moment(event.get("at")) < 1800 for events in logs.values() for event in events)
     try:
         free = shutil.disk_usage(BASE).free
@@ -954,7 +964,7 @@ def collector_health(pull, early=""):
         (stuck, f"No news for {STUCK_MINUTES} minutes from {', '.join(stuck[:3])}{' and others' if len(stuck) > 3 else ''}"), (len(pull.ended) >= 5 and len(bad) * 4 >= len(pull.ended), unfinished)) if test]
     if troubles:
         return "warning", "Needs attention", ". ".join(troubles)
-    return "good", "Working", (f"{plural(len(active), 'department')} at work, the latest news {pace_of(max(0, min(active.values())))} ago" if active else "It is starting or finishing") + (f". {unfinished}" if unfinished else "")
+    return "good", "Working", (f"{plural(len(active), 'department')} at work{f' ({aside} of them only with slow files)' if aside else ''}, the latest news {pace_of(max(0, min(active.values())))} ago" if active else "It is starting or finishing") + (f". {unfinished}" if unfinished else "")
 
 
 # ---------------------------------------------------------------- what is running

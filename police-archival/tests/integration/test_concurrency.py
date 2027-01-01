@@ -8,16 +8,21 @@ import json
 import sqlite3
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import httpx
 import uvicorn
 
+from police_archive.agent import workflow
+from police_archive.agent.toolbox import Toolbox
 from police_archive.config import Mode
 from police_archive.fetch.client import FetchError, GatewayClient
 from police_archive.gateway.app import create_app
 from police_archive.gateway.core import GatewayCore
 from police_archive.network.throttle import HostThrottle
+from police_archive.orchestration import runner
 from police_archive.orchestration.runner import RunLockedError, run_collection, run_lock
+from police_archive.orchestration.slots import Place
 from police_archive.wayback.submit import is_collecting
 from tests.support.fakes import (
     ALPHAVILLE,
@@ -85,6 +90,55 @@ class ParallelTests(OfflineCase):
             self.assertEqual(len(manifest.read_text().splitlines()), 12)
             self.assertEqual(len(list(self.archive.glob(f"handoff/dept-{n}/*.json"))), 1)
         self.assertEqual(list(self.archive.rglob(".tmp-*")), [])
+
+    async def with_a_slow_website(self, no_limits: bool) -> tuple[list[str], list[str]]:
+        """What ended, in this order, with one worker. The files of dept-0 wait for dept-2."""
+        real_save, real_run = Toolbox.save, runner.run_department
+        ended, aside, others = [], [], asyncio.Event()
+
+        async def save(toolbox: Toolbox, item: object) -> object:
+            result = await real_save(toolbox, item)  # type: ignore[arg-type]
+            if toolbox._state.department.id == "dept-0" and no_limits and aside:
+                await asyncio.wait_for(others.wait(), 10)
+            return result
+
+        async def run(context: object, department: object, place: Place) -> object:
+            leave = place.leave
+
+            def noted() -> bool:
+                left = leave()
+                aside.extend([department.id] if left else [])  # type: ignore[attr-defined]
+                return left
+
+            place.leave = noted  # type: ignore[method-assign]
+            report = await real_run(context, department, place)  # type: ignore[arg-type]
+            ended.append(department.id)  # type: ignore[attr-defined]
+            if department.id == "dept-2":  # type: ignore[attr-defined]
+                others.set()
+            return report
+
+        with (mock.patch.object(Toolbox, "save", save),
+              mock.patch.object(runner, "run_department", run),
+              mock.patch.object(workflow, "ASIDE_AFTER_SECONDS", 0)):
+            summary = await run_collection(
+                self.configuration, self.configuration.departments[:4], Mode.BACKFILL,
+                self.dependencies(), workers=1, no_limits=no_limits)
+        self.assertEqual(summary["totals"]["collected"], 48)
+        self.assertEqual({item["stop_reason"] for item in summary["departments"].values()},
+                         {"finished"})
+        return ended, aside
+
+    async def test_a_slow_website_does_not_hold_up_the_others(self) -> None:
+        ended, aside = await self.with_a_slow_website(no_limits=True)
+        self.assertEqual(ended[:2], ["dept-1", "dept-2"])
+        self.assertIn("dept-0", ended[2:])
+        self.assertEqual(aside[0], "dept-0")
+        log = next(self.archive.glob("runs/*/logs/dept-0.jsonl")).read_text()
+        self.assertEqual(log.count('"stepped_aside"'), 1)
+
+    async def test_with_work_limits_nobody_steps_aside(self) -> None:
+        ended, aside = await self.with_a_slow_website(no_limits=False)
+        self.assertEqual((ended, aside), ([f"dept-{n}" for n in range(4)], []))
 
     async def test_worker_bounds(self) -> None:
         for workers in (0, 99):

@@ -73,6 +73,10 @@ The next run also clears `quarantine/incoming` and repairs the index and sources
   time is up. Downloads have no time limit: in a run of 44 departments, a limit of two hours for both left 13,000 files
   waiting, and the largest department would have needed ten runs. A link that does not show its type is still tried at once,
   until its page has offered one file, because it can lead to a folder.
+- **A slow website does not hold up the others** (`orchestration/slots.py`). One town allowed one request every 15
+  seconds, so its 1,714 files took seven hours, while seven of eight workers had nothing to do. After five minutes of
+  downloads, a department now steps aside and goes on without a slot, and the next one begins. If the files lead to new
+  pages, it is the first to get a free slot. At most as many as there are workers can be aside. With `--limits`, none is.
 - **Whole series in one call.** `download_series` takes ranges such as `L12-L40`, because the minutes of a town can be
   hundreds of files. Every link still passes the same checks as a single download. The ids are one string, because
   the CLI backends accept only plain values. A page that is itself a record, such as one news release, is kept without a

@@ -96,7 +96,7 @@ effort unset in all three places.
 `--workers N` works on N departments at a time in `collect` and `scout`, and on N agencies in
 `find-websites`. It also allows N model requests at once, unless you set `--llm-max-concurrency` or
 `ARCHIVE_LLM_MAX_CONCURRENCY` yourself. Without `--workers`, `run.workers` jobs take turns at the model.
-The ceiling is `run.max_workers`.
+The ceiling is `run.max_workers`. In `collect`, departments that only wait for slow downloads come on top of N.
 
 - A plan's limit is used up faster, not further: the tokens per department stay the same.
 - OpenAI advises against sharing one Codex login between simultaneous jobs. If Codex reports

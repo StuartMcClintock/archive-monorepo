@@ -14,6 +14,7 @@ from typing import Any
 from police_archive.config import Configuration, Department, Mode
 from police_archive.models import Category, DepartmentResult, OutcomeStatus
 from police_archive.orchestration.job import Dependencies, JobContext, JobReport, run_department
+from police_archive.orchestration.slots import Place, Slots
 from police_archive.storage.index import ArchiveIndex
 from police_archive.storage.quarantine import ByteBudget, Quarantine, directory_bytes
 from police_archive.util import (
@@ -133,12 +134,13 @@ async def run_collection(
 async def _run_pool(
     context: JobContext, departments: list[Department], workers: int
 ) -> list[tuple[str, JobReport | str]]:
-    slots = asyncio.Semaphore(workers)
+    slots = Slots(workers)
 
     async def guarded(department: Department) -> tuple[str, JobReport | str]:
-        async with slots:
+        # With work limits, the time limit of a department goes on while it waits to come back.
+        async with Place(slots, may_leave=context.no_limits) as place:
             try:
-                return department.id, await run_department(context, department)
+                return department.id, await run_department(context, department, place)
             except Exception as exc:  # Setup or finalization failed, for example a bad manifest.
                 return department.id, type(exc).__name__
 
