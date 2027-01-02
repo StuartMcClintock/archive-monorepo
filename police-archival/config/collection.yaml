@@ -177,7 +177,7 @@ storage:
   quarantine_dir: /data/quarantine
   staging_dir: /data/staging
   reviews_dir: /data/reviews     # Which call logs hold private details: review-call-logs
-  max_total_bytes: 90000000000   # For an archive volume of 100 GiB. On a smaller one, the disk is full first.
+  max_total_bytes: 180000000000   # For an archive volume of 200 GiB. On a smaller one, the disk is full first.
 
 services:
   gateway_url: http://gateway:8080
