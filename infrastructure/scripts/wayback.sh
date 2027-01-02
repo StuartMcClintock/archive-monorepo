@@ -1,6 +1,6 @@
 # Submits to the Wayback Machine from this Mac, so that no server has to be on for it. See police-archival/docs/wayback.md.
 . "$(dirname "$0")/lib.sh"
-usage="wayback list | key | count | run [--limit <n>] [--category <name>] [--kind <name>] [--privacy-level 1|2|3] | show | migrate | export | snapshot | backup --github OWNER/REPO | restore [--github OWNER/REPO]"
+usage="wayback list | key | count | run [--limit <n>] [--category <name>] [--kind <name>] [--privacy-level 1|2|3] | show | fingerprint | migrate | export | snapshot | backup --github OWNER/REPO | restore [--github OWNER/REPO]"
 folder=$REPOSITORY/police-archival/data/wayback
 python=$REPOSITORY/police-archival/.venv/bin/python
 task=${1:-}
@@ -30,12 +30,22 @@ case $task in
         submit "$python" -m police_archive.wayback.submit --on-mac "$folder" "$@" ;;
     run)
         say "Keep this Mac plugged in and its lid open. It does not fall asleep by itself while this runs. Ctrl+C stops it, and the next run goes on"
-        trap : INT   # The job ends itself cleanly. Then the fingerprint is still to be noted.
+        trap : INT   # The job ends itself cleanly. Then the fingerprint is still to be published.
         code=0
         [[ ! -x /usr/bin/caffeinate ]] || /usr/bin/caffeinate -i -w $$ &   # Until this script ends.
+        publisher=
+        if [[ -x $python && -f $folder/addresses.json ]]; then
+            PYTHONPATH="$REPOSITORY/police-archival/src" "$python" -m police_archive.wayback.publish daily "$folder" &
+            publisher=$!
+        fi
         submit "$python" -m police_archive.wayback.submit --on-mac "$folder" --live "$@" || code=$?
-        [[ ! -s $folder/submissions.jsonl ]] || python3 -I "$SCRIPTS/pull_findings.py" fingerprint "$folder"
+        [[ -z $publisher ]] || { kill "$publisher" && wait "$publisher"; } 2>/dev/null || true
+        [[ ! -s $folder/submissions.jsonl ]] || submit "$python" -m police_archive.wayback.publish now "$folder" || true
         exit "$code" ;;
+    fingerprint)
+        [[ $# -eq 0 ]] || usage_error "$usage"
+        [[ -x $python ]] || die "Python for this is missing. See police-archival/docs/wayback.md"
+        PYTHONPATH="$REPOSITORY/police-archival/src" "$python" -m police_archive.wayback.publish now "$folder" ;;
     show)
         [[ $# -eq 0 ]] || usage_error "$usage"
         trap - EXIT

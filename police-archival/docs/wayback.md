@@ -53,7 +53,7 @@ The Internet Archive refuses new connections for a minute or two after about a d
 If it is still refused, it waits, and the page "Status" says for how long and why.
 
 `list` refuses while a job runs on the instance. `run` keeps the Mac awake, but not with its lid closed. If the connection is
-gone, it tries again every 15 minutes. At its end it notes the fingerprint of the record. The record is in
+gone, it tries again every 15 minutes. Once a day, and at its end, it [publishes a fingerprint](#proving-that-it-was-you) of the record. The record is in
 `police-archival/data/wayback/submissions.jsonl`, which is not in Git: **back it up**. A new list can be fetched during a run.
 
 ## History and recovery
@@ -302,11 +302,19 @@ does not continue your copy.
 
 ### Proving that it was you
 
-The Internet Archive does not say who asked for a copy, as far as its documentation tells. So that command also adds a line to
-[`wayback-fingerprints.jsonl`](../wayback-fingerprints.jsonl) with the SHA-256 of the record, and prints how to publish it. Do this
-after each run: it shows that you had this exact record, with the job number of each submission, by the day GitHub received it.
-Your own clock and the date of a commit prove nothing, because anyone can set them. The time of a merged pull request is GitHub's.
-The fingerprint does not reveal any address.
+The Internet Archive does not say who asked for a copy, as far as its documentation tells. So `./infra wayback run`
+adds a line with the SHA-256 of the record to [`wayback-fingerprints.jsonl`](../wayback-fingerprints.jsonl), once a day and at its
+end. It shows that you had this exact record, with the job number of each submission, by the day others received the fingerprint.
+Your own clock and the date of a commit prove nothing, because anyone can set them. So each line gets two dates from others:
+
+- It is pushed to the branch `wayback-fingerprints` on GitHub. Open a pull request for it when it suits you: it collects the lines
+  until you merge it, and the next one starts again from `main`. Any way of merging works, and you may delete the branch after.
+- The Wayback Machine is asked for a copy of the file as it is in that commit. The output has the address of the copy.
+
+Your open branch and files are not touched, and only this one file is ever pushed. If it fails, for example without a connection,
+the submissions go on and it tries again every hour. Saving the copy is tried five times. To publish one at any time:
+`./infra wayback fingerprint`. What was published last is in `fingerprint.json` beside the record. The fingerprint does not reveal
+any address.
 
 The record only grows, so an old fingerprint can always be checked, with the `bytes` of its line:
 

@@ -4,6 +4,7 @@ They show how the scripts react to the answers written here. They do not show th
 """
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import unittest
@@ -342,7 +343,16 @@ class RemoteTests(Commands):
         self.assertIn(f"ran -m police_archive.wayback.submit --on-mac {project}/data/wayback --category news in {project}/src", text)
         text = self.infra("wayback", "run", "--limit", "5", code=3)
         self.assertIn(f"--on-mac {project}/data/wayback --live --limit 5", text)
-        self.assertIn("git add police-archival/wayback-fingerprints.jsonl", text)   # however the job ended
+        self.assertIn(f"ran -m police_archive.wayback.publish now {project}/data/wayback in {project}/src", text)   # however the job ended
+        self.assertIn("publish now", self.infra("wayback", "fingerprint", code=3))
+        python.write_text('#!/bin/bash\necho "$2 $3 $$" >>"$0.log"\n[[ $3 != daily ]] || exec sleep 60\n[[ $3 == now ]] || sleep 1\n')
+        self.infra("wayback", "run")
+        log = [line.split() for line in (python.parent / "python.log").read_text().splitlines()]
+        self.assertEqual(sorted(line[0].rpartition(".")[2] for line in log[:2]), ["publish", "submit"])   # side by side
+        self.assertEqual(log[2][:2], ["police_archive.wayback.publish", "now"])
+        (daily,) = [int(line[2]) for line in log if line[1] == "daily"]
+        with self.assertRaises(ProcessLookupError):   # It ends with the job.
+            os.kill(daily, 0)
         self.assertEqual(self.sandbox.requests(), [])   # no AWS
 
     def test_wrong_arguments_are_not_sent(self):
