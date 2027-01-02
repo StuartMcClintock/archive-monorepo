@@ -303,7 +303,7 @@ With `--then-stop`, before the `--`, the instance stops by itself when no job ha
 credits. The archive stays on its volume, and `./infra start` brings the instance back. Ending jobs yourself, updating and restarting cancel it. The
 normal time limit still applies as a backup, so extend it for a long run.
 
-A start can last up to 7 days, if `MAX_EXTENDED_RUNTIME_MINUTES=10080` is in `config/local.env`. Each start still begins with the normal limit,
+A start can last up to 10 days, if `MAX_EXTENDED_RUNTIME_MINUTES=14400` is in `config/local.env`. Each start still begins with the normal limit,
 so a forgotten instance stops after hours and not after days. Malware definitions are updated twice a day while the scanner runs, because
 police refuses files when they are older than three days. `sudo archival status` says so if an update failed.
 
