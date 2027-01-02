@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -27,6 +28,7 @@ def entry(number: int, before: str = "none", status: str = "saved") -> str:
                        "first_copy_before": before}) + "\n"
 
 
+@unittest.skipUnless(shutil.which("git"), "the test container has no Git, and only a Mac publishes")
 class PublishTests(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
