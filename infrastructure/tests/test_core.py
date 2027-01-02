@@ -45,6 +45,8 @@ class SettingsTests(unittest.TestCase):
         self.refuse("ACOUNT_ID=111122223333\n", "not a setting")
         self.refuse("ACCOUNT_ID=111122223333\nACCOUNT_ID=111122223333\n", "set twice")
         self.refuse("MAX_RUNTIME_MINUTES=9999\n", "between")
+        self.assertEqual(self.load("MAX_EXTENDED_RUNTIME_MINUTES=14400\n")["MAX_EXTENDED_RUNTIME_MINUTES"], "14400")
+        self.refuse("MAX_EXTENDED_RUNTIME_MINUTES=14401\n", "between")
         self.refuse("MAX_RUNTIME_MINUTES=800\n", "MAX_EXTENDED")
         self.refuse("MAX_RUNTIME_MINUTES=30\nSTOP_GRACE_MINUTES=45\n", "STOP_GRACE")
         self.refuse("DATA_VOLUME_GIB=1\n", "between")
@@ -236,13 +238,13 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(host_core.Refused, "too late"):
             host_core.extend(None, 60, 226 * 60, LIMITS)
 
-    def test_a_start_of_seven_days(self):
-        week = LIMITS | {"MAX_EXTENDED_RUNTIME_MINUTES": 10080}
-        self.assertEqual(host_core.extend(None, 10080 - 240, 3600, week), 7 * 86400)
-        self.assertEqual(host_core.current_limit(f"{7 * 86400}\n", week), 7 * 86400)
+    def test_a_start_of_ten_days(self):
+        longest = LIMITS | {"MAX_EXTENDED_RUNTIME_MINUTES": 14400}
+        self.assertEqual(host_core.extend(None, 14400 - 240, 3600, longest), 10 * 86400)
+        self.assertEqual(host_core.current_limit(f"{10 * 86400}\n", longest), 10 * 86400)
         with self.assertRaises(host_core.Refused):
-            host_core.extend(None, 10080, 3600, week)
-        self.assertEqual(host_core.current_limit(None, week), 240 * 60, "a start without an extension stays short")
+            host_core.extend(None, 14400, 3600, longest)
+        self.assertEqual(host_core.current_limit(None, longest), 240 * 60, "a start without an extension stays short")
 
     def test_settings_file(self):
         self.assertEqual(host_core.parse_settings("A=1\n# x\nB=vol-1\n"), {"A": 1, "B": "vol-1"})
