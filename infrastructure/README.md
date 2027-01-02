@@ -388,7 +388,7 @@ container uses the archive. Quarantine is not touched. What was set aside still 
 
 `./infra disk-usage` shows both disks and each folder. Every two minutes, the instance checks for `MIN_FREE_DISK_MIB` of free space on each. Below that, it
 ends running jobs, and starts no new ones. Both applications share the archive volume, so one can use up the other's space. `max_total_bytes` of the
-police application is 90 GB, for a volume of 100 GiB. On a smaller volume, the check here comes first.
+police application is 180 GB, for a volume of 200 GiB. On a smaller volume, the check here comes first.
 
 - **Archive volume full:** raise `DATA_VOLUME_GIB`, then `./infra provision --update` and `./infra bootstrap`. Nothing is lost. AWS limits how often a volume can change.
 - **System disk full:** `sudo archival prune` on the instance removes finished jobs, the build cache and replaced images, but never volumes.
