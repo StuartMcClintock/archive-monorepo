@@ -10,13 +10,11 @@ import shlex
 import sys
 import tempfile
 import zlib
-from datetime import datetime, timezone
 from pathlib import Path
 
 NAME = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json"
 LIMIT = 64 * 1024 * 1024
 LIST_LIMIT = 1024 * 1024 * 1024   # The list of addresses. Of all departments it will have millions, with about 180 bytes each.
-FINGERPRINTS = "wayback-fingerprints.jsonl"   # In police-archival/, and meant to be committed.
 MAP_NAME = r"[a-z0-9][a-z0-9-]{1,62}\.json"   # the department ID
 REMOTE = {"results": "/srv/archival/police/finder/results", "checks": "/srv/archival/police/verifications",
           "maps": "/srv/archival/police/archive/maps", "submissions": "/srv/archival/police/wayback", "addresses": "/srv/archival/police/archive"}
@@ -129,23 +127,6 @@ def _count_submissions(data):
     return len(first), sum(first.values())
 
 
-def add_fingerprint(record, path):
-    """Note the SHA-256 of the record, which is public once it is pushed, while the record itself is not. The record only grows,
-    so each line can be checked for good against its first `bytes` bytes. Returns whether there is something new to commit."""
-    data = record.read_bytes()
-    known = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-    for line in known:
-        if len(data) < line["bytes"] or hashlib.sha256(data[:line["bytes"]]).hexdigest() != line["sha256"]:
-            raise ValueError(f"the record does not continue the one of {line['at']} in {path.name}. Nothing was added")
-    if not data or known and known[-1]["bytes"] == len(data):
-        return False
-    addresses, new = _count_submissions(data)
-    line = {"at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "addresses": addresses, "new_to_wayback": new}
-    with path.open("a") as handle:
-        handle.write(json.dumps(line) + "\n")
-    return True
-
-
 def _is_newer(what, data, target):
     """The record of submissions only ever grows, so a newer one starts with everything that is here already."""
     return what == "addresses" or (data.startswith(target.read_bytes()) if what == "submissions" else what == "maps" and _newer_map(data, target))
@@ -252,15 +233,6 @@ def receive(stream, destination, what="results"):
     print(f"{proposals} proposals, {missing} not found across all runs. The registry is unchanged.")
 
 
-def publish_fingerprint(folder):
-    path = folder.parents[1] / FINGERPRINTS
-    if not add_fingerprint(folder / "submissions.jsonl", path):
-        return print("The fingerprint of the record is noted already.")
-    branch = f"wayback-fingerprint-{datetime.now(timezone.utc):%Y%m%d-%H%M}"
-    print(f"Added the fingerprint of the record to {path}\nIt proves something from the day it is on GitHub. To publish it:\n"
-          f"  git switch -c {branch}\n  git add police-archival/{FINGERPRINTS}\n  git commit -m 'Add a fingerprint of the Wayback Machine record'\n  git push -u origin {branch}")
-
-
 if __name__ == "__main__":
     what = sys.argv.pop()[2:] if sys.argv[-1] in ("--checks", "--maps", "--submissions", "--addresses") else "results"
     if sys.argv[1:] == ["parameters"]:
@@ -269,13 +241,8 @@ if __name__ == "__main__":
         try:
             folder = Path(sys.argv[2])
             if receive(sys.stdin.buffer, folder, what) and what == "submissions":
-                publish_fingerprint(folder)
+                print("To publish its fingerprint, which proves that you have it: ./infra wayback fingerprint")
         except (OSError, EOFError, ValueError, RecursionError, zlib.error) as exc:
-            sys.exit(f"error: {exc}")
-    elif len(sys.argv) == 3 and sys.argv[1] == "fingerprint":
-        try:
-            publish_fingerprint(Path(sys.argv[2]))
-        except (OSError, ValueError) as exc:
             sys.exit(f"error: {exc}")
     else:
         sys.exit("usage: ./infra pull-findings police [--checks|--maps|--submissions]")

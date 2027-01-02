@@ -169,8 +169,9 @@ Limits for single containers are variables in `compose/*.yaml`. Set them on the 
 | M | `./infra pull-findings police --maps` | Download the scout's maps to `police-archival/data/maps/`. A later map replaces an earlier one |
 | M | `./infra wayback migrate`, `export`, `snapshot`, `restore` | [Index, back up or restore local Wayback history](../police-archival/docs/wayback.md#history-and-recovery) |
 | M | `./infra wayback backup --github OWNER/REPO` | Export, commit and push Wayback history to the specified private repository. Use `restore --github OWNER/REPO` on a new Mac |
+| M | `./infra wayback fingerprint` | [Publish a fingerprint of the record of submissions](../police-archival/docs/wayback.md#proving-that-it-was-you) on the branch `wayback-fingerprints`. `run` does this once a day and at its end |
 | M | `./infra wayback list`, `count`, `run`, `show` | [Submit to the Wayback Machine from your Mac](../police-archival/docs/wayback.md), so that the instance can be off |
-| M | `./infra pull-findings police --submissions` | Download the record of submissions to the Wayback Machine to `police-archival/data/wayback/`. Replaces your copy only if it continues it, and notes its fingerprint to publish |
+| M | `./infra pull-findings police --submissions` | Download the record of submissions to the Wayback Machine to `police-archival/data/wayback/`. Replaces your copy only if it continues it |
 | E | `sudo archival findings police [name]` | Lists what these two left, or prints one file |
 | E | `sudo archival stop-jobs` | Ends collections cleanly |
 | E | `sudo archival collect <project> --then-stop -- <options>` | Also stops the instance, 5 minutes after the last job is done. For `scout` and `find` too |
